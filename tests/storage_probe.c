@@ -58,7 +58,7 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 static UInt16 exercise(void)
 {
     static const Char file[] = "Mixed Parent/Long File Name.txt";
-    static const Char full[] = ROOT "/Mixed Parent/Long File Name.txt";
+    static const Char full[] = "/" STORAGE_LEGACY_DEST "/Mixed Parent/Long File Name.txt";
     UInt8 scope[16];
     UInt16 cards[2], count;
     StorageBinding binding, second;
@@ -79,8 +79,8 @@ static UInt16 exercise(void)
 #define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
     count = storage_list_cards(cards, 2);
     CHECK(count == 1, 3);
-    CHECK(storage_bind(cards[0], scope, &binding) == storageOk, 4);
-    CHECK(storage_open(store, &binding) == storageOk, 5);
+    CHECK(storage_bind(cards[0], STORAGE_LEGACY_DEST, scope, &binding) == storageOk, 4);
+    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 5);
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&
         (processor & sysFtrNumProcessorMask) == sysFtrNumProcessorXscale)
@@ -104,14 +104,14 @@ static UInt16 exercise(void)
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, true) == errNone, 29);
     CHECK(storage_file_finish(store) == storageRecoveryNeeded, 15);
     storage_close(store);
-    CHECK(storage_open(store, &binding) == storageOk, 16);
+    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 16);
     CHECK(contents(cards[0], full, "old"), 17);
 
     CHECK(begin(store, file, "new", 13) == storageOk, 18);
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 2) == errNone, 34);
     CHECK(storage_file_finish(store) == storageRecoveryNeeded, 19);
     storage_close(store);
-    CHECK(storage_open(store, &binding) == storageOk, 35);
+    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 35);
     CHECK(contents(cards[0], full, "new"), 20);
     CHECK(VFSFileOpen(cards[0], full, vfsModeWrite | vfsModeTruncate, &fd) == errNone, 21);
     CHECK(finish_handle(fd, write_exact(fd, "edited", 6)) == errNone, 22);
@@ -147,7 +147,7 @@ static UInt16 exercise(void)
     sha256_init(&portable);
     sha256_update(&portable, large, StrLen(large));
     sha256_final(&portable, expected);
-    CHECK(catalog_read(cards[0], "checked.txt", &installed, &found) == errNone && found &&
+    CHECK(catalog_read(store, "checked.txt", &installed, &found) == errNone && found &&
           digest_equal(installed.digest, expected), 46);
     sha256_init(&portable);
     sha256_update(&portable, large + 64, StrLen(large) - 64);
@@ -177,18 +177,28 @@ static UInt16 exercise(void)
 
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
-    CHECK(VFSFileOpen(cards[0], ROOT "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
+    CHECK(VFSFileOpen(cards[0], "/" STORAGE_LEGACY_DEST "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
     CHECK(finish_handle(fd, write_exact(fd, "b", 1)) == errNone, 40);
     CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
 
     scope[0] = 42;
-    CHECK(storage_bind(cards[0], scope, &second) == storageConflict, 25);
+    CHECK(storage_bind(cards[0], STORAGE_LEGACY_DEST, scope, &second) == storageConflict, 25);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 26);
     storage_file_abort(store);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 27);
     storage_file_abort(store);
     storage_on_unmount(store, cards[0]);
     CHECK(storage_spool_open(store, &fd) == storageNoCard, 28);
+
+    /* The same relative file can have its own catalog entry in another root. */
+    CHECK(storage_bind(cards[0], "Other Share", scope, &second) == storageOk, 52);
+    CHECK(storage_bind(cards[0], "other share", scope, &second) == storageConflict, 53);
+    CHECK(storage_open(store, "Other Share", &binding) == storageNoCard, 54);
+    CHECK(storage_open(store, "Other Share", &second) == storageOk, 55);
+    CHECK(begin(store, file, "second share", 13) == storageOk, 56);
+    CHECK(storage_file_finish(store) == storageOk, 57);
+    CHECK(contents(cards[0], "/Other Share/Mixed Parent/Long File Name.txt", "second share"), 58);
+    CHECK(contents(cards[0], full, "edited"), 59);
 
 done:
     FtrUnregister(PROBE_CREATOR, PROBE_FAIL);

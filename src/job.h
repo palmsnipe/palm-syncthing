@@ -21,6 +21,7 @@ typedef struct {
     Char folder[SYNC_FOLDER_MAX + 1];
     UInt8 peer[32];
     StorageBinding binding;
+    Char destination[STORAGE_DEST_MAX + 1];
 } SyncSettings;
 
 typedef struct SyncJob SyncJob;

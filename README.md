@@ -1,15 +1,15 @@
 # PalmSyncthing
 
-PalmSyncthing is a foreground Syncthing client for Palm OS 5. It downloads one shared folder
-from a configured IPv4 peer to a FAT SD card. It keeps files removed on the desktop and
+PalmSyncthing is a foreground Syncthing client for Palm OS 5. It downloads shared folders
+from one paired IPv4 peer to FAT SD cards. It keeps files removed on the desktop and
 reports a conflict when a destination already exists or a previously installed copy has
 changed on the Palm.
 
 ## Screenshots
 
-| Sync in progress | Devices | Sync settings |
+| Sync All | Folders | SD destination |
 | --- | --- | --- |
-| ![Sync progress bar and current file transfer](docs/screenshots/syncing.png) | ![Paired desktop and its connected icon](docs/screenshots/devices.png) | ![Peer, folder, SD card, and Palm Device ID settings](docs/screenshots/settings.png) |
+| ![Sync All results](docs/screenshots/complete.png) | ![Two configured shares in the Folders tab](docs/screenshots/folders.png) | ![Folder ID, destination directory, and SD card](docs/screenshots/folder-destination.png) |
 
 Captured on a Tungsten E2 in CloudpilotEmu using the emulator test build.
 
@@ -36,18 +36,26 @@ Production builds display a setup error on devices without a qualified provider.
 1. On the Palm, open **Options → Settings** from the menu bar and tap **My Device ID**.
    Add that ID as a device in the desktop Syncthing app. In
    the device's advanced settings, set **Compression** to **Never**.
-2. Share a regular, unencrypted folder with that device. Use its **Folder ID**.
+2. Share one or more regular, unencrypted folders with that device.
 3. On the Palm, enter the desktop's IPv4 address (optionally followed by `:port`,
-   default `22000`), the folder ID, and the desktop's Device ID.
-4. Choose the card, tap **Done**, then tap **Sync Now** on the main screen.
-   The card uses the `/PalmSyncthing` directory.
-   The directory is bound to the pairing. Use a different card or move the old directory
-   out of the way before pairing it with a different peer or folder.
+   default `22000`) and its Device ID, then tap **Done**.
+4. Under **Folders → Add**, enter the exact **Folder ID** shown in Syncthing,
+   choose a mounted FAT SD card, and enter a directory name, such as `Books`.
+   The app creates that directory at the top of the card. Each folder has its own
+   destination and can reuse a directory already bound to that same folder.
+5. Select a folder and tap **Sync Folder**, or tap **Sync All** to process up to eight
+   configured folders in order. A failed folder is reported on the **Folders** tab
+   and the queue continues. PalmSyncthing opens a separate connection for each
+   folder. Tap **Stop** to cancel the active folder and the rest of the queue.
+
+An upgrade imports the original Folder ID and card binding. Its files and sync history
+stay in `/PalmSyncthing`. To change a folder's destination, choose **Edit** and select
+the card and directory for future syncs. Existing downloads stay at their previous paths.
 
 The **Devices** tab shows the paired peer's name, address, and Device ID. The
 connection icon shows a check when connected, dots while connecting, and a cross when offline.
 This release supports one paired peer. On the **Sync** tab,
-the progress bar tracks the share's entries and the screen shows the current file and its
+the progress bar tracks the active folder's entries and the screen shows the current file and its
 transfer progress. The Palm reports completion because it does not advertise its local
 files to the peer. A remote rename
 downloads the new path and leaves the old path on the card. The client skips symlinks,

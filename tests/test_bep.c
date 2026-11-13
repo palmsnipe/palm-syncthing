@@ -12,7 +12,7 @@ typedef struct {
     char data[16];
     BepHello greeting;
     BepCluster cluster;
-    BepIndex index;
+    BepIndex index, file_begin_index;
     BepFile file;
     BepBlock block;
     BepResponse response;
@@ -30,7 +30,7 @@ static int collect(void *context, BepEvent event, const void *data, uint16_t len
     case BEP_HELLO: ++e->hello; e->greeting = *(const BepHello *)data; break;
     case BEP_CLUSTER: ++e->clusters; e->cluster = *(const BepCluster *)data; break;
     case BEP_INDEX_BEGIN: ++e->index_begin; break;
-    case BEP_FILE_BEGIN: ++e->file_begin; break;
+    case BEP_FILE_BEGIN: ++e->file_begin; e->file_begin_index = *(const BepIndex *)data; break;
     case BEP_BLOCK: ++e->blocks; e->block = *(const BepBlock *)data; break;
     case BEP_FILE_END: ++e->file_end; e->file = *(const BepFile *)data; break;
     case BEP_INDEX_END: ++e->index_end; e->index = *(const BepIndex *)data; break;
@@ -141,12 +141,22 @@ static void test_frames(void)
     one_byte_at_a_time(&p, index, sizeof(index));
     assert(e.index_begin == 1 && e.index_end == 1 && e.file_begin == 1 &&
            e.file_end == 1 && e.blocks == 1);
-    assert(e.index.update && e.index.folder_valid);
+    assert(e.index.update && e.index.folder_valid && e.index.folder_seen);
+    assert(!e.file_begin_index.folder_seen);
     assert(e.index.last_sequence == 12 && e.index.prev_sequence == 9);
     assert(strcmp(e.index.folder, "share") == 0 && e.file.name_valid);
     assert(strcmp(e.file.name, "dir/a.c") == 0 && e.file.size == 5);
     assert(e.file.sequence == 12 && e.block.offset == 2 && e.block.size == 3);
     assert(e.block.hash_valid && e.block.hash[0] == 0xa0 && e.block.hash[31] == 0xbf);
+
+    /* Stock Syncthing puts the folder first. Expose it before streaming entries. */
+    memcpy(wire, index, 8);
+    memcpy(wire + 8, index + 64, 7);
+    memcpy(wire + 15, index + 8, 56);
+    memcpy(wire + 71, index + 71, sizeof(index) - 71);
+    one_byte_at_a_time(&p, wire, sizeof(index));
+    assert(e.file_begin == 2 && e.index_end == 2);
+    assert(e.file_begin_index.folder_valid && strcmp(e.file_begin_index.folder, "share") == 0);
 
     memcpy(wire, response, sizeof(response));
     n = sizeof(response);
@@ -169,7 +179,7 @@ static void test_frames(void)
     assert(e.response.id == 77 && e.response.data_size == 0);
     n = bep_encode_empty_index(wire, sizeof(wire), "share");
     assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
-    assert(e.index_end == 2 && !e.index.update && e.index.folder_valid);
+    assert(e.index_end == 3 && !e.index.update && e.index.folder_valid);
     n = bep_encode_close(wire, sizeof(wire), "done");
     assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
     assert(e.closes == 1 && strcmp(e.close.reason, "done") == 0);

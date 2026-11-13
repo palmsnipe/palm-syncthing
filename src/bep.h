@@ -60,6 +60,7 @@ typedef struct {
     uint64_t prev_sequence;
     char folder[BEP_FOLDER_MAX + 1];
     uint8_t folder_valid;
+    uint8_t folder_seen;
     uint8_t update;
 } BepIndex;
 
@@ -91,9 +92,10 @@ typedef struct {
 typedef struct { uint32_t id; } BepIncomingRequest;
 typedef struct { char reason[BEP_CLOSE_MAX + 1]; } BepClose;
 
-/* Data is borrowed for the duration of the callback. BEGIN and PING have
- * no payload. RESPONSE_DATA is a subspan of the input. Do not commit file
- * changes before the matching END event validates its enclosing frame. */
+/* Data is borrowed for the duration of the callback. FILE_BEGIN carries the
+ * current BepIndex. Other BEGIN events and PING have no payload. RESPONSE_DATA
+ * is a subspan of the input. Wait for the matching END event to validate the
+ * enclosing frame before committing file changes. */
 typedef int (*BepSink)(void *context, BepEvent event, const void *data,
                        uint16_t length);
 

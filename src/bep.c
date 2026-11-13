@@ -368,13 +368,15 @@ static BepStatus read_length(BepParser *p, uint64_t value)
         }
         break;
     case S_INDEX:
-        if (p->field == 1)
+        if (p->field == 1) {
+            if (p->message.index.index.folder_seen) return fail(p, BEP_BAD_MESSAGE);
+            p->message.index.index.folder_seen = 1;
             kind = string_kind(p->message.index.index.folder,
                                &p->message.index.index.folder_valid, length,
                                BEP_FOLDER_MAX, INDEX_FOLDER);
-        else if (p->field == 2) {
+        } else if (p->field == 2) {
             memset(&p->message.index.file, 0, sizeof(BepFile));
-            if (emit(p, BEP_FILE_BEGIN, 0, 0) != BEP_OK)
+            if (emit(p, BEP_FILE_BEGIN, &p->message.index.index, sizeof(BepIndex)) != BEP_OK)
                 return p->status;
             return push(p, S_FILE, length);
         }

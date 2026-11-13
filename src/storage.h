@@ -7,6 +7,9 @@
 #include "sha256_palm.h"
 
 #define STORAGE_PATH_MAX 191
+#define STORAGE_DEST_MAX 63
+#define STORAGE_ROOT_MAX (STORAGE_DEST_MAX + 1)
+#define STORAGE_LEGACY_DEST "PalmSyncthing"
 #define STORAGE_BINDING_SIZE 16
 #define STORAGE_DIGEST_SIZE 32
 
@@ -28,6 +31,7 @@ typedef struct {
 
 typedef struct {
     UInt16 volume;
+    Char root[STORAGE_ROOT_MAX + 1];
     FileRef spool;
     FileRef file;
     FileRef previous;
@@ -52,10 +56,13 @@ typedef struct {
 void storage_init(PalmStorage *store);
 UInt16 storage_list_cards(UInt16 *refs, UInt16 capacity);
 StorageResult storage_card_label(UInt16 volume, Char *label, UInt16 length);
+/* A single FAT directory name, relative to the volume root. */
+Boolean storage_destination_valid(const Char *destination);
 /* The scope must identify the local identity, peer, and folder selection. */
-StorageResult storage_bind(UInt16 volume, const UInt8 proposedId[STORAGE_BINDING_SIZE],
-                           StorageBinding *binding);
-StorageResult storage_open(PalmStorage *store, const StorageBinding *binding);
+StorageResult storage_bind(UInt16 volume, const Char *destination,
+                           const UInt8 proposedId[STORAGE_BINDING_SIZE], StorageBinding *binding);
+StorageResult storage_open(PalmStorage *store, const Char *destination,
+                           const StorageBinding *binding);
 void storage_close(PalmStorage *store);
 void storage_on_unmount(PalmStorage *store, UInt16 volume);
 

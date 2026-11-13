@@ -296,9 +296,16 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         job->collecting = !job->indexed;
         job->batchSequence = 0;
         return 0;
-    case BEP_FILE_BEGIN:
+    case BEP_FILE_BEGIN: {
+        const BepIndex *index = data;
+        /* The peer can still be sending an index for another configured share.
+         * Ignore it before writing file records when the folder is known. */
+        if (!job->batchSequence && index->folder_valid &&
+            StrCompare(index->folder, job->settings->folder) != 0)
+            job->collecting = false;
         if (!job->collecting || manifest_begin_file(&job->manifest)) return 0;
         return IndexWriteFailed(job);
+    }
     case BEP_BLOCK:
         if (!job->collecting || manifest_add_block(&job->manifest, data)) return 0;
         return IndexWriteFailed(job);
@@ -316,8 +323,11 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
     }
     case BEP_INDEX_END: {
         const BepIndex *index = data;
-        if (!index->folder_valid || StrCompare(index->folder, job->settings->folder) != 0)
-            break;
+        if (!index->folder_valid) break;
+        if (StrCompare(index->folder, job->settings->folder) != 0) {
+            if (job->batchSequence) break;
+            return 0;
+        }
         if (!job->collecting) return 0;
         job->collecting = false;
         if (job->gotIndex != (index->update != 0) ||
@@ -677,7 +687,7 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
 
     *error = TlsOpen(&job->tls);
     if (*error) goto fail;
-    StorageResult result = storage_open(&job->storage, &settings->binding);
+    StorageResult result = storage_open(&job->storage, settings->destination, &settings->binding);
     if (result != storageOk) {
         *error = storage_error_text(result);
         goto fail;
@@ -921,7 +931,8 @@ void sync_benchmark_save(const SyncJob *job)
         profile.postHandshake.ticks[palmTlsHsRecord],
         profile.postHandshake.calls[palmTlsHsRecord],
         profile.postHandshake.ticks[palmTlsHsOther]);
-    const Char *path = "/PalmSyncthing/PSYNC.BEN";
+    Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
+    StrPrintF(path, "%s/PSYNC.BEN", job->storage.root);
     FileRef file;
     UInt32 written;
     if (job->bytes <= UINT32_MAX && VFSFileOpen(job->storage.volume, path,

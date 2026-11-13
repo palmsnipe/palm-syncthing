@@ -17,6 +17,17 @@
 #define SettingsMenuItem 1053
 #define SyncTab 1054
 #define DevicesTab 1055
+#define FoldersTab 1056
+#define FolderList 1057
+#define AddFolderButton 1058
+#define EditFolderButton 1059
+#define SyncFolderButton 1060
+#define SyncAllButton 1061
+#define FolderDetailsButton 1062
+#define FolderForm 1070
+#define DestinationField 1071
+#define FolderSaveButton 1072
+#define FolderCancelButton 1073
 #define ReportAlert 1100
 #define SetupAlert 1101
 #define AppName 1000

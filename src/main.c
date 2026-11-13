@@ -15,7 +15,9 @@
 #define SETTINGS_PREF 1
 #define IDENTITY_PREF 2
 #endif
-#define PREF_VERSION 2
+#define LEGACY_PREF_VERSION 2
+#define PREF_VERSION 3
+#define MAX_FOLDERS 8
 #define MAX_CARDS 4
 
 typedef struct {
@@ -25,6 +27,21 @@ typedef struct {
     Boolean bound;
     StorageBinding binding;
     UInt8 bindingScope[16];
+} LegacyPrefs;
+
+typedef struct {
+    Char id[SYNC_FOLDER_MAX + 1];
+    Char destination[STORAGE_DEST_MAX + 1];
+    Boolean bound;
+    StorageBinding binding;
+    UInt8 bindingScope[16];
+} FolderPrefs;
+
+typedef struct {
+    Char address[22];
+    Char peer[81];
+    UInt16 count;
+    FolderPrefs folders[MAX_FOLDERS];
 } AppPrefs;
 
 typedef struct {
@@ -36,7 +53,16 @@ typedef struct {
     Char report[224];
     Char peerName[64];
     Char lastFile[STORAGE_PATH_MAX + 1];
-    Boolean completed, redraw, devicesTab;
+    Boolean completed, redraw;
+    UInt16 tab, activeFolder, nextFolder, endFolder;
+    UInt16 batchDone, batchFailed;
+    Boolean batch, stopped;
+    Int16 selectedFolder, editingFolder;
+    UInt16 chosenCard;
+    Char folderRows[MAX_FOLDERS][32];
+    Char *folderChoices[MAX_FOLDERS];
+    Char folderStatus[MAX_FOLDERS][152];
+    Char folderReport[MAX_FOLDERS][224];
     UInt32 paintTick;
     Char cardLabels[MAX_CARDS][24];
     Char *cardChoices[MAX_CARDS];
@@ -97,23 +123,46 @@ static void SavePrefs(const App *app)
                           &app->prefs, sizeof(app->prefs), true);
 }
 
+static void LoadPrefs(App *app)
+{
+    UInt16 size = sizeof(app->prefs);
+    Int16 version = PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &app->prefs, &size, true);
+    if (version == PREF_VERSION && size == sizeof(app->prefs) && app->prefs.count <= MAX_FOLDERS)
+        return;
+
+    MemSet(&app->prefs, sizeof(app->prefs), 0);
+    if (version != LEGACY_PREF_VERSION) return;
+    LegacyPrefs old;
+    size = sizeof(old);
+    if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true)
+        != LEGACY_PREF_VERSION || size != sizeof(old)) return;
+    Copy(app->prefs.address, old.address, sizeof(app->prefs.address));
+    Copy(app->prefs.peer, old.peer, sizeof(app->prefs.peer));
+    if (old.folder[0]) {
+        FolderPrefs *folder = &app->prefs.folders[0];
+        app->prefs.count = 1;
+        Copy(folder->id, old.folder, sizeof(folder->id));
+        Copy(folder->destination, STORAGE_LEGACY_DEST, sizeof(folder->destination));
+        folder->bound = old.bound;
+        MemMove(&folder->binding, &old.binding, sizeof(folder->binding));
+        MemMove(folder->bindingScope, old.bindingScope, sizeof(folder->bindingScope));
+    }
+    SavePrefs(app);
+}
+
 static void ReadFields(App *app)
 {
     Copy(app->prefs.address, FldGetTextPtr(Object(AddressField)), sizeof(app->prefs.address));
-    Copy(app->prefs.folder, FldGetTextPtr(Object(FolderField)), sizeof(app->prefs.folder));
     Copy(app->prefs.peer, FldGetTextPtr(Object(PeerField)), sizeof(app->prefs.peer));
 }
 
-static const Char *LoadSettings(App *app)
+static const Char *LoadPeer(App *app)
 {
     if (!sync_parse_address(app->prefs.address, &app->settings.address, &app->settings.port))
         return "Enter an IPv4 address in Options > Settings.";
     if (!device_id_parse(app->prefs.peer, app->settings.peer) ||
         MemCmp(app->settings.peer, app->identity.fingerprint, 32) == 0)
         return "Enter the desktop Device ID in Settings.";
-    if (!app->prefs.folder[0])
-        return "Enter the shared Folder ID in Settings.";
-    Copy(app->settings.folder, app->prefs.folder, sizeof(app->settings.folder));
     return NULL;
 }
 
@@ -122,13 +171,13 @@ static void ShowNotice(const Char *message)
     FrmCustomAlert(SetupAlert, message, "", "");
 }
 
-static void BindingScope(App *app, UInt8 digest[32])
+static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
 {
     Sha256 scope;
     sha256_init(&scope);
     sha256_update(&scope, app->identity.fingerprint, sizeof(app->identity.fingerprint));
     sha256_update(&scope, app->settings.peer, sizeof(app->settings.peer));
-    sha256_update(&scope, app->settings.folder, StrLen(app->settings.folder));
+    sha256_update(&scope, id, StrLen(id));
     sha256_final(&scope, digest);
 }
 
@@ -142,9 +191,17 @@ static void ShowCards(App *app)
         storage_card_label(app->cardRefs[i], app->cardLabels[i], sizeof(app->cardLabels[i]));
     }
     LstSetListChoices(Object(CardList), app->cardChoices, app->cardCount);
-    LstSetSelection(Object(CardList), noListSelection);
-    CtlSetLabel(Object(CardTrigger), app->prefs.bound ? "Saved card" :
-                (app->cardCount ? "Choose card" : "No card"));
+    CtlSetEnabled(Object(CardTrigger), app->cardCount != 0);
+    Int16 selected = noListSelection;
+    for (UInt16 i = 0; i < app->cardCount; ++i)
+        if (app->cardRefs[i] == app->chosenCard) selected = i;
+    if (selected == noListSelection) app->chosenCard = vfsInvalidVolRef;
+    LstSetSelection(Object(CardList), selected);
+    const Char *label = app->cardCount ? "Choose card" : "No card";
+    if (app->editingFolder >= 0 && app->prefs.folders[app->editingFolder].bound)
+        label = "Saved card";
+    if (selected != noListSelection) label = app->cardLabels[selected];
+    CtlSetLabel(Object(CardTrigger), label);
 }
 
 static Boolean EnsureIdentity(App *app)
@@ -156,38 +213,76 @@ static Boolean EnsureIdentity(App *app)
         return false;
     }
 
-    PrefSetAppPreferences(APP_CREATOR, IDENTITY_PREF, PREF_VERSION,
+    PrefSetAppPreferences(APP_CREATOR, IDENTITY_PREF, LEGACY_PREF_VERSION,
         &app->identity, sizeof(app->identity), false);
-    ShowIdentity(app);
+    if (FrmGetActiveFormID() == SettingsForm) ShowIdentity(app);
     return true;
 }
 
-static void ChooseCard(App *app, Int16 item)
+static Boolean SaveFolder(App *app)
 {
-    if (item < 0 || (UInt16)item >= app->cardCount) return;
-    ReadFields(app);
-    SavePrefs(app);
-    const Char *message = LoadSettings(app);
+    FolderPrefs *original = app->editingFolder >= 0 ?
+        &app->prefs.folders[app->editingFolder] : NULL;
+    FolderPrefs folder;
+    MemSet(&folder, sizeof(folder), 0);
+    if (original) {
+        MemMove(&folder, original, sizeof(folder));
+    } else {
+        Copy(folder.id, FldGetTextPtr(Object(FolderField)), sizeof(folder.id));
+        if (!folder.id[0]) {
+            ShowNotice("Enter the Folder ID shown by Syncthing.");
+            return false;
+        }
+        for (UInt16 i = 0; i < app->prefs.count; ++i) {
+            if (StrCompare(folder.id, app->prefs.folders[i].id) == 0) {
+                ShowNotice("This Folder ID is already configured.");
+                return false;
+            }
+        }
+    }
+    Copy(folder.destination, FldGetTextPtr(Object(DestinationField)), sizeof(folder.destination));
+    if (!storage_destination_valid(folder.destination)) {
+        ShowNotice("Enter a name for one directory at the top of the card.");
+        return false;
+    }
+    const Char *message = LoadPeer(app);
     if (message) {
         ShowNotice(message);
-        return;
+        return false;
     }
-    if (!EnsureIdentity(app)) return;
+    if (!EnsureIdentity(app)) return false;
     if (MemCmp(app->settings.peer, app->identity.fingerprint, 32) == 0) {
         ShowNotice("Enter the desktop Device ID.");
-        return;
+        return false;
     }
     UInt8 scope[32];
-    BindingScope(app, scope);
-    StorageResult result = storage_bind(app->cardRefs[item], scope, &app->prefs.binding);
-    if (result != storageOk) {
-        ShowNotice(storage_error_text(result));
-        return;
+    BindingScope(app, folder.id, scope);
+    if (app->chosenCard != vfsInvalidVolRef) {
+        StorageResult result = storage_bind(app->chosenCard, folder.destination, scope, &folder.binding);
+        if (result != storageOk) {
+            ShowNotice(storage_error_text(result));
+            return false;
+        }
+        folder.bound = true;
+        MemMove(folder.bindingScope, scope, sizeof(folder.bindingScope));
+    } else if (!original || !original->bound ||
+               StrCompare(original->destination, folder.destination) != 0 ||
+               MemCmp(original->bindingScope, scope, sizeof(folder.bindingScope)) != 0) {
+        ShowNotice("Choose the SD card for this destination.");
+        return false;
     }
-    app->prefs.bound = true;
-    MemMove(app->prefs.bindingScope, scope, sizeof(app->prefs.bindingScope));
+
+    if (original) {
+        MemMove(original, &folder, sizeof(folder));
+        app->selectedFolder = app->editingFolder;
+    } else {
+        app->selectedFolder = app->prefs.count;
+        MemMove(&app->prefs.folders[app->prefs.count++], &folder, sizeof(folder));
+    }
+    app->folderStatus[app->selectedFolder][0] = 0;
+    app->folderReport[app->selectedFolder][0] = 0;
     SavePrefs(app);
-    CtlSetLabel(Object(CardTrigger), app->cardLabels[item]);
+    return true;
 }
 
 static void TextLine(const Char *text, Coord x, Coord y, Coord width, FontID font)
@@ -260,6 +355,27 @@ static void DrawDevices(const App *app, const SyncProgress *progress)
     TextLine(id + 48, 5, 95, 150, stdFont);
 }
 
+static void DrawFolders(const App *app)
+{
+    if (!app->prefs.count) {
+        TextLine("No folders configured", 5, 65, 150, boldFont);
+        TextLine("Tap Add to enter a shared Folder ID.", 5, 81, 150, stdFont);
+        return;
+    }
+    if (app->selectedFolder < 0) return;
+    const FolderPrefs *folder = &app->prefs.folders[app->selectedFolder];
+    Char path[STORAGE_ROOT_MAX + 1];
+    StrPrintF(path, "/%s", folder->destination);
+    TextLine(path, 5, 113, 150, boldFont);
+    const Char *status = app->folderStatus[app->selectedFolder];
+    if (app->job && app->activeFolder == (UInt16)app->selectedFolder) status = app->status;
+    if (!*status) status = folder->bound ? "Ready to sync" : "Choose an SD card";
+    const Char *end = StrChr(status, '\n');
+    FntSetFont(stdFont);
+    WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
+                      5, 126, 150);
+}
+
 static void DrawDashboard(App *app)
 {
     FormType *form = FrmGetActiveForm();
@@ -269,27 +385,42 @@ static void DrawDashboard(App *app)
         return;
     }
     UInt32 now = TimGetTicks();
-    SyncProgress progress = {0};
+    SyncProgress progress;
+    MemSet(&progress, sizeof(progress), 0);
     if (app->job) sync_progress(app->job, &progress);
     app->paintTick = now;
     app->redraw = false;
 
-    RectangleType content = {{3, 33}, {154, 106}};
+    RectangleType content = app->tab == FoldersTab ?
+        (RectangleType){{3, 112}, {154, 27}} : (RectangleType){{3, 33}, {154, 106}};
+    if (app->tab == FoldersTab && !app->prefs.count)
+        content = (RectangleType){{3, 53}, {154, 86}};
     Boolean locked = WinScreenLock(winLockCopy) != NULL;
     WinPushDrawState();
     WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
     WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
     WinEraseRectangle(&content, 0);
-    if (app->devicesTab) {
+    if (app->tab == DevicesTab) {
         DrawDevices(app, &progress);
         goto done;
     }
 
-    TextLine("Sync progress", 5, 42, 82, boldFont);
-    if (app->prefs.folder[0]) TextLine(app->prefs.folder, 93, 42, 62, stdFont);
+    if (app->tab == FoldersTab) {
+        FntSetFont(stdFont);
+        DrawFolders(app);
+        goto done;
+    }
+    Char text[72];
+    if (app->batch) {
+        StrPrintF(text, "Folder %u of %u", app->activeFolder + 1, app->endFolder);
+        TextLine(text, 5, 42, 82, boldFont);
+    } else {
+        TextLine("Sync progress", 5, 42, 82, boldFont);
+    }
+    if (app->prefs.count)
+        TextLine(app->prefs.folders[app->activeFolder].id, 87, 42, 68, stdFont);
 
     UInt16 percent = app->completed ? 100 : 0;
-    Char text[72];
     if (app->job && progress.hasTotal) {
         if (progress.total) {
             uint64_t units = (uint64_t)progress.checked * 100;
@@ -310,7 +441,6 @@ static void DrawDashboard(App *app)
 
     const Char *status = app->status;
     const Char *newline = StrChr(status, '\n');
-    if (!app->job && newline && !app->completed) status = newline + 1;
     const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
@@ -336,7 +466,7 @@ static void DrawDashboard(App *app)
         const Char *recent = progress.lastDownloaded && progress.lastDownloaded[0] ?
             progress.lastDownloaded : app->lastFile;
         if (*recent) {
-            if (app->completed && newline)
+            if (newline)
                 TextLine(newline + 1, 5, 108, 150, stdFont);
             TextLine("Last:", 5, 123, 28, stdFont);
             TextLine(recent, 29, 123, 126, stdFont);
@@ -349,58 +479,129 @@ done:
     if (locked) WinScreenUnlock();
 }
 
+static void ShowObject(FormType *form, UInt16 id, Boolean visible)
+{
+    UInt16 index = FrmGetObjectIndex(form, id);
+    if (visible) FrmShowObject(form, index);
+    else FrmHideObject(form, index);
+}
+
 static void UpdateControls(App *app)
 {
     FormType *form = FrmGetActiveForm();
-    UInt16 sync = FrmGetObjectIndex(form, SyncButton);
-    CtlSetEnabled(Object(SyncButton), app->job == NULL);
-    UInt16 stop = FrmGetObjectIndex(form, StopButton);
-    UInt16 details = FrmGetObjectIndex(form, DetailsButton);
-    if (app->devicesTab) {
-        FrmHideObject(form, sync);
-        FrmHideObject(form, stop);
-        FrmHideObject(form, details);
-    } else if (app->job) {
-        FrmShowObject(form, sync);
-        FrmHideObject(form, details);
-        FrmShowObject(form, stop);
-    } else {
-        FrmShowObject(form, sync);
-        FrmHideObject(form, stop);
-        if (app->report[0]) FrmShowObject(form, details);
-        else FrmHideObject(form, details);
+    Boolean folders = app->tab == FoldersTab;
+    Boolean dashboard = app->tab == SyncTab;
+    Boolean idle = !app->job;
+    Boolean selected = app->selectedFolder >= 0;
+    Boolean locked = WinScreenLock(winLockCopy) != NULL;
+    /* Hide overlapping controls before drawing their replacements. */
+    ShowObject(form, SyncButton, false);
+    ShowObject(form, StopButton, false);
+    ShowObject(form, DetailsButton, false);
+    ShowObject(form, SyncFolderButton, false);
+    ShowObject(form, SyncAllButton, false);
+    ShowObject(form, FolderList, false);
+    ShowObject(form, AddFolderButton, false);
+    ShowObject(form, EditFolderButton, false);
+    ShowObject(form, FolderDetailsButton, false);
+    RectangleType content = {{3, 33}, {154, 106}};
+    WinEraseRectangle(&content, 0);
+    if (folders) {
+        for (UInt16 i = 0; i < app->prefs.count; ++i) {
+            const Char *id = app->prefs.folders[i].id;
+            Copy(app->folderRows[i], id, sizeof(app->folderRows[i]));
+            if (StrLen(id) >= sizeof(app->folderRows[i]))
+                StrCopy(app->folderRows[i] + sizeof(app->folderRows[i]) - 4, "...");
+            app->folderChoices[i] = app->folderRows[i];
+        }
+        ListType *list = Object(FolderList);
+        LstSetListChoices(list, app->folderChoices, app->prefs.count);
+        if (app->prefs.count) {
+            LstSetSelection(list, app->selectedFolder);
+            if (selected) LstMakeItemVisible(list, app->selectedFolder);
+            ShowObject(form, FolderList, true);
+        }
+        ShowObject(form, AddFolderButton, idle);
+        ShowObject(form, EditFolderButton, idle && selected);
+        ShowObject(form, FolderDetailsButton, selected && app->folderStatus[app->selectedFolder][0]);
+        ShowObject(form, SyncFolderButton, idle && selected);
+        ShowObject(form, SyncAllButton, idle && app->prefs.count > 0);
+    } else if (dashboard) {
+        ShowObject(form, SyncButton, idle);
+        ShowObject(form, DetailsButton, idle && app->report[0]);
+    }
+    ShowObject(form, StopButton, !idle);
+    if (locked) WinScreenUnlock();
+}
+
+static void RecordFolderResult(App *app)
+{
+    Copy(app->folderStatus[app->activeFolder], app->status,
+         sizeof(app->folderStatus[app->activeFolder]));
+    Copy(app->folderReport[app->activeFolder], app->report,
+         sizeof(app->folderReport[app->activeFolder]));
+    if (app->completed) ++app->batchDone;
+    else ++app->batchFailed;
+}
+
+static void StartNextFolder(App *app)
+{
+    while (!app->stopped && app->nextFolder < app->endFolder) {
+        app->activeFolder = app->nextFolder++;
+        const FolderPrefs *folder = &app->prefs.folders[app->activeFolder];
+        const Char *message;
+        UInt8 scope[32];
+        BindingScope(app, folder->id, scope);
+        if (!folder->bound || MemCmp(folder->bindingScope, scope, sizeof(folder->bindingScope)) != 0) {
+            message = "Choose this folder's SD card in Folders.";
+        } else {
+            Copy(app->settings.folder, folder->id, sizeof(app->settings.folder));
+            Copy(app->settings.destination, folder->destination, sizeof(app->settings.destination));
+            MemMove(&app->settings.binding, &folder->binding, sizeof(folder->binding));
+            app->job = sync_start(&app->settings, &app->identity, &message);
+        }
+        app->completed = false;
+        app->report[0] = 0;
+        app->lastFile[0] = 0;
+        SetStatus(app, app->job ? "Connecting..." : message);
+        if (app->job) return;
+        RecordFolderResult(app);
+    }
+    if (app->batch) {
+        Char status[152];
+        if (app->stopped) {
+            StrPrintF(status, "Sync stopped.\n%u of %u folders finished", app->batchDone, app->endFolder);
+        } else {
+            StrPrintF(status, "Sync All finished.\n%u finished, %u failed", app->batchDone, app->batchFailed);
+        }
+        app->completed = !app->stopped && !app->batchFailed;
+        app->report[0] = 0;
+        SetStatus(app, status);
+        app->batch = false;
     }
 }
 
-static void BeginSync(App *app)
+static void BeginSync(App *app, Int16 folder)
 {
     if (app->job) return;
     app->completed = false;
-    const Char *message = LoadSettings(app);
+    app->report[0] = 0;
+    app->lastFile[0] = 0;
+    const Char *message = LoadPeer(app);
+    if (!message && !app->identity.certificateLength)
+        message = "Create My Device ID in Settings.";
+    if (!message && !app->prefs.count)
+        message = "Add a shared Folder ID in Folders.";
     if (message) {
         SetStatus(app, message);
         return;
     }
-    if (!app->identity.certificateLength || !app->prefs.bound) {
-        SetStatus(app, "Set up this Palm and SD card in Settings.");
-        return;
-    }
-    UInt8 scope[32];
-    BindingScope(app, scope);
-    if (MemCmp(app->prefs.bindingScope, scope, sizeof(app->prefs.bindingScope)) != 0) {
-        SetStatus(app, "Choose the SD card again in Settings.");
-        return;
-    }
-    app->settings.binding = app->prefs.binding;
-    app->job = sync_start(&app->settings, &app->identity, &message);
-    if (!app->job) {
-        SetStatus(app, message);
-        return;
-    }
-    app->report[0] = 0;
-    app->lastFile[0] = 0;
-    SetStatus(app, "Connecting...");
-    UpdateControls(app);
+    app->batch = folder < 0 && app->prefs.count > 1;
+    app->stopped = false;
+    app->batchDone = app->batchFailed = 0;
+    app->nextFolder = folder < 0 ? 0 : folder;
+    app->endFolder = folder < 0 ? app->prefs.count : (UInt16)(folder + 1);
+    StartNextFolder(app);
 }
 
 static Boolean MainEvent(App *app, EventPtr event)
@@ -409,7 +610,7 @@ static Boolean MainEvent(App *app, EventPtr event)
     case frmOpenEvent:
     case frmUpdateEvent:
         FrmSetControlGroupSelection(FrmGetActiveForm(), 1,
-            app->devicesTab ? DevicesTab : SyncTab);
+            app->tab);
         FrmDrawForm(FrmGetActiveForm());
         UpdateControls(app);
         DrawDashboard(app);
@@ -422,20 +623,61 @@ static Boolean MainEvent(App *app, EventPtr event)
             FrmGotoForm(SettingsForm);
         }
         return true;
+    case lstSelectEvent:
+        if (event->data.lstSelect.listID != FolderList) return false;
+        app->selectedFolder = event->data.lstSelect.selection;
+        ShowObject(FrmGetActiveForm(), FolderDetailsButton,
+            app->selectedFolder >= 0 && app->folderStatus[app->selectedFolder][0]);
+        app->redraw = true;
+        return true;
     case ctlSelectEvent:
         switch (event->data.ctlSelect.controlID) {
         case SyncTab:
         case DevicesTab:
-            app->devicesTab = event->data.ctlSelect.controlID == DevicesTab;
+        case FoldersTab:
+            app->tab = event->data.ctlSelect.controlID;
             UpdateControls(app);
             DrawDashboard(app);
             return true;
         case SyncButton:
-            BeginSync(app);
+        case SyncAllButton:
+        case SyncFolderButton:
+            if (event->data.ctlSelect.controlID == SyncFolderButton && app->selectedFolder < 0)
+                return true;
+            BeginSync(app, event->data.ctlSelect.controlID == SyncFolderButton ?
+                app->selectedFolder : noListSelection);
+            app->tab = SyncTab;
+            FrmSetControlGroupSelection(FrmGetActiveForm(), 1, SyncTab);
+            UpdateControls(app);
+            DrawDashboard(app);
+            return true;
+        case AddFolderButton:
+            if (app->prefs.count >= MAX_FOLDERS) {
+                ShowNotice("This Palm can configure up to eight folders.");
+                return true;
+            }
+            app->editingFolder = noListSelection;
+            app->chosenCard = vfsInvalidVolRef;
+            FrmGotoForm(FolderForm);
+            return true;
+        case EditFolderButton:
+            if (app->selectedFolder < 0) return true;
+            app->editingFolder = app->selectedFolder;
+            app->chosenCard = vfsInvalidVolRef;
+            FrmGotoForm(FolderForm);
             return true;
         case StopButton:
-            if (app->job) sync_stop(app->job);
+            if (app->job) {
+                app->stopped = true;
+                sync_stop(app->job);
+            }
             return true;
+        case FolderDetailsButton: {
+            if (app->selectedFolder < 0) return true;
+            const Char *report = app->folderReport[app->selectedFolder];
+            FrmCustomAlert(ReportAlert, *report ? report : app->folderStatus[app->selectedFolder], "", "");
+            return true;
+        }
         case DetailsButton:
             if (app->report[0]) FrmCustomAlert(ReportAlert, app->report, "", "");
             return true;
@@ -453,21 +695,14 @@ static Boolean SettingsEvent(App *app, EventPtr event)
     case frmOpenEvent: {
         FrmDrawForm(FrmGetActiveForm());
         SetField(AddressField, app->prefs.address);
-        SetField(FolderField, app->prefs.folder);
         UInt8 peer[32];
         if (device_id_parse(app->prefs.peer, peer)) ShowDeviceId(PeerField, peer);
         else SetField(PeerField, app->prefs.peer);
         ShowIdentity(app);
-        ShowCards(app);
         return true;
     }
     case frmUpdateEvent:
         FrmDrawForm(FrmGetActiveForm());
-        ShowCards(app);
-        return true;
-    case popSelectEvent:
-        if (event->data.popSelect.controlID != CardTrigger) return false;
-        ChooseCard(app, event->data.popSelect.selection);
         return true;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == SettingsDoneButton) {
@@ -477,7 +712,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
             app->lastFile[0] = 0;
             app->report[0] = 0;
             app->completed = false;
-            SetStatus(app, "Tap Sync Now when ready.");
+            SetStatus(app, "Choose folders in the Folders tab.");
             FrmGotoForm(MainForm);
             return true;
         }
@@ -492,20 +727,69 @@ static Boolean SettingsEvent(App *app, EventPtr event)
     return false;
 }
 
+static Boolean FolderEvent(App *app, EventPtr event)
+{
+    switch (event->eType) {
+    case frmOpenEvent:
+        if (app->editingFolder >= 0) {
+            FieldType *field = Object(FolderField);
+            FieldAttrType attributes;
+            FldGetAttributes(field, &attributes);
+            attributes.editable = false;
+            FldSetAttributes(field, &attributes);
+            const FolderPrefs *folder = &app->prefs.folders[app->editingFolder];
+            SetField(FolderField, folder->id);
+            SetField(DestinationField, folder->destination);
+        }
+        ShowCards(app);
+        FrmDrawForm(FrmGetActiveForm());
+        return true;
+    case frmUpdateEvent:
+        ShowCards(app);
+        FrmDrawForm(FrmGetActiveForm());
+        return true;
+    case popSelectEvent: {
+        if (event->data.popSelect.controlID != CardTrigger) return false;
+        Int16 item = event->data.popSelect.selection;
+        if (item >= 0 && (UInt16)item < app->cardCount) {
+            app->chosenCard = app->cardRefs[item];
+            CtlSetLabel(Object(CardTrigger), app->cardLabels[item]);
+        }
+        return true;
+    }
+    case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == FolderCancelButton ||
+            (event->data.ctlSelect.controlID == FolderSaveButton && SaveFolder(app))) {
+            FrmGotoForm(MainForm);
+            return true;
+        }
+        break;
+    default:
+        break;
+    }
+    return false;
+}
+
 static Boolean FormEvent(EventPtr event)
 {
     UInt32 state;
     if (FtrGet(APP_CREATOR, APP_STATE, &state) != errNone) return false;
     App *app = (App *)state;
-    return FrmGetActiveFormID() == SettingsForm ?
-        SettingsEvent(app, event) : MainEvent(app, event);
+    switch (FrmGetActiveFormID()) {
+    case SettingsForm: return SettingsEvent(app, event);
+    case FolderForm: return FolderEvent(app, event);
+    default: return MainEvent(app, event);
+    }
 }
 
 static Err CardNotify(SysNotifyParamType *event)
 {
     App *app = event->userDataP;
-    if (app->job && event->notifyType == sysNotifyVolumeUnmountedEvent)
-        sync_card_removed(app->job, (UInt16)(UInt32)event->notifyDetailsP);
+    if (event->notifyType == sysNotifyVolumeUnmountedEvent) {
+        UInt16 volume = (UInt16)(UInt32)event->notifyDetailsP;
+        if (app->job) sync_card_removed(app->job, volume);
+        if (app->chosenCard == volume) app->chosenCard = vfsInvalidVolRef;
+    }
     EventType update;
     MemSet(&update, sizeof(update), 0);
     update.eType = frmUpdateEvent;
@@ -556,6 +840,8 @@ static void EventLoop(App *app)
                 if (!sync_report(app->job, app->report)) app->report[0] = 0;
                 sync_free(app->job);
                 app->job = NULL;
+                RecordFolderResult(app);
+                if (app->batch) StartNextFolder(app);
                 if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                 app->redraw = true;
             }
@@ -581,13 +867,12 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     App *app = MemPtrNew(sizeof(*app));
     if (!app) return memErrNotEnoughSpace;
     MemSet(app, sizeof(*app), 0);
-    UInt16 size = sizeof(app->prefs);
-    if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &app->prefs, &size, true)
-            != PREF_VERSION || size != sizeof(app->prefs))
-        MemSet(&app->prefs, sizeof(app->prefs), 0);
-    size = sizeof(app->identity);
+    LoadPrefs(app);
+    app->tab = SyncTab;
+    app->selectedFolder = app->prefs.count ? 0 : noListSelection;
+    UInt16 size = sizeof(app->identity);
     if (PrefGetAppPreferences(APP_CREATOR, IDENTITY_PREF, &app->identity, &size, false)
-            != PREF_VERSION || size != sizeof(app->identity) ||
+            != LEGACY_PREF_VERSION || size != sizeof(app->identity) ||
         app->identity.certificateLength > sizeof(app->identity.certificate) ||
         app->identity.privateKeyLength > sizeof(app->identity.privateKey) ||
         !app->identity.privateKeyLength)
@@ -603,7 +888,8 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
             CardNotify, sysNotifyNormalPriority, app) == errNone;
     }
     if (FtrSet(APP_CREATOR, APP_STATE, (UInt32)app) == errNone) {
-        SetStatus(app, app->prefs.peer[0] ? "Tap Sync Now when ready." :
+        SetStatus(app, app->prefs.count ? "Tap Sync All when ready." :
+            app->prefs.peer[0] ? "Add a folder in the Folders tab." :
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
