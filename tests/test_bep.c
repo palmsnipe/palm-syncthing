@@ -11,7 +11,8 @@ typedef struct {
     uint8_t stop_on_ping;
     char data[16];
     BepHello greeting;
-    BepCluster cluster;
+    BepSharedFolder shared[4];
+    unsigned shared_count;
     BepIndex index, file_begin_index;
     BepFile file;
     BepBlock block;
@@ -28,7 +29,11 @@ static int collect(void *context, BepEvent event, const void *data, uint16_t len
     Events *e = context;
     switch (event) {
     case BEP_HELLO: ++e->hello; e->greeting = *(const BepHello *)data; break;
-    case BEP_CLUSTER: ++e->clusters; e->cluster = *(const BepCluster *)data; break;
+    case BEP_CLUSTER_FOLDER:
+        assert(e->shared_count < sizeof(e->shared) / sizeof(e->shared[0]));
+        e->shared[e->shared_count++] = *(const BepSharedFolder *)data;
+        break;
+    case BEP_CLUSTER: ++e->clusters; break;
     case BEP_INDEX_BEGIN: ++e->index_begin; break;
     case BEP_FILE_BEGIN: ++e->file_begin; e->file_begin_index = *(const BepIndex *)data; break;
     case BEP_BLOCK: ++e->blocks; e->block = *(const BepBlock *)data; break;
@@ -56,7 +61,7 @@ static int collect(void *context, BepEvent event, const void *data, uint16_t len
     return 0;
 }
 
-static void hello(BepParser *p, Events *e, const char *folder, uint16_t chunk)
+static void hello(BepParser *p, Events *e, uint16_t chunk)
 {
     uint8_t wire[BEP_TX_CAPACITY];
     uint16_t n = bep_encode_hello(wire, sizeof(wire), "Palm", "0.1", 123);
@@ -65,7 +70,7 @@ static void hello(BepParser *p, Events *e, const char *folder, uint16_t chunk)
     assert(memcmp(wire, "\x2e\xa7\xd9\x0b\x00\x1e", 6) == 0);
     assert(memcmp(wire + n - 4, "\x20\x01\x28\x7b", 4) == 0);
     memset(e, 0, sizeof(*e));
-    bep_parser_init(p, folder, local, peer, collect, e);
+    bep_parser_init(p, local, peer, collect, e);
     while (offset < n) {
         uint16_t piece = (uint16_t)(n - offset);
         if (piece > chunk)
@@ -93,7 +98,7 @@ static void test_cluster(void)
     const uint8_t extras[] = {0x30, 0xac, 0x02, 0x40, 0x7b, 0x52, 0x01, 0xff};
     uint16_t n;
 
-    hello(&p, &e, "share", 2);
+    hello(&p, &e, 2);
     n = bep_encode_cluster(wire, sizeof(wire), "share", local, peer);
     assert(n == 95);
     assert(wire[0] == 0 && wire[1] == 0);
@@ -103,15 +108,26 @@ static void test_cluster(void)
     wire[5] += sizeof(extras);
     memcpy(wire + n, extras, sizeof(extras));
     one_byte_at_a_time(&p, wire, n + sizeof(extras));
-    assert(e.clusters == 1 && e.cluster.found);
-    assert(e.cluster.has_local && e.cluster.has_peer);
-    assert(e.cluster.max_sequence == 300 && e.cluster.index_id == 123);
-    assert(e.cluster.encrypted && !e.cluster.paused);
+    assert(e.clusters == 1 && e.shared_count == 1);
+    const BepClusterFolder *share = &e.shared[0].folder;
+    assert(strcmp(e.shared[0].id, "share") == 0);
+    assert(share->has_local && share->has_peer);
+    assert(share->max_sequence == 300 && share->index_id == 123);
+    assert(share->encrypted && !share->paused);
 
-    /* A valid cluster for another folder must not match the configured one. */
-    n = bep_encode_cluster(wire, sizeof(wire), "other", local, peer);
-    assert(bep_parser_feed(&p, wire, n) == BEP_OK);
-    assert(e.clusters == 2 && !e.cluster.found);
+    n = bep_encode_cluster(wire, sizeof(wire), NULL, local, peer);
+    assert(n == 6 && bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.clusters == 2 && e.shared_count == 1);
+    n = bep_encode_cluster(wire, sizeof(wire), "share", local, peer);
+    uint8_t second[BEP_TX_CAPACITY];
+    uint16_t other = bep_encode_cluster(second, sizeof(second), "other", local, peer);
+    assert(n == 95 && other == 95);
+    memcpy(wire + n, second + 6, other - 6);
+    wire[5] += other - 6;
+    one_byte_at_a_time(&p, wire, n + other - 6);
+    assert(e.clusters == 3 && e.shared_count == 3);
+    assert(strcmp(e.shared[1].id, "share") == 0);
+    assert(strcmp(e.shared[2].id, "other") == 0);
 }
 
 static void test_frames(void)
@@ -137,7 +153,7 @@ static void test_frames(void)
     };
     const uint8_t response[] = {0, 2, 8, 4, 0, 0, 0, 7,
                                 0x12, 3, 'a', 'b', 'c', 0x08, 9};
-    hello(&p, &e, "share", 1);
+    hello(&p, &e, 1);
     one_byte_at_a_time(&p, index, sizeof(index));
     assert(e.index_begin == 1 && e.index_end == 1 && e.file_begin == 1 &&
            e.file_end == 1 && e.blocks == 1);
@@ -202,25 +218,25 @@ static void test_malformed(void)
         0, 2, 8, 1, 0, 0, 0, 11,
         0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02
     };
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, compressed, sizeof(compressed)) == BEP_COMPRESSED);
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, bad_length, sizeof(bad_length)) == BEP_BAD_MESSAGE);
     assert(e.index_end == 0 && e.file_begin == 0);
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, split_key, sizeof(split_key)) == BEP_BAD_MESSAGE);
     assert(e.file_begin == 1 && e.file_end == 0);
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, repeated_data, sizeof(repeated_data)) == BEP_BAD_MESSAGE);
     assert(e.response_begin == 1 && e.response_end == 0);
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, wrong_wire, sizeof(wrong_wire)) == BEP_BAD_MESSAGE);
     assert(e.response_begin == 1 && e.response_end == 0);
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     assert(bep_parser_feed(&p, unsigned_overflow, sizeof(unsigned_overflow)) == BEP_BAD_MESSAGE);
     assert(e.index_end == 0);
 
-    hello(&p, &e, "share", 32);
+    hello(&p, &e, 32);
     n = bep_encode_ping(wire, sizeof(wire));
     assert(n == 8 && bep_parser_feed(&p, wire, n - 1) == BEP_OK);
     assert(bep_parser_finish(&p) == BEP_TRUNCATED);
@@ -258,7 +274,7 @@ static void test_largest_block(void)
     uint32_t i;
     BepParser p;
     Events e;
-    hello(&p, &e, "share", 7);
+    hello(&p, &e, 7);
     p.sink = collect_large;
     p.context = &response;
     one_byte_at_a_time(&p, before, sizeof(before));

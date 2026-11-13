@@ -71,7 +71,7 @@ static BepStatus push(BepParser *p, uint8_t kind, uint32_t length)
 static BepStatus end_scope(BepParser *p)
 {
     uint8_t kind = scope(p)->kind;
-    BepCluster *item = &p->message.cluster.folder;
+    BepClusterFolder *item = &p->message.cluster.shared.folder;
     BepCluster *cluster = &p->message.cluster.result;
     --p->depth;
 
@@ -90,16 +90,9 @@ static BepStatus end_scope(BepParser *p)
         prefix(p, HEADER_LENGTH);
         return emit(p, BEP_CLUSTER, cluster, sizeof(*cluster));
     case S_FOLDER:
-        if (p->message.cluster.folder_valid &&
-            strcmp(p->message.cluster.folder_id, p->folder) == 0) {
-            uint8_t secondary = cluster->secondary;
-            if (cluster->found)
-                return fail(p, BEP_BAD_MESSAGE);
-            *cluster = *item;
-            cluster->found = 1;
-            cluster->secondary = secondary;
-        }
-        break;
+        if (!p->message.cluster.folder_valid) break;
+        return emit(p, BEP_CLUSTER_FOLDER, &p->message.cluster.shared,
+                    sizeof(BepSharedFolder));
     case S_DEVICE:
         if (p->message.cluster.device_id_valid) {
             const uint8_t *id = p->message.cluster.device_id;
@@ -241,9 +234,9 @@ static BepStatus read_number(BepParser *p, uint64_t value)
         break;
     case S_FOLDER:
         if (field == 3 && value == 3)
-            p->message.cluster.folder.encrypted = 1;
+            p->message.cluster.shared.folder.encrypted = 1;
         if (field == 7)
-            p->message.cluster.folder.paused = value != 0;
+            p->message.cluster.shared.folder.paused = value != 0;
         break;
     case S_DEVICE:
         if (field == 6) {
@@ -340,14 +333,14 @@ static BepStatus read_length(BepParser *p, uint64_t value)
         break;
     case S_CLUSTER:
         if (p->field == 1) {
-            memset(&p->message.cluster.folder, 0, sizeof(BepCluster));
+            memset(&p->message.cluster.shared, 0, sizeof(BepSharedFolder));
             p->message.cluster.folder_valid = 0;
             return push(p, S_FOLDER, length);
         }
         break;
     case S_FOLDER:
         if (p->field == 1)
-            kind = string_kind(p->message.cluster.folder_id,
+            kind = string_kind(p->message.cluster.shared.id,
                                &p->message.cluster.folder_valid, length,
                                BEP_FOLDER_MAX, FOLDER_ID);
         else if (p->field == 16) {
@@ -544,7 +537,7 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
         p->message.hello.name[offset + length] = '\0';
         break;
     case FOLDER_ID:
-        copy_string(p->message.cluster.folder_id, &p->message.cluster.folder_valid,
+        copy_string(p->message.cluster.shared.id, &p->message.cluster.folder_valid,
                     offset, input, length);
         break;
     case DEVICE_ID:
@@ -570,7 +563,7 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
     return BEP_OK;
 }
 
-void bep_parser_init(BepParser *p, const char *folder,
+void bep_parser_init(BepParser *p,
                      const uint8_t local_id[BEP_ID_SIZE],
                      const uint8_t peer_id[BEP_ID_SIZE], BepSink sink,
                      void *context)
@@ -578,12 +571,10 @@ void bep_parser_init(BepParser *p, const char *folder,
     memset(p, 0, sizeof(*p));
     p->sink = sink;
     p->context = context;
-    if (!folder || !*folder || strlen(folder) > BEP_FOLDER_MAX || !local_id ||
-        !peer_id || memcmp(local_id, peer_id, BEP_ID_SIZE) == 0) {
+    if (!local_id || !peer_id || memcmp(local_id, peer_id, BEP_ID_SIZE) == 0) {
         fail(p, BEP_BAD_MESSAGE);
         return;
     }
-    memcpy(p->folder, folder, strlen(folder) + 1);
     memcpy(p->local_id, local_id, BEP_ID_SIZE);
     memcpy(p->peer_id, peer_id, BEP_ID_SIZE);
     prefix(p, HELLO_MAGIC_PREFIX);
@@ -739,22 +730,21 @@ uint16_t bep_encode_cluster(void *output, uint16_t capacity, const char *folder,
                             const uint8_t local_id[BEP_ID_SIZE],
                             const uint8_t peer_id[BEP_ID_SIZE])
 {
-    Writer w;
+    Writer w = begin_frame(output, capacity, MSG_CLUSTER);
+    if (!folder) return end_frame(&w);
     uint16_t length = checked_length(folder, BEP_FOLDER_MAX);
-    /* Device ID and COMPRESSION_NEVER field, each under a 2-byte tag and
-     * one-byte length for the enclosing device field. */
+    if (!length || !local_id || !peer_id) return 0;
+
+    /* Both devices are advertised with COMPRESSION_NEVER, zero index ID
+     * and zero sequence so the peer sends its full index. */
     enum { DEVICE_LENGTH = 2 + BEP_ID_SIZE + 2 };
     const uint16_t folder_body = 2 + length + 2 + 2 * (3 + DEVICE_LENGTH);
-    if (!length || !local_id || !peer_id)
-        return 0;
-
-    w = begin_frame(output, capacity, MSG_CLUSTER);
     put_length(&w, 1, folder_body);
     put_data(&w, 1, folder, length);
     put_number(&w, 3, 2); /* FOLDER_TYPE_RECEIVE_ONLY */
     put_length(&w, 16, DEVICE_LENGTH);
     put_data(&w, 1, local_id, BEP_ID_SIZE);
-    put_number(&w, 4, 1); /* COMPRESSION_NEVER */
+    put_number(&w, 4, 1);
     put_length(&w, 16, DEVICE_LENGTH);
     put_data(&w, 1, peer_id, BEP_ID_SIZE);
     put_number(&w, 4, 1);

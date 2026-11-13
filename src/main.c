@@ -17,7 +17,6 @@
 #endif
 #define LEGACY_PREF_VERSION 2
 #define PREF_VERSION 3
-#define MAX_FOLDERS 8
 #define MAX_CARDS 4
 
 typedef struct {
@@ -41,7 +40,7 @@ typedef struct {
     Char address[22];
     Char peer[81];
     UInt16 count;
-    FolderPrefs folders[MAX_FOLDERS];
+    FolderPrefs folders[SYNC_MAX_FOLDERS];
 } AppPrefs;
 
 typedef struct {
@@ -49,20 +48,21 @@ typedef struct {
     SyncIdentity identity;
     SyncSettings settings;
     SyncJob *job;
+    SyncFolder queue[SYNC_MAX_FOLDERS];
     Char status[152];
     Char report[224];
     Char peerName[64];
     Char lastFile[STORAGE_PATH_MAX + 1];
     Boolean completed, redraw;
-    UInt16 tab, activeFolder, nextFolder, endFolder;
+    UInt16 tab, activeFolder, endFolder;
     UInt16 batchDone, batchFailed;
-    Boolean batch, stopped;
+    Boolean batch, stopped, foldersFinished;
     Int16 selectedFolder, editingFolder;
     UInt16 chosenCard;
-    Char folderRows[MAX_FOLDERS][32];
-    Char *folderChoices[MAX_FOLDERS];
-    Char folderStatus[MAX_FOLDERS][152];
-    Char folderReport[MAX_FOLDERS][224];
+    Char folderRows[SYNC_MAX_FOLDERS][32];
+    Char *folderChoices[SYNC_MAX_FOLDERS];
+    Char folderStatus[SYNC_MAX_FOLDERS][152];
+    Char folderReport[SYNC_MAX_FOLDERS][224];
     UInt32 paintTick;
     Char cardLabels[MAX_CARDS][24];
     Char *cardChoices[MAX_CARDS];
@@ -127,7 +127,7 @@ static void LoadPrefs(App *app)
 {
     UInt16 size = sizeof(app->prefs);
     Int16 version = PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &app->prefs, &size, true);
-    if (version == PREF_VERSION && size == sizeof(app->prefs) && app->prefs.count <= MAX_FOLDERS)
+    if (version == PREF_VERSION && size == sizeof(app->prefs) && app->prefs.count <= SYNC_MAX_FOLDERS)
         return;
 
     MemSet(&app->prefs, sizeof(app->prefs), 0);
@@ -544,41 +544,21 @@ static void RecordFolderResult(App *app)
     else ++app->batchFailed;
 }
 
-static void StartNextFolder(App *app)
+static void FinishBatch(App *app)
 {
-    while (!app->stopped && app->nextFolder < app->endFolder) {
-        app->activeFolder = app->nextFolder++;
-        const FolderPrefs *folder = &app->prefs.folders[app->activeFolder];
-        const Char *message;
-        UInt8 scope[32];
-        BindingScope(app, folder->id, scope);
-        if (!folder->bound || MemCmp(folder->bindingScope, scope, sizeof(folder->bindingScope)) != 0) {
-            message = "Choose this folder's SD card in Folders.";
-        } else {
-            Copy(app->settings.folder, folder->id, sizeof(app->settings.folder));
-            Copy(app->settings.destination, folder->destination, sizeof(app->settings.destination));
-            MemMove(&app->settings.binding, &folder->binding, sizeof(folder->binding));
-            app->job = sync_start(&app->settings, &app->identity, &message);
-        }
-        app->completed = false;
-        app->report[0] = 0;
-        app->lastFile[0] = 0;
-        SetStatus(app, app->job ? "Connecting..." : message);
-        if (app->job) return;
-        RecordFolderResult(app);
+    if (!app->batch) return;
+    Char status[152];
+    if (app->stopped) {
+        StrPrintF(status, "Sync stopped.\n%u of %u folders finished", app->batchDone, app->endFolder);
+    } else if (app->foldersFinished) {
+        StrPrintF(status, "Sync All finished.\n%u finished, %u failed", app->batchDone, app->batchFailed);
+    } else {
+        StrPrintF(status, "Sync All interrupted.\n%u finished, %u failed", app->batchDone, app->batchFailed);
     }
-    if (app->batch) {
-        Char status[152];
-        if (app->stopped) {
-            StrPrintF(status, "Sync stopped.\n%u of %u folders finished", app->batchDone, app->endFolder);
-        } else {
-            StrPrintF(status, "Sync All finished.\n%u finished, %u failed", app->batchDone, app->batchFailed);
-        }
-        app->completed = !app->stopped && !app->batchFailed;
-        app->report[0] = 0;
-        SetStatus(app, status);
-        app->batch = false;
-    }
+    app->completed = app->foldersFinished && !app->batchFailed && !app->stopped;
+    app->report[0] = 0;
+    SetStatus(app, status);
+    app->batch = false;
 }
 
 static void BeginSync(App *app, Int16 folder)
@@ -597,11 +577,33 @@ static void BeginSync(App *app, Int16 folder)
         return;
     }
     app->batch = folder < 0 && app->prefs.count > 1;
-    app->stopped = false;
+    app->stopped = app->foldersFinished = false;
     app->batchDone = app->batchFailed = 0;
-    app->nextFolder = folder < 0 ? 0 : folder;
+    app->activeFolder = folder < 0 ? 0 : (UInt16)folder;
     app->endFolder = folder < 0 ? app->prefs.count : (UInt16)(folder + 1);
-    StartNextFolder(app);
+    UInt16 count = app->endFolder - app->activeFolder;
+    for (UInt16 i = 0; i < count; ++i) {
+        const FolderPrefs *config = &app->prefs.folders[app->activeFolder + i];
+        UInt8 scope[32];
+        BindingScope(app, config->id, scope);
+        app->queue[i].id = config->id;
+        app->queue[i].destination = config->destination;
+        app->queue[i].binding = config->bound &&
+            MemCmp(config->bindingScope, scope, sizeof(config->bindingScope)) == 0 ?
+            &config->binding : NULL;
+    }
+    if (count == 1 && !app->queue[0].binding) {
+        SetStatus(app, "Choose this folder's SD card in Folders.");
+        RecordFolderResult(app);
+        return;
+    }
+    app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
+    if (!app->job) {
+        app->batch = false;
+        SetStatus(app, message);
+        return;
+    }
+    SetStatus(app, "Connecting...");
 }
 
 static Boolean MainEvent(App *app, EventPtr event)
@@ -652,7 +654,7 @@ static Boolean MainEvent(App *app, EventPtr event)
             DrawDashboard(app);
             return true;
         case AddFolderButton:
-            if (app->prefs.count >= MAX_FOLDERS) {
+            if (app->prefs.count >= SYNC_MAX_FOLDERS) {
                 ShowNotice("This Palm can configure up to eight folders.");
                 return true;
             }
@@ -827,21 +829,41 @@ static void EventLoop(App *app)
             EvtResetAutoOffTimer();
             Boolean running = sync_step(app->job);
             sync_status(app->job, status);
-            if (StrCompare(status, app->status) != 0) SetStatus(app, status);
-            if (!running) {
-#ifdef PALMSYNCTHING_BENCHMARK
-                sync_benchmark_save(app->job);
-#endif
+            if (!app->foldersFinished && StrCompare(status, app->status) != 0)
+                SetStatus(app, status);
+            if (!app->foldersFinished && (!running || sync_folder_finished(app->job))) {
                 SyncProgress progress;
                 sync_progress(app->job, &progress);
-                Copy(app->peerName, progress.peerName, sizeof(app->peerName));
+                if (progress.peerName[0])
+                    Copy(app->peerName, progress.peerName, sizeof(app->peerName));
                 Copy(app->lastFile, progress.lastDownloaded, sizeof(app->lastFile));
                 app->completed = progress.completed;
                 if (!sync_report(app->job, app->report)) app->report[0] = 0;
+                RecordFolderResult(app);
+                if (running) {
+                    sync_next_folder(app->job);
+                    app->foldersFinished = app->activeFolder + 1 == app->endFolder;
+                    if (!app->foldersFinished) {
+                        ++app->activeFolder;
+                        app->completed = false;
+                        app->lastFile[0] = 0;
+                        SetStatus(app, "Opening shared folder...");
+                    }
+                } else if (app->batch) {
+                    for (UInt16 i = app->activeFolder + 1; i < app->endFolder; ++i) {
+                        Copy(app->folderStatus[i], app->stopped ? "Stopped." : "Sync interrupted.",
+                             sizeof(app->folderStatus[i]));
+                        app->folderReport[i][0] = 0;
+                    }
+                }
+                app->redraw = true;
+            }
+            if (!running) {
                 sync_free(app->job);
                 app->job = NULL;
-                RecordFolderResult(app);
-                if (app->batch) StartNextFolder(app);
+                if (app->foldersFinished && !app->batch)
+                    SetStatus(app, app->folderStatus[app->activeFolder]);
+                FinishBatch(app);
                 if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                 app->redraw = true;
             }

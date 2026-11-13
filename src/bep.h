@@ -24,6 +24,7 @@ typedef enum {
 
 typedef enum {
     BEP_HELLO,
+    BEP_CLUSTER_FOLDER,
     BEP_CLUSTER,
     BEP_INDEX_BEGIN,
     BEP_FILE_BEGIN,
@@ -47,13 +48,18 @@ typedef struct { char name[BEP_DEVICE_NAME_MAX + 1]; } BepHello;
 typedef struct {
     uint64_t max_sequence;
     uint64_t index_id;
-    uint8_t found;
     uint8_t has_local;
     uint8_t has_peer;
     uint8_t paused;
     uint8_t encrypted;
-    uint8_t secondary;
-} BepCluster;
+} BepClusterFolder;
+
+typedef struct {
+    char id[BEP_FOLDER_MAX + 1];
+    BepClusterFolder folder;
+} BepSharedFolder;
+
+typedef struct { uint8_t secondary; } BepCluster;
 
 typedef struct {
     uint64_t last_sequence;
@@ -118,17 +124,15 @@ typedef struct {
     uint64_t varint;
     uint8_t state, count, shift, depth, step, bytes_kind, response_seen;
     BepScope scopes[3];
-    char folder[BEP_FOLDER_MAX + 1];
     uint8_t local_id[BEP_ID_SIZE];
     uint8_t peer_id[BEP_ID_SIZE];
     union {
         BepHello hello;
         struct {
             BepCluster result;
-            BepCluster folder;
+            BepSharedFolder shared;
             uint64_t device_max_sequence;
             uint64_t device_index_id;
-            char folder_id[BEP_FOLDER_MAX + 1];
             uint8_t device_id[BEP_ID_SIZE];
             uint8_t device_id_valid;
             uint8_t device_encrypted;
@@ -141,7 +145,7 @@ typedef struct {
     } message;
 } BepParser;
 
-void bep_parser_init(BepParser *parser, const char *folder,
+void bep_parser_init(BepParser *parser,
                      const uint8_t local_id[BEP_ID_SIZE],
                      const uint8_t peer_id[BEP_ID_SIZE], BepSink sink,
                      void *context);
@@ -153,6 +157,7 @@ BepStatus bep_parser_finish(const BepParser *parser);
 uint16_t bep_encode_hello(void *output, uint16_t capacity,
                           const char *device, const char *version,
                           int64_t timestamp);
+/* A NULL folder sends an empty Cluster Config. */
 uint16_t bep_encode_cluster(void *output, uint16_t capacity, const char *folder,
                             const uint8_t local_id[BEP_ID_SIZE],
                             const uint8_t peer_id[BEP_ID_SIZE]);

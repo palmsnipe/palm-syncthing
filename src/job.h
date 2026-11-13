@@ -7,6 +7,7 @@
 #include "storage.h"
 
 #define SYNC_FOLDER_MAX 64
+#define SYNC_MAX_FOLDERS 8
 
 typedef struct {
     UInt32 certificateLength, privateKeyLength;
@@ -18,11 +19,14 @@ typedef struct {
 typedef struct {
     UInt32 address; /* IPv4 network-order value on the big-endian Palm. */
     UInt16 port;
-    Char folder[SYNC_FOLDER_MAX + 1];
     UInt8 peer[32];
-    StorageBinding binding;
-    Char destination[STORAGE_DEST_MAX + 1];
 } SyncSettings;
+
+typedef struct {
+    const Char *id;
+    const Char *destination;
+    const StorageBinding *binding;
+} SyncFolder;
 
 typedef struct SyncJob SyncJob;
 
@@ -37,9 +41,13 @@ typedef struct {
 
 Boolean sync_parse_address(const Char *input, UInt32 *address, UInt16 *port);
 const Char *sync_generate_identity(SyncIdentity *identity);
+/* Settings, identity, and folder profiles are borrowed until sync_free. */
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
-                    const Char **error);
+                    const SyncFolder *folders, UInt16 count, const Char **error);
 Boolean sync_step(SyncJob *job);
+/* While running, report a finished folder before advancing to the next one. */
+Boolean sync_folder_finished(const SyncJob *job);
+void sync_next_folder(SyncJob *job);
 /* Poll input without sleeping while file processing can make progress. */
 Int32 sync_event_timeout(const SyncJob *job);
 void sync_stop(SyncJob *job);
@@ -49,7 +57,6 @@ void sync_progress(const SyncJob *job, SyncProgress *progress);
 Boolean sync_report(const SyncJob *job, Char *out);
 #ifdef PALMSYNCTHING_BENCHMARK
 void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks);
-void sync_benchmark_save(const SyncJob *job);
 #endif
 void sync_free(SyncJob *job);
 

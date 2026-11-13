@@ -44,9 +44,9 @@ Production builds display a setup error on devices without a qualified provider.
    The app creates that directory at the top of the card. Each folder has its own
    destination and can reuse a directory already bound to that same folder.
 5. Select a folder and tap **Sync Folder**, or tap **Sync All** to process up to eight
-   configured folders in order. A failed folder is reported on the **Folders** tab
-   and the queue continues. PalmSyncthing opens a separate connection for each
-   folder. Tap **Stop** to cancel the active folder and the rest of the queue.
+   configured folders in order over one authenticated connection. Folder errors
+   appear on the **Folders** tab. The queue continues while the connection is
+   usable. Tap **Stop** to cancel the active folder and the rest of the queue.
 
 An upgrade imports the original Folder ID and card binding. Its files and sync history
 stay in `/PalmSyncthing`. To change a folder's destination, choose **Edit** and select
