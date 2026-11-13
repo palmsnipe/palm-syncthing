@@ -30,7 +30,7 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o qrcodegen.o job.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
 DEPS := $(OBJECTS:.o=.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
@@ -68,6 +68,10 @@ check-palm-tls:
 $(BUILD_DIR)/%.o: src/%.c resources/resource.h | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# The QR encoder is vendored from Project Nayuki, version 1.8.0 (MIT).
+$(BUILD_DIR)/qrcodegen.o: src/vendor/qrcodegen/qrcodegen.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DNDEBUG -DPALMSYNCTHING_QR_PALM -c $< -o $@
 
 $(ELF): $(OBJECTS) linker.lkr
 	$(CC) -o $@.stage1 $(LDFLAGS) -Wl,--emit-relocs $(OBJECTS)

@@ -5,6 +5,7 @@
 #include "device_id.h"
 #include "job.h"
 #include "resource.h"
+#include "vendor/qrcodegen/qrcodegen.h"
 
 #define APP_CREATOR 'PSyn'
 #define APP_STATE 1
@@ -18,6 +19,7 @@
 #define LEGACY_PREF_VERSION 2
 #define PREF_VERSION 3
 #define MAX_CARDS 4
+#define DEVICE_QR_VERSION 4
 
 typedef struct {
     Char address[22];
@@ -46,6 +48,7 @@ typedef struct {
 typedef struct {
     AppPrefs prefs;
     SyncIdentity identity;
+    UInt8 deviceQr[qrcodegen_BUFFER_LEN_FOR_VERSION(DEVICE_QR_VERSION)];
     SyncSettings settings;
     SyncJob *job;
     SyncFolder queue[SYNC_MAX_FOLDERS];
@@ -150,10 +153,12 @@ static void LoadPrefs(App *app)
     SavePrefs(app);
 }
 
-static void ReadFields(App *app)
+static void ReadFields(App *app, FormType *form)
 {
-    Copy(app->prefs.address, FldGetTextPtr(Object(AddressField)), sizeof(app->prefs.address));
-    Copy(app->prefs.peer, FldGetTextPtr(Object(PeerField)), sizeof(app->prefs.peer));
+    FieldType *address = FrmGetObjectPtr(form, FrmGetObjectIndex(form, AddressField));
+    FieldType *peer = FrmGetObjectPtr(form, FrmGetObjectIndex(form, PeerField));
+    Copy(app->prefs.address, FldGetTextPtr(address), sizeof(app->prefs.address));
+    Copy(app->prefs.peer, FldGetTextPtr(peer), sizeof(app->prefs.peer));
 }
 
 static const Char *LoadPeer(App *app)
@@ -691,6 +696,71 @@ static Boolean MainEvent(App *app, EventPtr event)
     return false;
 }
 
+static void ShowIdentityQr(App *app)
+{
+    if (!EnsureIdentity(app)) return;
+    Char id[DEVICE_ID_TEXT_SIZE];
+    UInt8 scratch[qrcodegen_BUFFER_LEN_FOR_VERSION(DEVICE_QR_VERSION)];
+    device_id_format(app->identity.fingerprint, id);
+    if (!qrcodegen_encodeText(id, scratch, app->deviceQr, qrcodegen_Ecc_MEDIUM,
+                              qrcodegen_VERSION_MIN, DEVICE_QR_VERSION,
+                              qrcodegen_Mask_AUTO, false)) {
+        ShowNotice("Could not generate the Device ID QR code.");
+        return;
+    }
+    FrmPopupForm(IdentityQrForm);
+}
+
+static void DrawIdentityQr(const App *app)
+{
+    enum { moduleSize = 3, quietZone = 4 };
+    Coord size = qrcodegen_getSize(app->deviceQr);
+    Coord width = (size + 2 * quietZone) * moduleSize;
+    RectangleType background = {{(160 - width) / 2, 17}, {width, width}};
+    const RGBColorType white = {0, 255, 255, 255}, black = {0, 0, 0, 0};
+    Boolean locked = WinScreenLock(winLockCopy) != NULL;
+    WinPushDrawState();
+    WinSetDrawMode(winPaint);
+    WinSetPatternType(blackPattern);
+    WinSetForeColorRGB(&white, NULL);
+    WinPaintRectangle(&background, 0);
+    WinSetForeColorRGB(&black, NULL);
+
+    Coord left = background.topLeft.x + quietZone * moduleSize;
+    Coord top = background.topLeft.y + quietZone * moduleSize;
+    for (Coord y = 0; y < size; ++y) {
+        for (Coord x = 0; x < size; ++x) {
+            if (qrcodegen_getModule(app->deviceQr, x, y)) {
+                RectangleType module = {{left + x * moduleSize, top + y * moduleSize},
+                                        {moduleSize, moduleSize}};
+                WinPaintRectangle(&module, 0);
+            }
+        }
+    }
+    WinPopDrawState();
+    if (locked) WinScreenUnlock();
+}
+
+static Boolean IdentityQrEvent(const App *app, const EventType *event)
+{
+    switch (event->eType) {
+    case frmOpenEvent:
+    case frmUpdateEvent:
+        FrmDrawForm(FrmGetActiveForm());
+        DrawIdentityQr(app);
+        return true;
+    case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == IdentityQrDoneButton) {
+            FrmReturnToForm(SettingsForm);
+            return true;
+        }
+        break;
+    default:
+        break;
+    }
+    return false;
+}
+
 static Boolean SettingsEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
@@ -708,7 +778,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         return true;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == SettingsDoneButton) {
-            ReadFields(app);
+            ReadFields(app, FrmGetActiveForm());
             SavePrefs(app);
             app->peerName[0] = 0;
             app->lastFile[0] = 0;
@@ -719,7 +789,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
             return true;
         }
         if (event->data.ctlSelect.controlID == IdentityButton) {
-            if (EnsureIdentity(app)) ShowNotice("Add My Device ID to Syncthing.");
+            ShowIdentityQr(app);
             return true;
         }
         break;
@@ -779,6 +849,7 @@ static Boolean FormEvent(EventPtr event)
     App *app = (App *)state;
     switch (FrmGetActiveFormID()) {
     case SettingsForm: return SettingsEvent(app, event);
+    case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
     default: return MainEvent(app, event);
     }
@@ -915,8 +986,9 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
-        if (FrmGetActiveFormID() == SettingsForm) {
-            ReadFields(app);
+        FormType *settings = FrmGetFormPtr(SettingsForm);
+        if (settings) {
+            ReadFields(app, settings);
             SavePrefs(app);
         }
         if (app->job) sync_free(app->job);

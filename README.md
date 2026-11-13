@@ -33,9 +33,10 @@ Production builds display a setup error on devices without a qualified provider.
 
 ## Setup
 
-1. On the Palm, open **Options → Settings** from the menu bar and tap **My Device ID**.
-   Add that ID as a device in the desktop Syncthing app. In
-   the device's advanced settings, set **Compression** to **Never**.
+1. On the Palm, open **Options → Settings → Show ID QR**. Scan the code with
+   a QR reader and paste its text into **Add Remote Device** in Syncthing.
+   Tap **Back** to see the Device ID as text. In Syncthing's advanced settings
+   for the Palm, set **Compression** to **Never**.
 2. Share one or more regular, unencrypted folders with that device.
 3. On the Palm, enter the desktop's IPv4 address (optionally followed by `:port`,
    default `22000`) and its Device ID, then tap **Done**.
@@ -139,3 +140,5 @@ measures moving the remaining fragment-boundary compression to ARM. See the
 [record buffer profile](docs/benchmarks/e2-record-buffer) for the receive path.
 The [ARM SHA-256 schedule profile](docs/benchmarks/e2-arm-sha256-schedule)
 measures the remaining hashing cost with the record buffer enabled.
+
+The Device ID QR uses [Project Nayuki’s QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT, version 1.8.0).

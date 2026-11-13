@@ -28,6 +28,8 @@
 #define DestinationField 1071
 #define FolderSaveButton 1072
 #define FolderCancelButton 1073
+#define IdentityQrForm 1080
+#define IdentityQrDoneButton 1081
 #define ReportAlert 1100
 #define SetupAlert 1101
 #define AppName 1000
