@@ -107,10 +107,12 @@ test: $(PRC) host-test
 		$(PRC) '$(APP_NAME)' $(APP_TYPE) $(APP_CREATOR)
 
 HOST_CC ?= cc
-host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256
+host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
+	$(BUILD_DIR)/test_sha256_unrolled
 	$(BUILD_DIR)/test_bep
 	$(BUILD_DIR)/test_device_id
 	$(BUILD_DIR)/test_sha256
+	$(BUILD_DIR)/test_sha256_unrolled
 
 $(BUILD_DIR)/test_bep: tests/test_bep.c src/bep.c src/bep.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_bep.c src/bep.c -o $@
@@ -120,6 +122,10 @@ $(BUILD_DIR)/test_device_id: tests/test_device_id.c src/device_id.c src/device_i
 
 $(BUILD_DIR)/test_sha256: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_sha256.c src/sha256.c -o $@
+
+$(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -DPALMSYNCTHING_SHA256_TEST_UNROLLED \
+		-Isrc tests/test_sha256.c src/sha256.c -o $@
 
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \

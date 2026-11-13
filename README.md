@@ -117,4 +117,5 @@ from waits when sync can still make progress. Calls shorter than one Palm
 system tick can register as zero. See the E2 profiles for
 [unchanged syncs](docs/benchmarks/e2-sd-verification),
 [fresh downloads](docs/benchmarks/e2-fresh-sync), and
-[event waits](docs/benchmarks/e2-event-waits).
+[event waits](docs/benchmarks/e2-event-waits), plus the follow-up
+[ARM SHA-256 profile](docs/benchmarks/e2-sha256-rounds).

@@ -38,6 +38,73 @@ static void put_u32(uint8_t bytes[4], uint32_t value)
     bytes[3] = (uint8_t)value;
 }
 
+#if defined(PALMSYNCTHING_SHA256_ARMLET) || defined(PALMSYNCTHING_SHA256_TEST_UNROLLED)
+/* Each caller supplies a constant slot, so the ring offsets fold away. */
+static inline __attribute__((always_inline)) uint32_t next_word(uint32_t words[16],
+                                                                 unsigned slot)
+{
+    uint32_t x = words[(slot + 1) & 15];
+    uint32_t y = words[(slot + 14) & 15];
+    uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
+    uint32_t smallY = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
+    return words[slot] += smallX + words[(slot + 9) & 15] + smallY;
+}
+
+/* Rotate the argument names through eight rounds, so ARM can keep the
+ * working state in registers instead of shuffling it after every round. */
+#define ROUND(a, b, c, d, e, f, g, h, w, k) do { \
+    uint32_t choose = (g) ^ ((e) & ((f) ^ (g))); \
+    uint32_t majority = ((a) & (b)) | ((c) & ((a) | (b))); \
+    uint32_t sumA = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22); \
+    uint32_t sumE = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25); \
+    uint32_t t = (h) + sumE + choose + (k) + (w); \
+    (d) += t; \
+    (h) = t + sumA + majority; \
+} while (0)
+
+#define ROUND8(word, start) do { \
+    ROUND(a, b, c, d, e, f, g, h, word((start) + 0), k[0]); \
+    ROUND(h, a, b, c, d, e, f, g, word((start) + 1), k[1]); \
+    ROUND(g, h, a, b, c, d, e, f, word((start) + 2), k[2]); \
+    ROUND(f, g, h, a, b, c, d, e, word((start) + 3), k[3]); \
+    ROUND(e, f, g, h, a, b, c, d, word((start) + 4), k[4]); \
+    ROUND(d, e, f, g, h, a, b, c, word((start) + 5), k[5]); \
+    ROUND(c, d, e, f, g, h, a, b, word((start) + 6), k[6]); \
+    ROUND(b, c, d, e, f, g, h, a, word((start) + 7), k[7]); \
+    k += 8; \
+} while (0)
+
+static void transform(uint32_t state[8], const uint8_t input[64])
+{
+    uint32_t words[16];
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    const uint32_t *k = roundConstants;
+
+    for (unsigned i = 0; i < 16; ++i) words[i] = get_u32(input + i * 4);
+#define LOAD_WORD(i) words[i]
+#define EXPAND_WORD(i) next_word(words, i)
+    ROUND8(LOAD_WORD, 0);
+    ROUND8(LOAD_WORD, 8);
+    do {
+        ROUND8(EXPAND_WORD, 0);
+        ROUND8(EXPAND_WORD, 8);
+    } while (k < roundConstants + 64);
+#undef EXPAND_WORD
+#undef LOAD_WORD
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+#undef ROUND8
+#undef ROUND
+#else
 static void transform(uint32_t state[8], const uint8_t input[64])
 {
     uint32_t words[16];
@@ -84,6 +151,7 @@ static void transform(uint32_t state[8], const uint8_t input[64])
     state[6] += g;
     state[7] += h;
 }
+#endif
 
 #ifdef PALMSYNCTHING_SHA256_ARMLET
 /* PACE and ARM share memory. This request contains a big-endian address,
