@@ -74,6 +74,8 @@ StorageResult storage_file_prepare_step(PalmStorage *store);
 /* Also update the optional caller-owned block hash after a successful write. */
 StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
                                  Sha256 *blockHash);
+/* Finalize a snapshot of the staged file's digest without ending the stream. */
+void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_DIGEST_SIZE]);
 StorageResult storage_file_finish(PalmStorage *store);
 void storage_file_abort(PalmStorage *store);
 const Char *storage_error_text(StorageResult result);

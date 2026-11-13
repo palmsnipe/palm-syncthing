@@ -329,8 +329,11 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         return 0;
     case BEP_RESPONSE_DATA: {
         if (!job->request || length > job->block.size - job->blockReceived) break;
+        /* The file digest starts at the first block, so one hash is enough
+         * until the next block starts with a fresh state. */
+        Sha256 *blockHash = job->blockNumber ? &job->blockHash : NULL;
         if (!StorageOk(job, storage_file_write(&job->storage, data, length,
-                                               &job->blockHash))) return 1;
+                                               blockHash))) return 1;
         job->blockReceived += length;
         return 0;
     }
@@ -349,7 +352,10 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         if (response->data_size != job->block.size || job->blockReceived != job->block.size)
             break;
         UInt8 digest[32];
-        sha256_final(&job->blockHash, digest);
+        if (job->blockNumber)
+            sha256_final(&job->blockHash, digest);
+        else
+            storage_file_prefix_digest(&job->storage, digest);
         if (MemCmp(digest, job->block.hash, sizeof(digest)) != 0) {
             Fail(job, "Block hash mismatch. File was not installed.", 0);
             return 1;

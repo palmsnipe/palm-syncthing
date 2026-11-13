@@ -775,6 +775,12 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
     return from_vfs(error);
 }
 
+void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_DIGEST_SIZE])
+{
+    Sha256 snapshot = store->digest;
+    sha256_final(&snapshot, digest);
+}
+
 StorageResult storage_file_finish(PalmStorage *store)
 {
     Char final[FULL_PATH_SIZE], backup[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];

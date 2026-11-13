@@ -133,6 +133,11 @@ static UInt16 exercise(void)
     /* Start the block digest after an earlier 64-byte write. Its buffer
      * aligns with the file digest, but its chaining state differs. */
     CHECK(storage_file_write(store, large, 64, NULL) == storageOk, 43);
+    storage_file_prefix_digest(store, actualBlock);
+    sha256_init(&portable);
+    sha256_update(&portable, large, 64);
+    sha256_final(&portable, expected);
+    CHECK(digest_equal(actualBlock, expected), 48);
     sha256_init(&block);
     CHECK(storage_file_write(store, large + 64, 13, &block) == storageOk, 44);
     CHECK(storage_file_write(store, large + 77, StrLen(large) - 77, &block) == storageOk, 45);

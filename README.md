@@ -121,5 +121,6 @@ tick can register as zero. See the E2 profiles for
 [event waits](docs/benchmarks/e2-event-waits), plus the follow-up
 [ARM SHA-256 profile](docs/benchmarks/e2-sha256-rounds) and
 [TLS handshake profile](docs/benchmarks/e2-tls-handshake). The
-[shared SHA-256 profile](docs/benchmarks/e2-shared-sha256) measures download
-hashing with the optimized PalmTLS build.
+[shared SHA-256 profile](docs/benchmarks/e2-shared-sha256) and
+[first-block digest profile](docs/benchmarks/e2-first-block-sha256) measure
+download hashing with the optimized PalmTLS build.
