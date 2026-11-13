@@ -28,6 +28,7 @@
 #define DestinationField 1071
 #define FolderSaveButton 1072
 #define FolderCancelButton 1073
+#define ImportPeerButton 1074
 #define IdentityQrForm 1080
 #define IdentityQrDoneButton 1081
 #define ReportAlert 1100

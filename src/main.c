@@ -20,6 +20,9 @@
 #define PREF_VERSION 3
 #define MAX_CARDS 4
 #define DEVICE_QR_VERSION 4
+#define PEER_FILE "/PALMSYNC.TXT"
+#define PEER_FILE_HEADER "PalmSyncthing Peer 1"
+#define PEER_FILE_MAX 128
 
 typedef struct {
     Char address[22];
@@ -56,7 +59,7 @@ typedef struct {
     Char report[224];
     Char peerName[64];
     Char lastFile[STORAGE_PATH_MAX + 1];
-    Boolean completed, redraw;
+    Boolean completed, redraw, importedPeer;
     UInt16 tab, activeFolder, endFolder;
     UInt16 batchDone, batchFailed;
     Boolean batch, stopped, foldersFinished;
@@ -86,17 +89,28 @@ static void Copy(Char *dest, const Char *src, UInt16 size)
     dest[size - 1] = 0;
 }
 
-static void SetField(UInt16 id, const Char *value)
+static MemHandle FieldText(const Char *value)
 {
-    FieldType *field = Object(id);
     UInt16 len = StrLen(value) + 1;
     MemHandle handle = MemHandleNew(len);
-    if (handle == NULL) return;
+    if (handle == NULL) return NULL;
     MemMove(MemHandleLock(handle), value, len);
     MemHandleUnlock(handle);
+    return handle;
+}
+
+static void SetFieldText(UInt16 id, MemHandle handle)
+{
+    FieldType *field = Object(id);
     FldFreeMemory(field);
     FldSetTextHandle(field, handle);
     FldDrawField(field);
+}
+
+static void SetField(UInt16 id, const Char *value)
+{
+    MemHandle handle = FieldText(value);
+    if (handle) SetFieldText(id, handle);
 }
 
 static void SetStatus(App *app, const Char *message)
@@ -105,12 +119,17 @@ static void SetStatus(App *app, const Char *message)
     app->redraw = true;
 }
 
-static void ShowDeviceId(UInt16 field, const UInt8 *digest)
+static void FormatDeviceField(const UInt8 *digest, Char display[DEVICE_ID_TEXT_SIZE])
 {
-    Char display[DEVICE_ID_TEXT_SIZE];
     device_id_format(digest, display);
     display[23] = '\n';
     display[47] = '\n';
+}
+
+static void ShowDeviceId(UInt16 field, const UInt8 *digest)
+{
+    Char display[DEVICE_ID_TEXT_SIZE];
+    FormatDeviceField(digest, display);
     SetField(field, display);
 }
 
@@ -174,6 +193,96 @@ static const Char *LoadPeer(App *app)
 static void ShowNotice(const Char *message)
 {
     FrmCustomAlert(SetupAlert, message, "", "");
+}
+
+static const Char *ReadPeerFile(Char text[PEER_FILE_MAX + 1])
+{
+    UInt16 cards[MAX_CARDS];
+    UInt16 count = storage_list_cards(cards, MAX_CARDS);
+    Boolean found = false;
+    for (UInt16 i = 0; i < count; ++i) {
+        FileRef file;
+        Err err = VFSFileOpen(cards[i], PEER_FILE, vfsModeRead, &file);
+        if (err == vfsErrFileNotFound) continue;
+        if (err != errNone) return "Could not open PALMSYNC.TXT.";
+        if (found) {
+            VFSFileClose(file);
+            return "Use only one SD card with PALMSYNC.TXT.";
+        }
+
+        UInt32 size = 0, received = 0, attributes = 0;
+        err = VFSFileGetAttributes(file, &attributes);
+        if (err == errNone) err = VFSFileSize(file, &size);
+        Boolean valid = size > 0 && size <= PEER_FILE_MAX &&
+                        !(attributes & (vfsFileAttrDirectory | vfsFileAttrLink));
+        if (err == errNone && valid)
+            err = VFSFileRead(file, size, text, &received);
+        Err closed = VFSFileClose(file);
+        if ((err != errNone && err != vfsErrFileEOF) || closed != errNone)
+            return "Could not read PALMSYNC.TXT.";
+        if (!valid || received != size) return "Invalid PALMSYNC.TXT file.";
+        for (UInt16 j = 0; j < size; ++j)
+            if (!text[j]) return "Invalid PALMSYNC.TXT file.";
+        text[size] = 0;
+        found = true;
+    }
+    return found ? NULL : "Put PALMSYNC.TXT at the top of a FAT SD card.";
+}
+
+/* Accept both Unix and Windows line endings. */
+static Char *NextPeerLine(Char *line)
+{
+    Char *end = StrChr(line, '\n');
+    if (!end) return line + StrLen(line);
+
+    *end = 0;
+    if (end > line && end[-1] == '\r') end[-1] = 0;
+    return end + 1;
+}
+
+static void ImportPeer(App *app)
+{
+    Char text[PEER_FILE_MAX + 1];
+    const Char *error = ReadPeerFile(text);
+    if (error) {
+        ShowNotice(error);
+        return;
+    }
+
+    Char *address = NextPeerLine(text);
+    Char *peer = NextPeerLine(address);
+    Char *tail = NextPeerLine(peer);
+    if (StrCompare(text, PEER_FILE_HEADER) != 0 || *tail) {
+        ShowNotice("Invalid PALMSYNC.TXT file.");
+        return;
+    }
+    UInt32 ip;
+    UInt16 port;
+    UInt8 digest[32];
+    if (StrLen(address) >= sizeof(app->prefs.address) || !sync_parse_address(address, &ip, &port)) {
+        ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
+        return;
+    }
+    if (!device_id_parse(peer, digest) || MemCmp(digest, app->identity.fingerprint, 32) == 0) {
+        ShowNotice("PALMSYNC.TXT needs the desktop's Device ID.");
+        return;
+    }
+
+    Char display[DEVICE_ID_TEXT_SIZE];
+    FormatDeviceField(digest, display);
+    MemHandle addressText = FieldText(address);
+    MemHandle peerText = FieldText(display);
+    if (!addressText || !peerText) {
+        if (addressText) MemHandleFree(addressText);
+        if (peerText) MemHandleFree(peerText);
+        ShowNotice("Not enough memory to import settings.");
+        return;
+    }
+    FormType *form = FrmGetActiveForm();
+    FrmSetFocus(form, noFocus);
+    SetFieldText(AddressField, addressText);
+    SetFieldText(PeerField, peerText);
+    app->importedPeer = true;
 }
 
 static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
@@ -766,6 +875,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
     switch (event->eType) {
     case frmOpenEvent: {
         FrmDrawForm(FrmGetActiveForm());
+        app->importedPeer = false;
         SetField(AddressField, app->prefs.address);
         UInt8 peer[32];
         if (device_id_parse(app->prefs.peer, peer)) ShowDeviceId(PeerField, peer);
@@ -786,6 +896,10 @@ static Boolean SettingsEvent(App *app, EventPtr event)
             app->completed = false;
             SetStatus(app, "Choose folders in the Folders tab.");
             FrmGotoForm(MainForm);
+            return true;
+        }
+        if (event->data.ctlSelect.controlID == ImportPeerButton) {
+            ImportPeer(app);
             return true;
         }
         if (event->data.ctlSelect.controlID == IdentityButton) {
@@ -987,7 +1101,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
         FrmGotoForm(MainForm);
         EventLoop(app);
         FormType *settings = FrmGetFormPtr(SettingsForm);
-        if (settings) {
+        if (settings && !app->importedPeer) {
             ReadFields(app, settings);
             SavePrefs(app);
         }

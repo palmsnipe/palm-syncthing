@@ -38,8 +38,9 @@ Production builds display a setup error on devices without a qualified provider.
    Tap **Back** to see the Device ID as text. In Syncthing's advanced settings
    for the Palm, set **Compression** to **Never**.
 2. Share one or more regular, unencrypted folders with that device.
-3. On the Palm, enter the desktop's IPv4 address (optionally followed by `:port`,
-   default `22000`) and its Device ID, then tap **Done**.
+3. In the Palm's Settings, enter the desktop's IPv4 address (optionally followed by
+   `:port`, default `22000`) and its Device ID, or tap **Import SD** to fill both
+   fields from a file. Review the values and tap **Done**.
 4. Under **Folders → Add**, enter the exact **Folder ID** shown in Syncthing,
    choose a mounted FAT SD card, and enter a directory name, such as `Books`.
    The app creates that directory at the top of the card. Each folder has its own
@@ -48,6 +49,21 @@ Production builds display a setup error on devices without a qualified provider.
    configured folders in order over one authenticated connection. Folder errors
    appear on the **Folders** tab. The queue continues while the connection is
    usable. Tap **Stop** to cancel the active folder and the rest of the queue.
+
+To prepare the import file, mount the FAT SD card on the computer running Syncthing
+and run this command, substituting the card's mount path and the desktop's LAN
+IPv4 address. Add `--port` for a custom TCP port or `--home` for a custom Syncthing
+home directory.
+
+```sh
+python3 tools/export_peer.py /Volumes/PALM_SD 192.168.1.20
+```
+
+You can also create `PALMSYNC.TXT` at the top of the card as a plain text file with
+three lines. Use the header `PalmSyncthing Peer 1`, the desktop address, then its
+Device ID from Syncthing's **Actions → Show ID**. Eject the card, insert it into the
+Palm, and tap **Import SD**. Use a file you prepared yourself, since the imported
+Device ID is used to verify the peer during sync.
 
 An upgrade imports the original Folder ID and card binding. Its files and sync history
 stay in `/PalmSyncthing`. To change a folder's destination, choose **Edit** and select
