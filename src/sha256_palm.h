@@ -1,0 +1,18 @@
+#ifndef PALMSYNCTHING_SHA256_PALM_H
+#define PALMSYNCTHING_SHA256_PALM_H
+
+#include <PalmOS.h>
+#include <PceNativeCall.h>
+#include "sha256.h"
+
+typedef struct {
+    MemHandle resource;
+    NativeFuncType *entry;
+} PalmSha256;
+
+void palm_sha256_open(PalmSha256 *native);
+void palm_sha256_close(PalmSha256 *native);
+void palm_sha256_update(const PalmSha256 *native, Sha256 *hash, const void *data,
+                        UInt32 length);
+
+#endif

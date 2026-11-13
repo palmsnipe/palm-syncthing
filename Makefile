@@ -12,6 +12,7 @@ OBJCOPY := $(PREFIX)/bin/m68k-none-elf-objcopy
 SIZE := $(PREFIX)/bin/m68k-none-elf-size
 PILRC := $(PREFIX)/bin/pilrc
 BUILD_PRC := $(PREFIX)/bin/build-prc
+ARM_PREFIX := $(PREFIX)/bin/arm-none-eabi-
 
 APP_NAME := PalmSyncthing
 APP_ID := PalmSyncthing
@@ -29,7 +30,7 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o device_id.o bep.o storage.o sha256.o manifest.o)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
 DEPS := $(OBJECTS:.o=.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
@@ -79,7 +80,18 @@ $(ELF): $(OBJECTS) linker.lkr
 $(CODE): $(ELF)
 	$(OBJCOPY) -O binary $< $@ -j .vec -j .text
 
-$(RESOURCES): $(CODE) $(APP_RESOURCE) resources/resource.h
+$(BUILD_DIR)/sha256-armlet.o: src/sha256.c src/sha256.h Makefile | $(BUILD_DIR)
+	$(ARM_PREFIX)gcc -march=armv4t -marm -Os -ffreestanding -fno-builtin \
+		-fpic -fno-unwind-tables -fno-asynchronous-unwind-tables \
+		-Wall -Wextra -Werror -DPALMSYNCTHING_SHA256_ARMLET -c $< -o $@
+
+$(BUILD_DIR)/sha256-armlet.elf: $(BUILD_DIR)/sha256-armlet.o sha256-armlet.lkr
+	$(ARM_PREFIX)ld --orphan-handling=error -T sha256-armlet.lkr -o $@ $<
+
+$(BUILD_DIR)/sha256-armlet.bin: $(BUILD_DIR)/sha256-armlet.elf
+	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
+
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(APP_RESOURCE) resources/resource.h
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)
@@ -112,7 +124,7 @@ $(BUILD_DIR)/test_sha256: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUIL
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
-		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o sha256.o)"
+		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o sha256.o sha256_palm.o)"
 
 $(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

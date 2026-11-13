@@ -81,6 +81,10 @@ static UInt16 exercise(void)
     CHECK(count == 1, 3);
     CHECK(storage_bind(cards[0], scope, &binding) == storageOk, 4);
     CHECK(storage_open(store, &binding) == storageOk, 5);
+    UInt32 processor;
+    if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&
+        (processor & sysFtrNumProcessorMask) == sysFtrNumProcessorXscale)
+        CHECK(store->nativeHash.entry != NULL, 42);
     CHECK(storage_spool_open(store, &fd) == storageOk && fd != vfsInvalidFileRef, 6);
     CHECK(write_exact(fd, "index", 5) == errNone, 7);
     storage_spool_close(store);
@@ -113,6 +117,18 @@ static UInt16 exercise(void)
     CHECK(finish_handle(fd, write_exact(fd, "edited", 6)) == errNone, 22);
     CHECK(begin(store, file, "new", 13) == storageConflict, 23);
     CHECK(contents(cards[0], full, "edited"), 24);
+
+    /* Exercise multiple native SHA-256 blocks and a portable partial block.
+     * A same-length edit must still be detected before replacing the file. */
+    Char large[130];
+    MemSet(large, sizeof(large) - 1, 'a');
+    large[sizeof(large) - 1] = '\0';
+    CHECK(begin(store, "checked.txt", large, 15) == storageOk, 36);
+    CHECK(storage_file_finish(store) == storageOk, 37);
+    CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
+    CHECK(VFSFileOpen(cards[0], ROOT "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
+    CHECK(finish_handle(fd, write_exact(fd, "b", 1)) == errNone, 40);
+    CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
 
     scope[0] = 42;
     CHECK(storage_bind(cards[0], scope, &second) == storageConflict, 25);

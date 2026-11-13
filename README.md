@@ -108,3 +108,9 @@ and emulator settings in `metadata.json`. Palm timings cover connection setup,
 TLS, index reception, and file processing through BEP Close. Use the same
 session, card, emulator speed, and desktop peer when comparing builds. Emulator
 wall time is a comparison baseline and does not predict physical Palm speeds.
+
+For existing-file verification, the CSV also records the number of SD reads
+and ticks spent in the SD read, SHA-256, and event wait calls. These timings
+use the Palm system clock. Individual calls shorter than one tick can register
+as zero, so use the counters to identify large costs rather than to compare
+sub-tick read or hash durations.

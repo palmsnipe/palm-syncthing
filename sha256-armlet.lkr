@@ -1,0 +1,18 @@
+ENTRY(sha256_armlet_entry)
+SECTIONS
+{
+    . = 0;
+    .text : {
+        KEEP(*(.text.entry))
+        *(.text .text.* .rodata .rodata.*)
+    }
+    .data : { *(.data .data.* .got .got.* .igot.plt) }
+    .bss : { *(.bss .bss.* COMMON) }
+    .unexpected : { *(.glue_7 .glue_7t .vfp11_veneer .v4_bx .iplt .rel.iplt) }
+    .ARM.attributes 0 : { *(.ARM.attributes) }
+    /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.comment) *(.note*) }
+}
+ASSERT(sha256_armlet_entry == 0, "SHA-256 ARM entry must be at resource start")
+ASSERT(SIZEOF(.text) <= 65000, "SHA-256 ARM resource too large")
+ASSERT(SIZEOF(.data) + SIZEOF(.bss) + SIZEOF(.unexpected) == 0,
+       "SHA-256 ARM resource must be self-contained")

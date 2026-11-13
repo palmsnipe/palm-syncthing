@@ -39,12 +39,15 @@ const Char *sync_generate_identity(SyncIdentity *identity);
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const Char **error);
 Boolean sync_step(SyncJob *job);
+/* Poll input without sleeping while local verification has work ready. */
+Int32 sync_event_timeout(const SyncJob *job);
 void sync_stop(SyncJob *job);
 void sync_card_removed(SyncJob *job, UInt16 volume);
 void sync_status(const SyncJob *job, Char *out);
 void sync_progress(const SyncJob *job, SyncProgress *progress);
 Boolean sync_report(const SyncJob *job, Char *out);
 #ifdef PALMSYNCTHING_BENCHMARK
+void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks);
 void sync_benchmark_save(const SyncJob *job);
 #endif
 void sync_free(SyncJob *job);

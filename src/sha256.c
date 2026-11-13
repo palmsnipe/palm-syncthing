@@ -24,6 +24,12 @@ static uint32_t rotate_right(uint32_t word, unsigned bits)
     return (word >> bits) | (word << (32 - bits));
 }
 
+static uint32_t get_u32(const uint8_t bytes[4])
+{
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
+           (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
+}
+
 static void put_u32(uint8_t bytes[4], uint32_t value)
 {
     bytes[0] = (uint8_t)(value >> 24);
@@ -32,13 +38,13 @@ static void put_u32(uint8_t bytes[4], uint32_t value)
     bytes[3] = (uint8_t)value;
 }
 
-static void transform(Sha256 *hash)
+static void transform(uint32_t state[8], const uint8_t input[64])
 {
     uint32_t words[16];
-    uint32_t a = hash->state[0], b = hash->state[1];
-    uint32_t c = hash->state[2], d = hash->state[3];
-    uint32_t e = hash->state[4], f = hash->state[5];
-    uint32_t g = hash->state[6], h = hash->state[7];
+    uint32_t a = state[0], b = state[1];
+    uint32_t c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5];
+    uint32_t g = state[6], h = state[7];
     unsigned i;
 
     for (i = 0; i < 64; ++i) {
@@ -49,9 +55,7 @@ static void transform(Sha256 *hash)
         uint32_t first;
 
         if (i < 16) {
-            const uint8_t *input = hash->buffer + i * 4;
-            words[i] = (uint32_t)input[0] << 24 | (uint32_t)input[1] << 16 |
-                       (uint32_t)input[2] << 8 | (uint32_t)input[3];
+            words[i] = get_u32(input + i * 4);
         } else {
             uint32_t x = words[(i - 15) & 15];
             uint32_t y = words[(i - 2) & 15];
@@ -71,16 +75,38 @@ static void transform(Sha256 *hash)
         a = first + sumA + majority;
     }
 
-    hash->state[0] += a;
-    hash->state[1] += b;
-    hash->state[2] += c;
-    hash->state[3] += d;
-    hash->state[4] += e;
-    hash->state[5] += f;
-    hash->state[6] += g;
-    hash->state[7] += h;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
 }
 
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+/* PACE and ARM share memory. This request contains a big-endian address,
+ * block count, and eight big-endian state words. */
+uint32_t __attribute__((section(".text.entry")))
+sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback)
+{
+    (void)emulator;
+    (void)callback;
+    const uint8_t *input = (const uint8_t *)(uintptr_t)get_u32(request);
+    uint32_t blocks = get_u32(request + 4);
+    uint32_t state[8];
+    for (unsigned i = 0; i < 8; ++i)
+        state[i] = get_u32(request + 8 + i * 4);
+    while (blocks--) {
+        transform(state, input);
+        input += 64;
+    }
+    for (unsigned i = 0; i < 8; ++i)
+        put_u32(request + 8 + i * 4, state[i]);
+    return 1;
+}
+#else
 void sha256_init(Sha256 *hash)
 {
     hash->state[0] = 0x6a09e667UL;
@@ -113,7 +139,7 @@ void sha256_update(Sha256 *hash, const void *data, size_t length)
         length -= count;
 
         if (hash->buffered == 64) {
-            transform(hash);
+            transform(hash->state, hash->buffer);
             hash->buffered = 0;
         }
     }
@@ -125,12 +151,13 @@ void sha256_final(Sha256 *hash, uint8_t digest[32])
     hash->buffer[hash->buffered++] = 0x80;
     if (hash->buffered > 56) {
         while (hash->buffered < 64) hash->buffer[hash->buffered++] = 0;
-        transform(hash);
+        transform(hash->state, hash->buffer);
         hash->buffered = 0;
     }
     while (hash->buffered < 56) hash->buffer[hash->buffered++] = 0;
     put_u32(hash->buffer + 56, (hash->byteCountHigh << 3) | (hash->byteCountLow >> 29));
     put_u32(hash->buffer + 60, hash->byteCountLow << 3);
-    transform(hash);
+    transform(hash->state, hash->buffer);
     for (i = 0; i < 8; ++i) put_u32(digest + 4 * i, hash->state[i]);
 }
+#endif

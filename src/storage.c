@@ -568,6 +568,7 @@ StorageResult storage_open(PalmStorage *store, const StorageBinding *binding)
     }
     if (match == vfsInvalidVolRef) return storageNoCard;
     store->volume = match;
+    palm_sha256_open(&store->nativeHash);
     status = recover(store);
     if (status != storageOk) storage_close(store);
     return status;
@@ -576,7 +577,10 @@ StorageResult storage_open(PalmStorage *store, const StorageBinding *binding)
 void storage_on_unmount(PalmStorage *store, UInt16 volume)
 {
     /* The notification is sent after VFS has invalidated every opened handle. */
-    if (store->volume == volume) storage_init(store);
+    if (store->volume == volume) {
+        palm_sha256_close(&store->nativeHash);
+        storage_init(store);
+    }
 }
 
 StorageResult storage_spool_open(PalmStorage *store, FileRef *spool)
@@ -704,17 +708,34 @@ StorageResult storage_file_prepare_step(PalmStorage *store)
     if (!store->previous || !store->path[0] || store->stageStarted) return storageIo;
     if (store->remainingToCheck) {
         count = store->remainingToCheck > sizeof(buffer) ? sizeof(buffer) : store->remainingToCheck;
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 started = TimGetTicks();
+#endif
         error = read_exact(store->previous, buffer, count);
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 readDone = TimGetTicks();
+        store->readTicks += readDone - started;
+        ++store->readCalls;
+#endif
         if (error != errNone) {
             storage_file_abort(store);
             return from_vfs(error);
         }
-        sha256_update(&store->digest, buffer, count);
+        palm_sha256_update(&store->nativeHash, &store->digest, buffer, count);
+#ifdef PALMSYNCTHING_BENCHMARK
+        store->hashTicks += TimGetTicks() - readDone;
+#endif
         store->remainingToCheck -= count;
         if (store->remainingToCheck) return storageChecking;
     }
 
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 finalStarted = TimGetTicks();
+#endif
     sha256_final(&store->digest, current);
+#ifdef PALMSYNCTHING_BENCHMARK
+    store->hashTicks += TimGetTicks() - finalStarted;
+#endif
     if (!digest_equal(current, store->previousDigest)) {
         storage_file_abort(store);
         return storageConflict;
@@ -808,6 +829,7 @@ void storage_close(PalmStorage *store)
 {
     storage_file_abort(store);
     storage_spool_close(store);
+    palm_sha256_close(&store->nativeHash);
     storage_init(store);
 }
 

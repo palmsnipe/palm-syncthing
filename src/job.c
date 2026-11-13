@@ -52,7 +52,7 @@ struct SyncJob {
     UInt32 downloaded, unchanged, skipped, conflicts;
     UInt32 unsafePaths, caseCollisions, symlinks, tooLarge, invalidFiles, changedRemote;
 #ifdef PALMSYNCTHING_BENCHMARK
-    UInt32 started, tlsStarted, tlsDone, indexDone, blocks;
+    UInt32 started, tlsStarted, tlsDone, indexDone, blocks, checkEventTicks;
     uint64_t bytes;
 #endif
     UInt16 txAt, txEnd;
@@ -814,7 +814,17 @@ Boolean sync_report(const SyncJob *job, Char *out)
     return true;
 }
 
+Int32 sync_event_timeout(const SyncJob *job)
+{
+    return job ? (job->preparing ? 0 : 1) : evtWaitForever;
+}
+
 #ifdef PALMSYNCTHING_BENCHMARK
+void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks)
+{
+    if (job->preparing) job->checkEventTicks += ticks;
+}
+
 void sync_benchmark_save(const SyncJob *job)
 {
     if (!job->finish || job->error || job->stop || job->skipped || job->conflicts) return;
@@ -822,11 +832,13 @@ void sync_benchmark_save(const SyncJob *job)
     Char record[300];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
-        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
         (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
         job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
         finished - job->indexDone, finished - job->started,
-        job->downloaded, job->unchanged, job->blocks, (UInt32)job->bytes);
+        job->downloaded, job->unchanged, job->blocks, (UInt32)job->bytes,
+        job->storage.readTicks, job->storage.hashTicks, job->checkEventTicks,
+        job->storage.readCalls);
     const Char *path = "/PalmSyncthing/PSYNC.BEN";
     FileRef file;
     UInt32 written;

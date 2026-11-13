@@ -1,4 +1,5 @@
 DATA "code" ID 1 "code0001.bin"
+DATA "armc" ID 1 "sha256-armlet.bin"
 HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
 APPLICATIONICONNAME ID 1000 "StorageProbe"
 VERSION ID 1000 "0.1.0"

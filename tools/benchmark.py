@@ -19,7 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = "PSYNC.BEN"
 FIELDS = ("ticks_per_second", "setup_ticks", "tls_ticks", "index_ticks",
-          "files_ticks", "total_ticks", "downloaded", "unchanged", "blocks", "bytes")
+          "files_ticks", "total_ticks", "downloaded", "unchanged", "blocks", "bytes",
+          "check_read_ticks", "check_sha256_ticks", "check_event_ticks", "check_reads")
 
 
 def digest(path):
@@ -198,7 +199,7 @@ def run(args):
         make_config(args, home, share)
         inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
         metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
-        metadata.update({"schema": 1, "mips": args.mips, "device": "Tungsten E2",
+        metadata.update({"schema": 2, "mips": args.mips, "device": "Tungsten E2",
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
                          "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],

@@ -4,7 +4,7 @@
 #include <PalmOS.h>
 #include <VFSMgr.h>
 
-#include "sha256.h"
+#include "sha256_palm.h"
 
 #define STORAGE_PATH_MAX 191
 #define STORAGE_BINDING_SIZE 16
@@ -42,6 +42,10 @@ typedef struct {
     Boolean stageStarted;
     Boolean ownsTemporary;
     Sha256 digest;
+    PalmSha256 nativeHash;
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 readTicks, hashTicks, readCalls;
+#endif
 } PalmStorage;
 
 void storage_init(PalmStorage *store);

@@ -519,7 +519,13 @@ static void EventLoop(App *app)
     EventType event;
     do {
         UInt16 error = errNone;
-        EvtGetEvent(&event, app->job ? 1 : evtWaitForever);
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 waitStarted = app->job ? TimGetTicks() : 0;
+#endif
+        EvtGetEvent(&event, sync_event_timeout(app->job));
+#ifdef PALMSYNCTHING_BENCHMARK
+        if (app->job) sync_benchmark_event_wait(app->job, TimGetTicks() - waitStarted);
+#endif
         if (event.eType == appStopEvent) break;
         if (!SysHandleEvent(&event) && !MenuHandleEvent(0, &event, &error)) {
             if (event.eType == frmLoadEvent) {
