@@ -1,0 +1,7 @@
+run,case,ticks_per_second,setup_ticks,tls_ticks,index_ticks,files_ticks,total_ticks,downloaded,unchanged,blocks,bytes,check_read_ticks,check_sha256_ticks,check_event_ticks,check_reads,download_tls_read_ticks,download_sd_write_ticks,download_sha256_ticks,download_event_ticks,download_publish_ticks,file_ready_event_ticks,file_blocked_event_ticks,file_tls_stalls,hs_other_ticks,hs_context_ticks,hs_trust_ticks,hs_key_share_ticks,hs_key_agreement_ticks,hs_certificate_ticks,hs_signature_ticks,hs_kdf_ticks,hs_finished_ticks,hs_record_ticks,hs_network_ticks,hs_ticket_ticks,hs_idle_ticks,download_tls_read_calls,post_tls_network_ticks,post_tls_network_calls,post_tls_record_ticks,post_tls_record_calls,post_tls_other_ticks,host_seconds
+1,fresh,100,0,46,58,426,530,17,0,32,2162688,0,0,0,0,104,125,96,5,36,5,0,0,12,0,0,2,3,2,16,3,0,0,0,0,0,560,3,1264,42,199,28,6.333
+1,unchanged,100,0,45,68,241,354,0,17,0,0,65,90,27,2112,0,0,0,0,0,27,0,0,13,0,0,2,5,2,16,1,0,0,0,0,0,0,0,17,0,7,4,4.683
+2,fresh,100,0,48,58,417,523,17,0,32,2162688,0,0,0,0,95,98,120,9,36,9,0,0,12,0,0,2,3,3,14,2,1,0,0,0,0,560,2,1264,51,199,16,6.24
+2,unchanged,100,0,46,63,239,348,0,17,0,0,60,97,28,2112,0,0,0,0,0,28,0,0,12,0,0,2,4,3,14,1,0,1,0,0,0,0,0,17,1,7,4,4.594
+3,fresh,100,0,47,69,447,563,17,0,32,2162688,0,0,0,0,104,124,112,6,38,6,0,0,15,0,0,2,3,2,16,1,0,0,0,0,0,560,1,1263,44,199,31,6.678
+3,unchanged,100,0,43,77,246,366,0,17,0,0,67,99,25,2112,0,0,0,0,0,25,0,0,13,0,0,2,3,2,17,0,0,0,0,0,0,0,0,17,2,7,2,4.776

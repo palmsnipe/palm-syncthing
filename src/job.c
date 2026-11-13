@@ -56,6 +56,7 @@ struct SyncJob {
     UInt32 started, tlsStarted, tlsDone, indexDone, blocks, checkEventTicks;
     UInt32 downloadEventTicks, downloadReadTicks, publishTicks;
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
+    UInt32 downloadReadCalls;
     uint64_t bytes;
 #endif
     UInt16 txAt, txEnd;
@@ -486,7 +487,10 @@ static Boolean ReadTls(SyncJob *job)
 #endif
     Err error = PalmTlsLibSessionRead(job->tls.ref, &params, &result);
 #ifdef PALMSYNCTHING_BENCHMARK
-    if (job->request) job->downloadReadTicks += TimGetTicks() - started;
+    if (job->request) {
+        job->downloadReadTicks += TimGetTicks() - started;
+        ++job->downloadReadCalls;
+    }
 #endif
     if (error == errNone && result.status == palmTlsStatusWouldBlock) {
         job->waitingForTls = true;
@@ -879,7 +883,7 @@ void sync_benchmark_save(const SyncJob *job)
     PalmTlsSessionProfile profile = { .structSize = PALM_TLS_SESSION_PROFILE_SIZE };
     if (PalmTlsLibGetSessionProfile(job->tls.ref, job->session, &profile) != errNone ||
         !profile.handshake.complete) return;
-    Char record[420];
+    Char record[480];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
@@ -896,7 +900,12 @@ void sync_benchmark_save(const SyncJob *job)
     UInt16 at = StrLen(record);
     for (UInt16 i = 0; i < palmTlsHsPhaseCount; ++i)
         at += StrPrintF(record + at, ",%lu", profile.handshake.ticks[i]);
-    StrPrintF(record + at, "\n");
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu\n", job->downloadReadCalls,
+        profile.postHandshake.ticks[palmTlsHsNetwork],
+        profile.postHandshake.calls[palmTlsHsNetwork],
+        profile.postHandshake.ticks[palmTlsHsRecord],
+        profile.postHandshake.calls[palmTlsHsRecord],
+        profile.postHandshake.ticks[palmTlsHsOther]);
     const Char *path = "/PalmSyncthing/PSYNC.BEN";
     FileRef file;
     UInt32 written;

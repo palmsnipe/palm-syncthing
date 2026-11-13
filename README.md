@@ -114,7 +114,8 @@ reading, hashing, and waiting for events. For downloads, it also separates TLS
 reads, SD writes, time for both download digests, event waits, and publishing.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
-PalmTLS's exclusive handshake timings. Calls shorter than one Palm system
+PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
+socket and record activity after the handshake. Calls shorter than one Palm system
 tick can register as zero. See the E2 profiles for
 [unchanged syncs](docs/benchmarks/e2-sd-verification),
 [fresh downloads](docs/benchmarks/e2-fresh-sync), and
@@ -125,4 +126,5 @@ tick can register as zero. See the E2 profiles for
 [first-block digest profile](docs/benchmarks/e2-first-block-sha256) measure
 download hashing with the optimized PalmTLS build. The
 [fragmented SHA-256 profile](docs/benchmarks/e2-native-sha256-fragments)
-measures moving the remaining fragment-boundary compression to ARM.
+measures moving the remaining fragment-boundary compression to ARM. See the
+[TLS read profile](docs/benchmarks/e2-tls-reads) for the receive path.

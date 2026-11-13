@@ -28,7 +28,9 @@ FIELDS = ("ticks_per_second", "setup_ticks", "tls_ticks", "index_ticks",
           "hs_other_ticks", "hs_context_ticks", "hs_trust_ticks", "hs_key_share_ticks",
           "hs_key_agreement_ticks", "hs_certificate_ticks", "hs_signature_ticks",
           "hs_kdf_ticks", "hs_finished_ticks", "hs_record_ticks", "hs_network_ticks",
-          "hs_ticket_ticks", "hs_idle_ticks")
+          "hs_ticket_ticks", "hs_idle_ticks", "download_tls_read_calls",
+          "post_tls_network_ticks", "post_tls_network_calls", "post_tls_record_ticks",
+          "post_tls_record_calls", "post_tls_other_ticks")
 
 
 def digest(path):
@@ -207,7 +209,7 @@ def run(args):
         make_config(args, home, share)
         inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
         metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
-        metadata.update({"schema": 6, "mips": args.mips, "device": "Tungsten E2",
+        metadata.update({"schema": 7, "mips": args.mips, "device": "Tungsten E2",
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
                          "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
