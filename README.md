@@ -123,4 +123,6 @@ tick can register as zero. See the E2 profiles for
 [TLS handshake profile](docs/benchmarks/e2-tls-handshake). The
 [shared SHA-256 profile](docs/benchmarks/e2-shared-sha256) and
 [first-block digest profile](docs/benchmarks/e2-first-block-sha256) measure
-download hashing with the optimized PalmTLS build.
+download hashing with the optimized PalmTLS build. The
+[fragmented SHA-256 profile](docs/benchmarks/e2-native-sha256-fragments)
+measures moving the remaining fragment-boundary compression to ARM.

@@ -194,8 +194,8 @@ static void transform(uint32_t state[8], const uint8_t input[64])
 #endif
 
 #ifdef PALMSYNCTHING_SHA256_ARMLET
-/* PACE and ARM share memory. This request contains a big-endian address,
- * block count (with a high bit for paired hashing), and one or two states. */
+/* Big-endian request words: input address, block count (with the pair flag),
+ * optional prefix block addresses, then one or two chaining states. */
 uint32_t __attribute__((section(".text.entry")))
 sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback)
 {
@@ -203,13 +203,25 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
     (void)callback;
     const uint8_t *input = (const uint8_t *)(uintptr_t)get_u32(request);
     uint32_t blocks = get_u32(request + 4);
+    const uint8_t *prefix = (const uint8_t *)(uintptr_t)get_u32(request + 8);
     uint32_t state[8];
+    for (unsigned i = 0; i < 8; ++i)
+        state[i] = get_u32(request + 16 + i * 4);
     if (blocks & SHA256_ARMLET_PAIR) {
         uint32_t other[8], rounds[64];
         blocks &= ~SHA256_ARMLET_PAIR;
-        for (unsigned i = 0; i < 8; ++i) {
-            state[i] = get_u32(request + 8 + i * 4);
-            other[i] = get_u32(request + 40 + i * 4);
+        for (unsigned i = 0; i < 8; ++i)
+            other[i] = get_u32(request + 48 + i * 4);
+        if (prefix) {
+            const uint8_t *otherPrefix = (const uint8_t *)(uintptr_t)get_u32(request + 12);
+            if (prefix == otherPrefix) {
+                prepare_rounds(rounds, prefix);
+                apply_rounds(state, rounds);
+                apply_rounds(other, rounds);
+            } else {
+                transform(state, prefix);
+                transform(other, otherPrefix);
+            }
         }
         while (blocks--) {
             prepare_rounds(rounds, input);
@@ -218,19 +230,18 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
             input += 64;
         }
         for (unsigned i = 0; i < 8; ++i) {
-            put_u32(request + 8 + i * 4, state[i]);
-            put_u32(request + 40 + i * 4, other[i]);
+            put_u32(request + 16 + i * 4, state[i]);
+            put_u32(request + 48 + i * 4, other[i]);
         }
         return 1;
     }
-    for (unsigned i = 0; i < 8; ++i)
-        state[i] = get_u32(request + 8 + i * 4);
+    if (prefix) transform(state, prefix);
     while (blocks--) {
         transform(state, input);
         input += 64;
     }
     for (unsigned i = 0; i < 8; ++i)
-        put_u32(request + 8 + i * 4, state[i]);
+        put_u32(request + 16 + i * 4, state[i]);
     return 1;
 }
 #else

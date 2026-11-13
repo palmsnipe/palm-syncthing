@@ -21,72 +21,76 @@ static Boolean NativeSupported(void)
     }
 }
 
+static void CommitUpdate(Sha256 *hash, const UInt32 *state, const UInt8 *tail,
+                         UInt32 length, UInt32 consumed)
+{
+    MemMove(hash->state, state, sizeof(hash->state));
+    hash->buffered = 0;
+    hash->byteCountLow += consumed;
+    if (hash->byteCountLow < consumed) ++hash->byteCountHigh;
+    sha256_update(hash, tail, length - consumed);
+}
+
+/* Complete a buffered block in a scratch copy so failure leaves both
+ * hash contexts intact for the portable fallback. */
+static UInt32 PreparePrefix(const Sha256 *hash, const void *data, UInt32 prefix,
+                            UInt8 scratch[64])
+{
+    if (!prefix) return 0;
+    MemMove(scratch, hash->buffer, hash->buffered);
+    MemMove(scratch + hash->buffered, data, prefix);
+    return (UInt32)scratch;
+}
+
 void palm_sha256_update(const PalmSha256 *native, Sha256 *hash, const void *data,
                         UInt32 length)
 {
     UInt32 prefix = hash->buffered ? 64 - hash->buffered : 0;
-    if (!native->entry || length < prefix + 64) {
-        sha256_update(hash, data, length);
-        return;
+    if (native->entry && length >= (prefix ? prefix : 64)) {
+        UInt8 scratch[64];
+        UInt32 blocks = (length - prefix) / 64;
+        UInt32 consumed = prefix + blocks * 64;
+        UInt32 request[12];
+        request[0] = (UInt32)((const UInt8 *)data + prefix);
+        request[1] = blocks;
+        request[2] = PreparePrefix(hash, data, prefix, scratch);
+        request[3] = 0;
+        MemMove(request + 4, hash->state, sizeof(hash->state));
+        if (PceNativeCall(native->entry, request) == 1) {
+            CommitUpdate(hash, request + 4, (const UInt8 *)data + consumed, length, consumed);
+            return;
+        }
     }
-    /* Finish a partial block from the previous write, then pass the bulk of
-     * this fragment to ARM without copying it. The ARMlet uses byte loads. */
-    if (prefix) {
-        sha256_update(hash, data, prefix);
-        data = (const UInt8 *)data + prefix;
-        length -= prefix;
-    }
-    UInt32 request[10];
-    request[0] = (UInt32)data;
-    request[1] = length / 64;
-    MemMove(request + 2, hash->state, sizeof(hash->state));
-    if (PceNativeCall(native->entry, request) != 1) {
-        sha256_update(hash, data, length);
-        return;
-    }
-    MemMove(hash->state, request + 2, sizeof(hash->state));
-    UInt32 consumed = length & ~63UL;
-    hash->byteCountLow += consumed;
-    if (hash->byteCountLow < consumed) ++hash->byteCountHigh;
-    sha256_update(hash, (const UInt8 *)data + consumed, length - consumed);
+    sha256_update(hash, data, length);
 }
 
 void palm_sha256_update_pair(const PalmSha256 *native, Sha256 *first, Sha256 *second,
                              const void *data, UInt32 length)
 {
     UInt32 prefix = first->buffered ? 64 - first->buffered : 0;
-    /* Different block boundaries need independent schedules. */
-    if (!native->entry || first->buffered != second->buffered ||
-        length < prefix + 64) {
-        palm_sha256_update(native, first, data, length);
-        palm_sha256_update(native, second, data, length);
-        return;
+    if (native->entry && first->buffered == second->buffered &&
+        length >= (prefix ? prefix : 64)) {
+        UInt8 scratch[2][64];
+        UInt32 blocks = (length - prefix) / 64;
+        UInt32 consumed = prefix + blocks * 64;
+        UInt32 request[20];
+        request[0] = (UInt32)((const UInt8 *)data + prefix);
+        request[1] = blocks | SHA256_ARMLET_PAIR;
+        request[2] = PreparePrefix(first, data, prefix, scratch[0]);
+        request[3] = request[2];
+        if (prefix && MemCmp(first->buffer, second->buffer, first->buffered) != 0)
+            request[3] = PreparePrefix(second, data, prefix, scratch[1]);
+        MemMove(request + 4, first->state, sizeof(first->state));
+        MemMove(request + 12, second->state, sizeof(second->state));
+        if (PceNativeCall(native->entry, request) == 1) {
+            const UInt8 *tail = (const UInt8 *)data + consumed;
+            CommitUpdate(first, request + 4, tail, length, consumed);
+            CommitUpdate(second, request + 12, tail, length, consumed);
+            return;
+        }
     }
-    if (prefix) {
-        sha256_update(first, data, prefix);
-        sha256_update(second, data, prefix);
-        data = (const UInt8 *)data + prefix;
-        length -= prefix;
-    }
-    UInt32 request[18];
-    request[0] = (UInt32)data;
-    request[1] = (length / 64) | SHA256_ARMLET_PAIR;
-    MemMove(request + 2, first->state, sizeof(first->state));
-    MemMove(request + 10, second->state, sizeof(second->state));
-    if (PceNativeCall(native->entry, request) != 1) {
-        sha256_update(first, data, length);
-        sha256_update(second, data, length);
-        return;
-    }
-    UInt32 consumed = length & ~63UL;
-    MemMove(first->state, request + 2, sizeof(first->state));
-    MemMove(second->state, request + 10, sizeof(second->state));
-    first->byteCountLow += consumed;
-    second->byteCountLow += consumed;
-    if (first->byteCountLow < consumed) ++first->byteCountHigh;
-    if (second->byteCountLow < consumed) ++second->byteCountHigh;
-    sha256_update(first, (const UInt8 *)data + consumed, length - consumed);
-    sha256_update(second, (const UInt8 *)data + consumed, length - consumed);
+    palm_sha256_update(native, first, data, length);
+    palm_sha256_update(native, second, data, length);
 }
 
 void palm_sha256_close(PalmSha256 *native)

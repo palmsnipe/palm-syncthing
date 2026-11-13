@@ -140,7 +140,9 @@ static UInt16 exercise(void)
     CHECK(digest_equal(actualBlock, expected), 48);
     sha256_init(&block);
     CHECK(storage_file_write(store, large + 64, 13, &block) == storageOk, 44);
-    CHECK(storage_file_write(store, large + 77, StrLen(large) - 77, &block) == storageOk, 45);
+    /* The next fragment completes just the buffered block. */
+    CHECK(storage_file_write(store, large + 77, 51, &block) == storageOk, 45);
+    CHECK(storage_file_write(store, large + 128, StrLen(large) - 128, &block) == storageOk, 49);
     CHECK(storage_file_finish(store) == storageOk, 37);
     sha256_init(&portable);
     sha256_update(&portable, large, StrLen(large));
@@ -152,6 +154,27 @@ static UInt16 exercise(void)
     sha256_final(&portable, expected);
     sha256_final(&block, actualBlock);
     CHECK(digest_equal(actualBlock, expected), 47);
+
+    /* Equal buffered lengths do not imply equal prefix bytes. */
+    Sha256 other;
+    sha256_init(&block);
+    sha256_init(&other);
+    sha256_update(&block, "a", 1);
+    sha256_update(&other, "b", 1);
+    palm_sha256_update_pair(&store->nativeHash, &block, &other, large, 63);
+    sha256_final(&block, actualBlock);
+    sha256_init(&portable);
+    sha256_update(&portable, "a", 1);
+    sha256_update(&portable, large, 63);
+    sha256_final(&portable, expected);
+    CHECK(digest_equal(actualBlock, expected), 50);
+    sha256_final(&other, actualBlock);
+    sha256_init(&portable);
+    sha256_update(&portable, "b", 1);
+    sha256_update(&portable, large, 63);
+    sha256_final(&portable, expected);
+    CHECK(digest_equal(actualBlock, expected), 51);
+
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
     CHECK(VFSFileOpen(cards[0], ROOT "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
