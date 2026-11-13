@@ -7,9 +7,9 @@ changed on the Palm.
 
 ## Screenshots
 
-| Sync in progress | Sync complete | Sync settings |
+| Sync in progress | Devices | Sync settings |
 | --- | --- | --- |
-| ![Connected peer, progress bar, and current file transfer](docs/screenshots/syncing.png) | ![Completed sync with download totals and last file](docs/screenshots/complete.png) | ![Peer, folder, SD card, and Palm Device ID settings](docs/screenshots/settings.png) |
+| ![Sync progress bar and current file transfer](docs/screenshots/syncing.png) | ![Paired desktop and its connected icon](docs/screenshots/devices.png) | ![Peer, folder, SD card, and Palm Device ID settings](docs/screenshots/settings.png) |
 
 Captured on a Tungsten E2 in CloudpilotEmu using the emulator test build.
 
@@ -44,8 +44,9 @@ Production builds display a setup error on devices without a qualified provider.
    The directory is bound to the pairing. Use a different card or move the old directory
    out of the way before pairing it with a different peer or folder.
 
-The dashboard shows the configured peer with an icon and label for its connection state.
-During a sync,
+The **Devices** tab shows the paired peer's name, address, and Device ID. The
+connection icon shows a check when connected, dots while connecting, and a cross when offline.
+This release supports one paired peer. On the **Sync** tab,
 the progress bar tracks the share's entries and the screen shows the current file and its
 transfer progress. The Palm reports completion because it does not advertise its local
 files to the peer. A remote rename

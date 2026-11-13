@@ -36,7 +36,7 @@ typedef struct {
     Char report[224];
     Char peerName[64];
     Char lastFile[STORAGE_PATH_MAX + 1];
-    Boolean completed, redraw;
+    Boolean completed, redraw, devicesTab;
     UInt32 paintTick;
     Char cardLabels[MAX_CARDS][24];
     Char *cardChoices[MAX_CARDS];
@@ -220,11 +220,7 @@ static void DrawBar(Coord y, UInt16 percent, Boolean waiting, UInt32 tick)
 
 static void DrawConnectionState(Boolean connected, Boolean connecting)
 {
-    const Char *label = connected ? "Connected" : connecting ? "Connecting" : "Offline";
-    FntSetFont(stdFont);
-    Coord left = 155 - FntCharsWidth(label, StrLen(label));
-    Coord x = left - 13;
-    const Coord y = 32;
+    const Coord x = 145, y = 43;
     RectangleType badge = {{x, y}, {8, 8}};
 
     WinSetForeColor(UIColorGetTableEntryIndex(connected ? UIObjectSelectedFill : UIObjectFrame));
@@ -240,7 +236,28 @@ static void DrawConnectionState(Boolean connected, Boolean connecting)
         WinDrawLine(x + 2, y + 2, x + 5, y + 5);
         WinDrawLine(x + 5, y + 2, x + 2, y + 5);
     }
-    TextLine(label, left, 31, 65, stdFont);
+}
+
+static void DrawDevices(const App *app, const SyncProgress *progress)
+{
+    UInt8 digest[32];
+    if (!device_id_parse(app->prefs.peer, digest)) {
+        TextLine("No paired devices", 5, 42, 150, boldFont);
+        TextLine("Add a peer in Options > Settings.", 5, 58, 150, stdFont);
+        return;
+    }
+    const Char *name = app->peerName[0] ? app->peerName : "Syncthing peer";
+    if (progress->peerName && progress->peerName[0]) name = progress->peerName;
+    TextLine(name, 5, 41, 133, boldFont);
+    DrawConnectionState(progress->authenticated, app->job != NULL);
+    TextLine(app->prefs.address, 5, 55, 150, stdFont);
+
+    Char id[DEVICE_ID_TEXT_SIZE];
+    device_id_format(digest, id);
+    id[23] = id[47] = '\0';
+    TextLine(id,      5, 73, 150, stdFont);
+    TextLine(id + 24, 5, 84, 150, stdFont);
+    TextLine(id + 48, 5, 95, 150, stdFont);
 }
 
 static void DrawDashboard(App *app)
@@ -257,25 +274,19 @@ static void DrawDashboard(App *app)
     app->paintTick = now;
     app->redraw = false;
 
-    RectangleType content = {{3, 14}, {154, 125}};
+    RectangleType content = {{3, 33}, {154, 106}};
     Boolean locked = WinScreenLock(winLockCopy) != NULL;
     WinPushDrawState();
     WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
     WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
     WinEraseRectangle(&content, 0);
-    TextLine("Devices", 5, 16, 100, boldFont);
+    if (app->devicesTab) {
+        DrawDevices(app, &progress);
+        goto done;
+    }
 
-    const Char *name = app->peerName[0] ? app->peerName : "Syncthing peer";
-    if (progress.peerName && progress.peerName[0]) name = progress.peerName;
-    if (!app->prefs.peer[0]) name = "No peer configured";
-    TextLine(name, 5, 31, 84, stdFont);
-    if (app->prefs.peer[0]) DrawConnectionState(progress.authenticated, app->job != NULL);
-    if (app->prefs.address[0]) TextLine(app->prefs.address, 5, 43, 150, stdFont);
-
-    WinSetForeColor(UIColorGetTableEntryIndex(UIFieldTextLines));
-    WinDrawLine(5, 58, 154, 58);
-    TextLine("Sync progress", 5, 62, 104, boldFont);
-    if (app->prefs.folder[0]) TextLine(app->prefs.folder, 93, 62, 62, stdFont);
+    TextLine("Sync progress", 5, 42, 82, boldFont);
+    if (app->prefs.folder[0]) TextLine(app->prefs.folder, 93, 42, 62, stdFont);
 
     UInt16 percent = app->completed ? 100 : 0;
     Char text[72];
@@ -294,8 +305,8 @@ static void DrawDashboard(App *app)
     } else {
         StrCopy(text, app->job ? "Preparing sync" : "Ready to sync");
     }
-    TextLine(text, 5, 76, 150, stdFont);
-    DrawBar(91, percent, app->job && !progress.hasTotal, now);
+    TextLine(text, 5, 58, 150, stdFont);
+    DrawBar(73, percent, app->job && !progress.hasTotal, now);
 
     const Char *status = app->status;
     const Char *newline = StrChr(status, '\n');
@@ -303,10 +314,10 @@ static void DrawDashboard(App *app)
     const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
-                      5, 103, 150);
+                      5, 92, 150);
 
     if (progress.file && *progress.file) {
-        TextLine(progress.file, 5, 116, 149, boldFont);
+        TextLine(progress.file, 5, 108, 149, boldFont);
         if (progress.transferring) {
             UInt16 filePercent = progress.fileSize ?
                 Ratio(progress.fileBytes, progress.fileSize, 100) : 100;
@@ -317,22 +328,23 @@ static void DrawDashboard(App *app)
                 StrPrintF(text, "%lu / %lu KiB  (%u%%)",
                     progress.fileBytes / 1024, (progress.fileSize + 1023) / 1024, filePercent);
             }
-            TextLine(text, 5, 128, 150, stdFont);
+            TextLine(text, 5, 123, 150, stdFont);
         } else {
-            TextLine("Checking the SD copy", 5, 128, 150, stdFont);
+            TextLine("Checking the SD copy", 5, 123, 150, stdFont);
         }
     } else {
         const Char *recent = progress.lastDownloaded && progress.lastDownloaded[0] ?
             progress.lastDownloaded : app->lastFile;
         if (*recent) {
             if (app->completed && newline)
-                TextLine(newline + 1, 5, 115, 150, stdFont);
-            TextLine("Last:", 5, 128, 28, stdFont);
-            TextLine(recent, 29, 128, 126, stdFont);
+                TextLine(newline + 1, 5, 108, 150, stdFont);
+            TextLine("Last:", 5, 123, 28, stdFont);
+            TextLine(recent, 29, 123, 126, stdFont);
         } else if (newline && status != newline + 1) {
-            TextLine(newline + 1, 5, 116, 150, stdFont);
+            TextLine(newline + 1, 5, 108, 150, stdFont);
         }
     }
+done:
     WinPopDrawState();
     if (locked) WinScreenUnlock();
 }
@@ -340,13 +352,20 @@ static void DrawDashboard(App *app)
 static void UpdateControls(App *app)
 {
     FormType *form = FrmGetActiveForm();
+    UInt16 sync = FrmGetObjectIndex(form, SyncButton);
     CtlSetEnabled(Object(SyncButton), app->job == NULL);
     UInt16 stop = FrmGetObjectIndex(form, StopButton);
     UInt16 details = FrmGetObjectIndex(form, DetailsButton);
-    if (app->job) {
+    if (app->devicesTab) {
+        FrmHideObject(form, sync);
+        FrmHideObject(form, stop);
+        FrmHideObject(form, details);
+    } else if (app->job) {
+        FrmShowObject(form, sync);
         FrmHideObject(form, details);
         FrmShowObject(form, stop);
     } else {
+        FrmShowObject(form, sync);
         FrmHideObject(form, stop);
         if (app->report[0]) FrmShowObject(form, details);
         else FrmHideObject(form, details);
@@ -389,6 +408,8 @@ static Boolean MainEvent(App *app, EventPtr event)
     switch (event->eType) {
     case frmOpenEvent:
     case frmUpdateEvent:
+        FrmSetControlGroupSelection(FrmGetActiveForm(), 1,
+            app->devicesTab ? DevicesTab : SyncTab);
         FrmDrawForm(FrmGetActiveForm());
         UpdateControls(app);
         DrawDashboard(app);
@@ -396,13 +417,19 @@ static Boolean MainEvent(App *app, EventPtr event)
     case menuEvent:
         if (event->data.menu.itemID != SettingsMenuItem) return false;
         if (app->job) {
-            SetStatus(app, "Stop sync before changing settings.");
+            ShowNotice("Stop sync before changing settings.");
         } else {
             FrmGotoForm(SettingsForm);
         }
         return true;
     case ctlSelectEvent:
         switch (event->data.ctlSelect.controlID) {
+        case SyncTab:
+        case DevicesTab:
+            app->devicesTab = event->data.ctlSelect.controlID == DevicesTab;
+            UpdateControls(app);
+            DrawDashboard(app);
+            return true;
         case SyncButton:
             BeginSync(app);
             return true;

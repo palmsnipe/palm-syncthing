@@ -15,6 +15,8 @@
 #define SettingsDoneButton 1051
 #define MainMenu 1052
 #define SettingsMenuItem 1053
+#define SyncTab 1054
+#define DevicesTab 1055
 #define ReportAlert 1100
 #define SetupAlert 1101
 #define AppName 1000

@@ -8,6 +8,8 @@ FORM ID MainForm AT (0 0 160 160)
 MENUID MainMenu
 BEGIN
     TITLE "PalmSyncthing"
+    PUSHBUTTON "Sync" ID SyncTab AT (5 17 73 14) GROUP 1
+    PUSHBUTTON "Devices" ID DevicesTab AT (81 17 74 14) GROUP 1
     BUTTON "Sync Now" ID SyncButton AT (5 142 58 14)
     BUTTON "Stop" ID StopButton AT (69 142 39 14) NONUSABLE
     BUTTON "Details" ID DetailsButton AT (69 142 46 14) NONUSABLE
