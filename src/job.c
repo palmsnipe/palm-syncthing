@@ -409,9 +409,13 @@ static Boolean TlsHandshake(SyncJob *job, Boolean first)
     PalmTlsSessionOpenResult result = { .structSize = sizeof(result) };
     Err error;
     if (first) {
+        UInt32 options = PALM_TLS_SESSION_COOPERATIVE;
+#ifdef PALMSYNCTHING_BENCHMARK
+        options |= PALM_TLS_SESSION_PROFILE;
+#endif
         PalmTlsPinnedSessionParams params = {
             .structSize = sizeof(params), .netRefNum = job->net,
-            .socket = job->socket, .options = PALM_TLS_SESSION_COOPERATIVE,
+            .socket = job->socket, .options = options,
             .timeoutTicks = job->timeout,
             .certificateP = job->identity->certificate,
             .certificateLength = job->identity->certificateLength,
@@ -872,11 +876,14 @@ void sync_benchmark_save(const SyncJob *job)
 {
     if (!job->finish || job->error || job->stop || job->skipped || job->conflicts) return;
     UInt32 finished = TimGetTicks();
-    Char record[300];
+    PalmTlsSessionProfile profile = { .structSize = PALM_TLS_SESSION_PROFILE_SIZE };
+    if (PalmTlsLibGetSessionProfile(job->tls.ref, job->session, &profile) != errNone ||
+        !profile.handshake.complete) return;
+    Char record[420];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
-        ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
         (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
         job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
         finished - job->indexDone, finished - job->started,
@@ -886,6 +893,10 @@ void sync_benchmark_save(const SyncJob *job)
         job->storage.writeHashTicks, job->blockHashTicks, job->downloadEventTicks,
         job->publishTicks, job->fileReadyEventTicks, job->fileBlockedEventTicks,
         job->fileTlsStalls);
+    UInt16 at = StrLen(record);
+    for (UInt16 i = 0; i < palmTlsHsPhaseCount; ++i)
+        at += StrPrintF(record + at, ",%lu", profile.handshake.ticks[i]);
+    StrPrintF(record + at, "\n");
     const Char *path = "/PalmSyncthing/PSYNC.BEN";
     FileRef file;
     UInt32 written;
