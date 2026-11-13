@@ -17,7 +17,9 @@ APP_NAME := PalmSyncthing
 APP_ID := PalmSyncthing
 APP_CREATOR := PSyn
 APP_TYPE := appl
-ifeq ($(EMULATOR_TEST),1)
+ifeq ($(BENCHMARK),1)
+BUILD_DIR ?= $(ROOT)/build/benchmark
+else ifeq ($(EMULATOR_TEST),1)
 BUILD_DIR ?= $(ROOT)/build/emulator
 else
 BUILD_DIR ?= $(ROOT)/build
@@ -41,6 +43,12 @@ CFLAGS := $(ABI_FLAGS) -std=gnu17 -Os -Wall -Wextra -Wno-unused-parameter \
 	-I$(ROOT)/resources -I$(PALM_TLS_ROOT)/library/include $(SDK_INCLUDES)
 ifeq ($(EMULATOR_TEST),1)
 CFLAGS += -DPALMSYNCTHING_EMULATOR_TEST
+endif
+ifeq ($(BENCHMARK),1)
+ifneq ($(EMULATOR_TEST),1)
+$(error BENCHMARK=1 requires EMULATOR_TEST=1)
+endif
+CFLAGS += -DPALMSYNCTHING_BENCHMARK
 endif
 LDFLAGS := $(ABI_FLAGS) -Os -nostartfiles -Wl,--gc-sections \
 	-Wl,-T,$(ROOT)/linker.lkr -Wl,-Map,$(BUILD_DIR)/$(APP_ID).map

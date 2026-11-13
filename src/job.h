@@ -44,6 +44,9 @@ void sync_card_removed(SyncJob *job, UInt16 volume);
 void sync_status(const SyncJob *job, Char *out);
 void sync_progress(const SyncJob *job, SyncProgress *progress);
 Boolean sync_report(const SyncJob *job, Char *out);
+#ifdef PALMSYNCTHING_BENCHMARK
+void sync_benchmark_save(const SyncJob *job);
+#endif
 void sync_free(SyncJob *job);
 
 #endif

@@ -74,3 +74,37 @@ For the VFS recovery probe, run `make storage-probe` and install
 `build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.
 Launch StorageProbe and check for `Storage result: 0`. The probe injects failures between
 renames and before backup removal.
+
+## Sync benchmark
+
+The benchmark measures a fresh sync of one 2 MiB file and sixteen 4 KiB files,
+then repeats with the same card to measure an unchanged sync. It runs against a
+temporary stock Syncthing instance on loopback and checks every resulting file
+against the source after each run.
+
+On macOS with Python 3.11 or later, prepare a disposable E2 session using the
+emulator setup above. Pair it with a dedicated test Syncthing identity and an
+empty FAT card. Set the Palm address to `127.0.0.1:22000` or the port passed
+to the runner, and use the same folder ID in both places. Save the session and
+the paired card image separately **before the first sync**, then stop the
+test Syncthing instance so the runner can use its port. The runner creates
+its own share and uses copies of the session, card, and test desktop keys.
+
+```sh
+make EMULATOR_TEST=1 BENCHMARK=1 test
+python3 tools/benchmark.py \
+  --emulator /path/to/cp-uarm --syncthing /path/to/syncthing \
+  --session /path/to/paired-e2.img --card /path/to/empty-paired-card.img \
+  --desktop-identity /path/to/test-syncthing-config \
+  --palm-id YOUR_TEST_PALM_DEVICE_ID --folder YOUR_TEST_FOLDER_ID \
+  --prc build/benchmark/PalmSyncthing.prc \
+  --library ../palm-tls/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.prc \
+  --output build/benchmark-baseline
+```
+
+The runner defaults to three fresh/unchanged pairs at 300 MIPS. It writes raw
+Palm tick counts and host wall time to `results.csv`, with hashes of the inputs
+and emulator settings in `metadata.json`. Palm timings cover connection setup,
+TLS, index reception, and file processing through BEP Close. Use the same
+session, card, emulator speed, and desktop peer when comparing builds. Emulator
+wall time is a comparison baseline and does not predict physical Palm speeds.

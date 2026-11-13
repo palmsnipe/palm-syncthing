@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Measure PalmSyncthing against a disposable local Syncthing instance on macOS."""
+import argparse
+import csv
+import hashlib
+import json
+import platform
+import queue
+import random
+import shutil
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RECORD = "PSYNC.BEN"
+FIELDS = ("ticks_per_second", "setup_ticks", "tls_ticks", "index_ticks",
+          "files_ticks", "total_ticks", "downloaded", "unchanged", "blocks", "bytes")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def until(predicate, timeout, what):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.2)
+    raise TimeoutError(what)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+class Emulator:
+    def __init__(self, command, log):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, bufsize=1)
+        self.messages = queue.Queue()
+        self.log = log
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.process.stdout:
+            self.log.write(line)
+            self.messages.put(line)
+        self.messages.put(None)
+
+    def send(self, command, expected, timeout=10):
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                line = self.messages.get(timeout=deadline - time.monotonic())
+            except queue.Empty:
+                break
+            if line is None:
+                raise RuntimeError("emulator exited")
+            if expected in line:
+                return True
+        return False
+
+    def require(self, command, expected, timeout=10):
+        if not self.send(command, expected, timeout):
+            raise TimeoutError(f"emulator command timed out: {command}")
+
+    def close(self):
+        stop(self.process)
+        self.reader.join()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+def cli_path(path):
+    if any(ch in str(path) for ch in ('"', "\r", "\n")):
+        raise ValueError("emulator paths cannot contain quotes or line breaks")
+    return f'"{path}"'
+
+
+def make_share(share):
+    share.mkdir()
+    sizes = {"large.bin": 2 * 1024 * 1024}
+    sizes.update({f"notes/item-{i:02d}.txt": 4096 for i in range(16)})
+    for i, (name, size) in enumerate(sizes.items()):
+        path = share / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(random.Random(i).randbytes(size))
+    return sizes
+
+
+def make_config(args, home, share):
+    subprocess.run([args.syncthing, "generate", f"--home={home}"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for name in ("cert.pem", "key.pem"):
+        shutil.copyfile(args.desktop_identity / name, home / name)
+    desktop_id = subprocess.check_output(
+        [args.syncthing, "device-id", f"--home={home}"], text=True).strip()
+    path = home / "config.xml"
+    doc = ET.parse(path)
+    root = doc.getroot()
+    for elem in list(root):
+        if elem.tag in ("folder", "device"):
+            root.remove(elem)
+    for ident in (desktop_id, args.palm_id):
+        device = ET.SubElement(root, "device", id=ident, compression="never")
+        ET.SubElement(device, "address").text = "dynamic"
+    folder = ET.SubElement(root, "folder", id=args.folder, path=str(share), type="sendonly",
+                           fsWatcherEnabled="false")
+    for ident in (desktop_id, args.palm_id):
+        ET.SubElement(folder, "device", id=ident)
+    root.find("gui").set("enabled", "false")
+    options = root.find("options")
+    for key, value in {"listenAddress": f"tcp://127.0.0.1:{args.port}",
+                       "globalAnnounceEnabled": "false", "localAnnounceEnabled": "false",
+                       "natEnabled": "false", "relaysEnabled": "false",
+                       "crashReportingEnabled": "false", "urAccepted": "-1"}.items():
+        options.find(key).text = value
+    doc.write(path, encoding="utf-8")
+
+
+def read_card(image, mount, share, sizes):
+    attach = subprocess.check_output(["hdiutil", "attach", "-readonly", "-nobrowse",
+                                      "-mountpoint", mount, image], text=True, timeout=30)
+    disk = attach.split()[0]
+    try:
+        dest = mount / "PalmSyncthing"
+        record = (dest / RECORD).read_text().strip()
+        values = [int(value) for value in record.split(",")]
+        if len(values) != len(FIELDS):
+            raise ValueError(f"unexpected benchmark record: {record!r}")
+        for name in sizes:
+            if digest(dest / name) != digest(share / name):
+                raise ValueError(f"download differs from source: {name}")
+        return dict(zip(FIELDS, values))
+    finally:
+        subprocess.run(["hdiutil", "detach", disk], check=True,
+                       stdout=subprocess.DEVNULL, timeout=30)
+
+
+def measure(args, emulator, phase, work, share, sizes, server_log):
+    before = server_log.stat().st_size
+    start = time.monotonic()
+    emulator.require("tap 61 297", "tap queued")
+
+    def completed():
+        with server_log.open() as log:
+            log.seek(before)
+            return "closed by remote: Sync complete" in log.read()
+
+    try:
+        until(completed, args.timeout, f"{phase} sync did not complete")
+    except TimeoutError:
+        failed = args.output / f"{phase}-failed.png"
+        emulator.send(f"screenshot {cli_path(failed)}", "screenshot saved", timeout=5)
+        raise
+    wall = time.monotonic() - start
+    # The server sees BEP Close just before the Palm finishes the event and writes the row.
+    time.sleep(1)
+    image = work / f"{phase}.img"
+    emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
+    row = read_card(image, work / "mount", share, sizes)
+    cold = phase == "fresh"
+    if (row["downloaded"], row["unchanged"], row["bytes"]) != (
+            len(sizes) if cold else 0, 0 if cold else len(sizes), sum(sizes.values()) if cold else 0):
+        raise ValueError(f"unexpected workload result for {phase}: {row}")
+    if ((row["blocks"] > 0) != cold or row["ticks_per_second"] <= 0 or
+            row["total_ticks"] != sum(row[field] for field in FIELDS[1:5])):
+        raise ValueError(f"inconsistent timings or block count: {row}")
+    return {"case": phase, **row, "host_seconds": round(wall, 3)}
+
+
+def run(args):
+    args.output.mkdir(parents=True, exist_ok=False)
+    server_log = args.output / "syncthing.log"
+    with tempfile.TemporaryDirectory(prefix="palmsyncthing-bench-") as temporary:
+        work = Path(temporary)
+        (work / "mount").mkdir()
+        share, home = work / "share", work / "syncthing"
+        sizes = make_share(share)
+        make_config(args, home, share)
+        inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
+        metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
+        metadata.update({"schema": 1, "mips": args.mips, "device": "Tungsten E2",
+                         "runs": args.runs, "host": platform.platform(), "files": sizes,
+                         "fixture_sha256": {name: digest(share / name) for name in sizes},
+                         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                                              cwd=ROOT, text=True).strip(),
+                         "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"],
+                                                               cwd=ROOT))})
+        (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        for key in ("prc", "library"):
+            shutil.copyfile(getattr(args, key), work / f"{key}.prc")
+        with server_log.open("w") as log:
+            server = subprocess.Popen([args.syncthing, "serve", f"--home={home}", "--no-browser",
+                                       "--no-restart", "--no-upgrade"], stdout=log, stderr=log)
+        rows = []
+        try:
+            until(lambda: "Completed initial scan" in server_log.read_text(), 30,
+                  "Syncthing did not finish its initial scan")
+            for run_number in range(1, args.runs + 1):
+                session, card = work / "session.img", work / "card.img"
+                shutil.copyfile(args.session, session)
+                shutil.copyfile(args.card, card)
+                with (args.output / f"emulator-{run_number}.log").open("w", buffering=1) as log:
+                    emulator = Emulator([str(args.emulator), "--device", "e2", "--net-native",
+                                         "--no-sound", "--mips", str(args.mips), str(session)], log)
+                    try:
+                        until(lambda: emulator.send("automation-status", "automation ready", 1),
+                              30, "Palm OS not ready")
+                        emulator.require(f"mount {cli_path(card)}", "CMD5")
+                        time.sleep(2)
+                        emulator.require('launch "Launcher"', "launch successful")
+                        for key in ("library", "prc"):
+                            emulator.require(f"install {cli_path(work / (key + '.prc'))}",
+                                             "installation successful")
+                        emulator.require('launch "PalmSyncthing"', "launch successful")
+                        time.sleep(1)
+                        for phase in ("fresh", "unchanged"):
+                            row = measure(args, emulator, phase, work, share, sizes, server_log)
+                            row = {"run": run_number, **row}
+                            with (args.output / "results.csv").open(
+                                    "a", newline="") as csv_file:
+                                writer = csv.DictWriter(csv_file, fieldnames=row)
+                                if not rows:
+                                    writer.writeheader()
+                                writer.writerow(row)
+                            rows.append(row)
+                            elapsed = row["total_ticks"] / row["ticks_per_second"]
+                            print(f"Run {run_number}/{args.runs} {phase}: {elapsed:.2f} s",
+                                  flush=True)
+                    finally:
+                        emulator.close()
+        finally:
+            stop(server)
+    for phase in ("fresh", "unchanged"):
+        samples = [r for r in rows if r["case"] == phase]
+        total = statistics.median(r["total_ticks"] / r["ticks_per_second"] for r in samples)
+        file_time = statistics.median(r["files_ticks"] / r["ticks_per_second"] for r in samples)
+        print(f"{phase}: {total:.2f} s total, {file_time:.2f} s checking/transferring files")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("emulator", "syncthing", "session", "card", "desktop-identity",
+                 "prc", "library", "output"):
+        parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument("--palm-id", required=True)
+    parser.add_argument("--folder", required=True)
+    parser.add_argument("--port", type=int, default=22000)
+    parser.add_argument("--mips", type=int, default=300)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
+    args = parser.parse_args()
+    if min(args.mips, args.runs, args.timeout, args.port) < 1 or args.port > 65535:
+        parser.error("MIPS, runs, timeout, and port must be positive, and port must fit in 16 bits")
+    if platform.system() != "Darwin":
+        parser.error("the benchmark uses macOS hdiutil to verify exported FAT images")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

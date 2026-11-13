@@ -51,6 +51,10 @@ struct SyncJob {
     Char lastDownloaded[BEP_PATH_MAX + 1];
     UInt32 downloaded, unchanged, skipped, conflicts;
     UInt32 unsafePaths, caseCollisions, symlinks, tooLarge, invalidFiles, changedRemote;
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 started, tlsStarted, tlsDone, indexDone, blocks;
+    uint64_t bytes;
+#endif
     UInt16 txAt, txEnd;
     UInt8 tx[TX_SIZE];
     UInt8 rx[RX_SIZE];
@@ -212,6 +216,14 @@ static void CompleteEntry(SyncJob *job)
     ++job->processed;
 }
 
+static void SetIndexed(SyncJob *job, Boolean indexed)
+{
+    job->indexed = indexed;
+#ifdef PALMSYNCTHING_BENCHMARK
+    if (indexed) job->indexDone = TimGetTicks();
+#endif
+}
+
 static Boolean RequestBlock(SyncJob *job)
 {
     if (!manifest_block(&job->manifest, job->blockNumber, &job->block))
@@ -266,7 +278,7 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
             job->cluster = *cluster;
             job->configured = true;
             job->needIndex = true;
-            job->indexed = cluster->max_sequence == 0;
+            SetIndexed(job, cluster->max_sequence == 0);
             job->since = TimGetTicks();
         }
         return 0;
@@ -306,7 +318,7 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
             break;
         job->gotIndex = true;
         job->lastSequence = index->last_sequence;
-        job->indexed = job->lastSequence >= job->cluster.max_sequence;
+        SetIndexed(job, job->lastSequence >= job->cluster.max_sequence);
         return 0;
     }
     case BEP_RESPONSE_BEGIN:
@@ -339,6 +351,10 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
             return 1;
         }
         ++job->blockNumber;
+#ifdef PALMSYNCTHING_BENCHMARK
+        ++job->blocks;
+        job->bytes += job->blockReceived;
+#endif
         job->readyToPublish = job->blockNumber == job->entry.blocks;
         return 0;
     }
@@ -358,6 +374,9 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
 
 static Boolean BeginBep(SyncJob *job)
 {
+#ifdef PALMSYNCTHING_BENCHMARK
+    job->tlsDone = TimGetTicks();
+#endif
     bep_parser_init(&job->parser, job->settings->folder, job->identity->fingerprint,
                     job->settings->peer, Receive, job);
     UInt32 now = TimGetSeconds();
@@ -586,12 +605,18 @@ static Boolean BepStep(SyncJob *job)
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const Char **error)
 {
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 started = TimGetTicks();
+#endif
     SyncJob *job = MemPtrNew(sizeof(*job));
     if (!job) {
         *error = "Not enough Palm memory.";
         return NULL;
     }
     MemSet(job, sizeof(*job), 0);
+#ifdef PALMSYNCTHING_BENCHMARK
+    job->started = started;
+#endif
     job->settings = settings;
     job->identity = identity;
     job->socket = -1;
@@ -682,6 +707,9 @@ static Boolean Connect(SyncJob *job)
         return Fail(job, "Could not configure TLS socket.", error);
     job->since = TimGetTicks();
     job->state = JOB_TLS;
+#ifdef PALMSYNCTHING_BENCHMARK
+    job->tlsStarted = job->since;
+#endif
     return true;
 }
 
@@ -785,6 +813,30 @@ Boolean sync_report(const SyncJob *job, Char *out)
         job->tooLarge, job->invalidFiles, job->changedRemote);
     return true;
 }
+
+#ifdef PALMSYNCTHING_BENCHMARK
+void sync_benchmark_save(const SyncJob *job)
+{
+    if (!job->finish || job->error || job->stop || job->skipped || job->conflicts) return;
+    UInt32 finished = TimGetTicks();
+    Char record[300];
+    /* The fixed workload fits a 32-bit byte count on Palm OS. */
+    StrPrintF(record,
+        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
+        job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
+        finished - job->indexDone, finished - job->started,
+        job->downloaded, job->unchanged, job->blocks, (UInt32)job->bytes);
+    const Char *path = "/PalmSyncthing/PSYNC.BEN";
+    FileRef file;
+    UInt32 written;
+    if (job->bytes <= UINT32_MAX && VFSFileOpen(job->storage.volume, path,
+            vfsModeWrite | vfsModeCreate | vfsModeTruncate, &file) == errNone) {
+        VFSFileWrite(file, StrLen(record), record, &written);
+        VFSFileClose(file);
+    }
+}
+#endif
 
 void sync_free(SyncJob *job)
 {

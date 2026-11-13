@@ -539,6 +539,9 @@ static void EventLoop(App *app)
             sync_status(app->job, status);
             if (StrCompare(status, app->status) != 0) SetStatus(app, status);
             if (!running) {
+#ifdef PALMSYNCTHING_BENCHMARK
+                sync_benchmark_save(app->job);
+#endif
                 SyncProgress progress;
                 sync_progress(app->job, &progress);
                 Copy(app->peerName, progress.peerName, sizeof(app->peerName));
