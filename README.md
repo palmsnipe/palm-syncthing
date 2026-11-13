@@ -27,11 +27,17 @@ make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
 The installable app is `build/PalmSyncthing.prc`. Install the ARM PalmTLS PRC with TLS 1.3
 and pinned-client support as a separate library.
 
-PalmTLS requires a qualified cryptographic random provider to generate a device identity
-and open a pinned TLS session. The Tungsten E2's built-in provider has not been qualified.
-Production builds display a setup error on devices without a qualified provider.
+The normal builds support opt-in experimental pairing on the Tungsten E2.
+In **Options → Settings → Collect seed**, accept the trial prompt and draw loops or change direction until the
+progress bar fills. Lift the stylus and tap **Use seed**. The Palm counts 256 move
+samples whose raw position and timing change during drawing. The app
+stores the Device ID and private key internally and keeps the random generator
+in RAM. Collect a fresh seed after leaving or resetting the app to sync again.
+The unpredictability of this input still needs to be measured on a physical E2.
 
 ## Setup
+
+Collect a seed as described above before using the normal build on a Tungsten E2.
 
 1. On the Palm, open **Options → Settings → Show ID QR**. Scan the code with
    a QR reader and paste its text into **Add Remote Device** in Syncthing.
@@ -114,6 +120,11 @@ the Palm UI. It relaunches PalmSyncthing before syncing two shares and checks
 their exported files byte-for-byte and the desktop log for exactly one TLS
 connection. The input session is copied. Logs and screenshots are kept under
 `build/emulator-test-*`. Set `CP_UARM` if your CloudpilotEmu binary is elsewhere.
+
+To exercise stylus pairing with the ordinary app and library builds, use
+`make test-stylus-pairing E2_SESSION=/path/to/clean-e2.img SYNCTHING=/path/to/syncthing`.
+It drives the capture screen twice, verifies the same Device ID across an app
+relaunch, and checks the resulting files on a disposable FAT image.
 
 For the VFS recovery probe, run `make storage-probe` and install
 `build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.

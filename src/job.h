@@ -39,6 +39,16 @@ typedef struct {
     Boolean authenticated, hasTotal, transferring, completed;
 } SyncProgress;
 
+typedef struct {
+    UInt16 ref;
+    Boolean loaded, open;
+} SyncRandom;
+
+extern const Char syncRandomNeeded[];
+const Char *sync_seed_random(SyncRandom *tls, const PalmTlsStylusSample *samples,
+                            UInt16 count);
+void sync_close_random(SyncRandom *tls);
+
 Boolean sync_parse_address(const Char *input, UInt32 *address, UInt16 *port);
 const Char *sync_generate_identity(SyncIdentity *identity);
 /* Settings, identity, and folder profiles are borrowed until sync_free. */

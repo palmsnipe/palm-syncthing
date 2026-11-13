@@ -37,3 +37,9 @@
 #define AppVersion 1000
 #define AppVersionText "0.2.0"
 #endif
+
+#define StylusButton 1110
+#define StylusForm 1111
+#define StylusAcceptButton 1112
+#define StylusCancelButton 1113
+#define StylusWarning 1114

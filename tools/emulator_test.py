@@ -64,6 +64,24 @@ def open_settings(emulator):
     tap(emulator, 32, 21)
 
 
+def collect_stylus(emulator, output, label):
+    open_settings(emulator)
+    tap(emulator, 123, 93)  # Collect seed
+    screenshot(emulator, output, f"{label}-warning")
+    tap(emulator, 35, 146)  # Continue
+    # A stroke command interpolates four events between each pair of points.
+    # Allow for Palm OS coalescing move events within the gesture.
+    loop = (86, 106, 234, 106, 234, 211, 86, 211)
+    points = loop * 48 + loop[:2]
+    emulator.require("stroke " + " ".join(map(str, points)), "stroke queued")
+    time.sleep(21)
+    screenshot(emulator, output, f"{label}-captured")
+    tap(emulator, 28, 149)  # Use seed
+    time.sleep(2)
+    screenshot(emulator, output, f"{label}-accepted")
+    tap(emulator, 24, 149)  # Done
+
+
 def get_palm_id(emulator, output):
     open_settings(emulator)
     tap(emulator, 89, 149)  # Show ID QR
@@ -169,6 +187,8 @@ def run(args, work, emulator):
         emulator.require(f"install {cli_path(prc)}", "installation successful")
     emulator.require("launch PalmSyncthing", "launch successful")
     time.sleep(1.5)
+    if args.stylus:
+        collect_stylus(emulator, output, "first-seed")
     palm_id = get_palm_id(emulator, output)
 
     home, mount = work / "syncthing", work / "mount"
@@ -189,6 +209,11 @@ def run(args, work, emulator):
     emulator.require("launch PalmSyncthing", "launch successful")
     time.sleep(1)
     import_settings(emulator, output)
+    if args.stylus:
+        if get_palm_id(emulator, output) != palm_id:
+            raise RuntimeError("The Palm Device ID changed after relaunch")
+        # The identity persists, but a fresh capture seeds this app launch.
+        collect_stylus(emulator, output, "second-seed")
     add_folders(emulator)
     screenshot(emulator, output, "folders")
 
@@ -216,8 +241,10 @@ def main():
     parser.add_argument("--emulator", type=Path, required=True, help="CloudpilotEmu cp-uarm binary")
     parser.add_argument("--syncthing", type=Path, required=True, help="stock Syncthing binary")
     parser.add_argument("--session", type=Path, required=True, help="initialized, unpaired E2 session")
-    parser.add_argument("--prc", type=Path, required=True, help="EMULATOR_TEST=1 app PRC")
-    parser.add_argument("--library", type=Path, required=True, help="PalmTLS test-random TLS 1.3 PRC")
+    parser.add_argument("--prc", type=Path, required=True, help="PalmSyncthing PRC")
+    parser.add_argument("--library", type=Path, required=True, help="ARM PalmTLS TLS 1.3 PRC")
+    parser.add_argument("--stylus", action="store_true",
+                        help="collect stylus input using ordinary app and TLS builds")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
     parser.add_argument("--timeout", type=int, default=60, help="Sync All timeout in seconds")
     args = parser.parse_args()

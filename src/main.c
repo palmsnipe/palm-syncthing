@@ -1,5 +1,6 @@
 #include <PalmOS.h>
 #include <NotifyMgr.h>
+#include <PceNativeCall.h>
 #include <UIColor.h>
 #include <VFSMgr.h>
 #include "device_id.h"
@@ -23,6 +24,7 @@
 #define PEER_FILE "/PALMSYNC.TXT"
 #define PEER_FILE_HEADER "PalmSyncthing Peer 1"
 #define PEER_FILE_MAX 128
+#define TUNGSTEN_E2_DEVICE_ID 0x5A697234UL
 
 typedef struct {
     Char address[22];
@@ -54,6 +56,13 @@ typedef struct {
     UInt8 deviceQr[qrcodegen_BUFFER_LEN_FOR_VERSION(DEVICE_QR_VERSION)];
     SyncSettings settings;
     SyncJob *job;
+    SyncRandom pairingRandom;
+    PalmTlsStylusSample *stylusSamples;
+    MemHandle stylusArmlet;
+    NativeFuncType *readStylus;
+    UInt16 stylusCount, stylusPoints, stylusStrokeStart;
+    Boolean stylusDown;
+    Coord stylusX, stylusY;
     SyncFolder queue[SYNC_MAX_FOLDERS];
     Char status[152];
     Char report[224];
@@ -870,6 +879,153 @@ static Boolean IdentityQrEvent(const App *app, const EventType *event)
     return false;
 }
 
+static void ClearStylusSamples(App *app)
+{
+    if (app->stylusSamples) {
+        volatile UInt8 *bytes = (volatile UInt8 *)app->stylusSamples;
+        UInt16 length = sizeof(*app->stylusSamples) * PALM_TLS_STYLUS_MAX_POINTS;
+        while (length--) *bytes++ = 0;
+        MemPtrFree(app->stylusSamples);
+        app->stylusSamples = NULL;
+    }
+    if (app->stylusArmlet) {
+        if (app->readStylus) MemHandleUnlock(app->stylusArmlet);
+        DmReleaseResource(app->stylusArmlet);
+        app->stylusArmlet = NULL;
+        app->readStylus = NULL;
+    }
+    app->stylusCount = app->stylusPoints = app->stylusStrokeStart = 0;
+    app->stylusDown = false;
+}
+
+static void StartStylus(App *app)
+{
+    UInt32 device = 0;
+    if (FtrGet(sysFtrCreator, sysFtrNumOEMDeviceID, &device) != errNone ||
+        device != TUNGSTEN_E2_DEVICE_ID) {
+        ShowNotice("Stylus seeding currently requires a Tungsten E2.");
+        return;
+    }
+    if (FrmAlert(StylusWarning) != 0) return;
+    app->stylusArmlet = DmGetResource('armc', 2);
+    if (app->stylusArmlet)
+        app->readStylus = MemHandleLock(app->stylusArmlet);
+    if (app->readStylus)
+        app->stylusSamples = MemPtrNew(sizeof(*app->stylusSamples) *
+            PALM_TLS_STYLUS_MAX_POINTS);
+    if (!app->stylusSamples) {
+        ClearStylusSamples(app);
+        ShowNotice("Could not start stylus capture.");
+        return;
+    }
+    FrmPopupForm(StylusForm);
+}
+
+_Static_assert(3 * PALM_TLS_STYLUS_POINTS <= PALM_TLS_STYLUS_MAX_POINTS,
+    "Stylus capture buffer cannot hold all stroke boundaries");
+
+static const RectangleType stylusPad = {{5, 42}, {150, 70}};
+
+static void DrawStylusCount(const App *app)
+{
+    RectangleType status = {{4, 115}, {152, 24}};
+    Boolean enough = app->stylusPoints >= PALM_TLS_STYLUS_POINTS;
+    WinEraseRectangle(&status, 0);
+    WinPushDrawState();
+    DrawBar(117, Ratio(app->stylusPoints, PALM_TLS_STYLUS_POINTS, 100), false, 0);
+    WinPopDrawState();
+    const Char *hint = enough ? (app->stylusDown ? "Lift the stylus." : "Ready to use seed.") :
+        "Keep drawing.";
+    WinDrawChars(hint, StrLen(hint), 5, 127);
+    CtlSetEnabled(Object(StylusAcceptButton), enough && !app->stylusDown);
+}
+
+static Boolean CaptureStylus(App *app, const EventType *event)
+{
+    if (FrmGetActiveFormID() != StylusForm || !app->stylusSamples) return false;
+    UInt16 phase;
+    PointType raw = {0};
+    UInt32 tick = TimGetTicks();
+    switch (event->eType) {
+    case penDownEvent:
+        if (app->stylusDown || app->stylusPoints >= PALM_TLS_STYLUS_POINTS ||
+            !RctPtInRectangle(event->screenX, event->screenY, &stylusPad))
+            return false;
+        if (PceNativeCall(app->readStylus, &raw) != errNone) return true;
+        app->stylusDown = true;
+        app->stylusStrokeStart = app->stylusCount;
+        phase = PALM_TLS_STYLUS_DOWN;
+        break;
+    case penMoveEvent: {
+        if (!app->stylusDown) return false;
+        /* Draw even when a move repeats the last captured position or tick. */
+        if (RctPtInRectangle(event->screenX, event->screenY, &stylusPad) &&
+            RctPtInRectangle(app->stylusX, app->stylusY, &stylusPad))
+            WinDrawLine(app->stylusX, app->stylusY, event->screenX, event->screenY);
+        app->stylusX = event->screenX;
+        app->stylusY = event->screenY;
+
+        const PalmTlsStylusSample *last = &app->stylusSamples[app->stylusCount - 1];
+        if (app->stylusPoints >= PALM_TLS_STYLUS_POINTS || tick == last->tick ||
+            PceNativeCall(app->readStylus, &raw) != errNone ||
+            (raw.x == last->rawX && raw.y == last->rawY)) return true;
+        app->stylusPoints++;
+        phase = PALM_TLS_STYLUS_MOVE;
+        break;
+    }
+    case penUpEvent:
+        if (!app->stylusDown) return false;
+        app->stylusDown = false;
+        if (app->stylusCount == app->stylusStrokeStart + 1) {
+            /* Discard taps so they cannot fill the sample buffer. */
+            app->stylusCount = app->stylusStrokeStart;
+            return true;
+        }
+        phase = PALM_TLS_STYLUS_UP;
+        break;
+    default:
+        return false;
+    }
+    /* At most two boundary events for each stroke with a qualifying move. */
+    app->stylusSamples[app->stylusCount++] = (PalmTlsStylusSample){
+        .tick = tick, .rawX = raw.x, .rawY = raw.y, .phase = phase
+    };
+    app->stylusX = event->screenX;
+    app->stylusY = event->screenY;
+    if (phase == PALM_TLS_STYLUS_UP ||
+        (phase == PALM_TLS_STYLUS_MOVE && app->stylusPoints % 4 == 0))
+        DrawStylusCount(app);
+    return true;
+}
+
+static Boolean StylusEvent(App *app, const EventType *event)
+{
+    if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
+        FrmDrawForm(FrmGetActiveForm());
+        WinDrawRectangleFrame(simpleFrame, &stylusPad);
+        DrawStylusCount(app);
+        return true;
+    }
+    if (event->eType != ctlSelectEvent) return false;
+    switch (event->data.ctlSelect.controlID) {
+    case StylusAcceptButton: {
+        const Char *error = sync_seed_random(&app->pairingRandom,
+            app->stylusSamples, app->stylusCount);
+        ClearStylusSamples(app);
+        FrmReturnToForm(SettingsForm);
+        if (error) ShowNotice(error);
+        else EnsureIdentity(app);
+        return true;
+    }
+    case StylusCancelButton:
+        ClearStylusSamples(app);
+        FrmReturnToForm(SettingsForm);
+        return true;
+    default:
+        return false;
+    }
+}
+
 static Boolean SettingsEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
@@ -900,6 +1056,10 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         }
         if (event->data.ctlSelect.controlID == ImportPeerButton) {
             ImportPeer(app);
+            return true;
+        }
+        if (event->data.ctlSelect.controlID == StylusButton) {
+            StartStylus(app);
             return true;
         }
         if (event->data.ctlSelect.controlID == IdentityButton) {
@@ -963,6 +1123,7 @@ static Boolean FormEvent(EventPtr event)
     App *app = (App *)state;
     switch (FrmGetActiveFormID()) {
     case SettingsForm: return SettingsEvent(app, event);
+    case StylusForm: return StylusEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
     default: return MainEvent(app, event);
@@ -998,6 +1159,7 @@ static void EventLoop(App *app)
         if (app->job) sync_benchmark_event_wait(app->job, TimGetTicks() - waitStarted);
 #endif
         if (event.eType == appStopEvent) break;
+        if (CaptureStylus(app, &event)) continue;
         if (!SysHandleEvent(&event) && !MenuHandleEvent(0, &event, &error)) {
             if (event.eType == frmLoadEvent) {
                 FormType *form = FrmInitForm(event.data.frmLoad.formID);
@@ -1106,6 +1268,8 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
             SavePrefs(app);
         }
         if (app->job) sync_free(app->job);
+        ClearStylusSamples(app);
+        sync_close_random(&app->pairingRandom);
         FrmCloseAllForms();
         FtrUnregister(APP_CREATOR, APP_STATE);
     }

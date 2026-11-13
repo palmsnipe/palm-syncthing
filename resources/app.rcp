@@ -2,6 +2,7 @@
 
 DATA "code" ID 1 "code0001.bin"
 DATA "armc" ID 1 "sha256-armlet.bin"
+DATA "armc" ID 2 "raw-pen.bin"
 // SysAppPrefsType: priority 30, 32 KiB stack, 4 KiB minimum free heap.
 HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
 
@@ -40,10 +41,28 @@ BEGIN
     BUTTON "Import SD" ID ImportPeerButton AT (98 31 56 14)
     FIELD ID PeerField AT (4 47 150 34) EDITABLE UNDERLINED MULTIPLELINES MAXCHARS 80
     LABEL "My Device ID" ID 1014 AT (4 91)
+    BUTTON "Collect seed" ID StylusButton AT (91 86 64 14)
     FIELD ID DeviceField AT (4 103 152 34) NONEDITABLE MULTIPLELINES MAXCHARS 63
     BUTTON "Show ID QR" ID IdentityButton AT (50 142 78 14)
     BUTTON "Done" ID SettingsDoneButton AT (5 142 40 14)
     GRAFFITISTATEINDICATOR AT (146 144)
+END
+
+FORM ID StylusForm AT (0 0 160 160)
+BEGIN
+    TITLE "Pairing seed"
+    LABEL "Draw loops and change direction." ID 1120 AT (5 16)
+    LABEL "Keep drawing until the bar fills." ID 1121 AT (5 28)
+    BUTTON "Use seed" ID StylusAcceptButton AT (5 142 60 14)
+    BUTTON "Cancel" ID StylusCancelButton AT (75 142 55 14)
+END
+
+ALERT ID StylusWarning
+CONFIRMATION
+BEGIN
+    TITLE "Experimental pairing"
+    MESSAGE "Stylus randomness is unverified on physical E2 hardware. Continue for trial use?"
+    BUTTONS "Continue" "Cancel"
 END
 
 FORM ID IdentityQrForm AT (0 0 160 160)

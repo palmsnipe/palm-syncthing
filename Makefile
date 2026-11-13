@@ -95,7 +95,13 @@ $(BUILD_DIR)/sha256-armlet.elf: $(BUILD_DIR)/sha256-armlet.o sha256-armlet.lkr
 $(BUILD_DIR)/sha256-armlet.bin: $(BUILD_DIR)/sha256-armlet.elf
 	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
 
-$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(APP_RESOURCE) resources/resource.h
+$(BUILD_DIR)/raw-pen.o: $(PALM_TLS_ROOT)/apps/pen-probe/raw-pen.S | $(BUILD_DIR) check-palm-tls
+	$(ARM_PREFIX)as -march=armv5te $< -o $@
+
+$(BUILD_DIR)/raw-pen.bin: $(BUILD_DIR)/raw-pen.o
+	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
+
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(APP_RESOURCE) resources/resource.h
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)
@@ -112,19 +118,29 @@ test: $(PRC) host-test
 
 # An initialized E2 session and the emulator-only PalmTLS build are inputs.
 EMU_TEST_BUILD := $(ROOT)/build/emulator-integration
+STYLUS_TEST_BUILD := $(ROOT)/build/stylus-production
+STYLUS_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/palm/PalmTLSArm-TLS13.prc
 CP_UARM ?= ../cloudpilot-emu/src/uarm/cp-uarm
 SYNCTHING ?= syncthing
 EMU_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.prc
-.PHONY: test-emulator
-test-emulator:
+.PHONY: test-emulator test-stylus-pairing check-e2-session
+check-e2-session:
 	@test -n "$(E2_SESSION)" && test -f "$(E2_SESSION)" || { \
 		echo "Set E2_SESSION to an initialized, unpaired Tungsten E2 session."; exit 1; }
+test-emulator: check-e2-session
 	@test -f "$(EMU_TLS_PRC)" || { \
 		echo "Set EMU_TLS_PRC to the test-random ARM TLS 1.3 PalmTLS PRC."; exit 1; }
 	$(MAKE) EMULATOR_TEST=1 BENCHMARK=0 BUILD_DIR="$(EMU_TEST_BUILD)" test
 	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --emulator "$(CP_UARM)" \
 		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
 		--prc "$(EMU_TEST_BUILD)/PalmSyncthing.prc" --library "$(EMU_TLS_PRC)"
+
+test-stylus-pairing: check-e2-session
+	$(MAKE) -C "$(PALM_TLS_ROOT)/library" TLS_PROFILE=tls13 PALM_TLS_TEST_RANDOM=0 test-prc
+	$(MAKE) EMULATOR_TEST=0 BENCHMARK=0 BUILD_DIR="$(STYLUS_TEST_BUILD)" test
+	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --stylus --emulator "$(CP_UARM)" \
+		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
+		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$(STYLUS_TLS_PRC)"
 
 HOST_CC ?= cc
 host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \

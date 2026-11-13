@@ -16,12 +16,6 @@ typedef enum {
 } JobState;
 
 typedef struct {
-    UInt16 ref;
-    Boolean loaded;
-    Boolean open;
-} TlsLibrary;
-
-typedef struct {
     BepClusterFolder info;
     Boolean seen, offered;
 } RemoteFolder;
@@ -55,7 +49,7 @@ typedef struct {
 struct SyncJob {
     const SyncSettings *settings;
     const SyncIdentity *identity;
-    TlsLibrary tls;
+    SyncRandom tls;
     UInt16 net;
     Boolean netLoaded, netOpen;
     NetSocketRef socket;
@@ -119,14 +113,14 @@ Boolean sync_parse_address(const Char *input, UInt32 *address, UInt16 *port)
     return true;
 }
 
-static void TlsClose(TlsLibrary *tls)
+void sync_close_random(SyncRandom *tls)
 {
     if (tls->open) PalmTlsLibClose(tls->ref);
     if (tls->loaded) SysLibRemove(tls->ref);
     MemSet(tls, sizeof(*tls), 0);
 }
 
-static const Char *TlsOpen(TlsLibrary *tls)
+static const Char *TlsOpen(SyncRandom *tls, UInt32 *caps)
 {
     Err error = SysLibFind(PALM_TLS_LIB_NAME, &tls->ref);
     if (error != errNone) {
@@ -135,32 +129,66 @@ static const Char *TlsOpen(TlsLibrary *tls)
         tls->loaded = true;
     }
     if (PalmTlsLibOpen(tls->ref) != errNone) {
-        TlsClose(tls);
+        sync_close_random(tls);
         return "PalmTLS could not open.";
     }
     tls->open = true;
-    UInt32 caps = 0;
-    if (PalmTlsLibGetCapabilities(tls->ref, &caps) != errNone ||
-        (caps & (PALM_TLS_CAP_PINNED_CLIENT | PALM_TLS_CAP_COOPERATIVE_IO)) !=
+    if (PalmTlsLibGetCapabilities(tls->ref, caps) != errNone ||
+        (*caps & (PALM_TLS_CAP_PINNED_CLIENT | PALM_TLS_CAP_COOPERATIVE_IO)) !=
         (PALM_TLS_CAP_PINNED_CLIENT | PALM_TLS_CAP_COOPERATIVE_IO)) {
-        TlsClose(tls);
+        sync_close_random(tls);
         return "Install a PalmTLS build with pinned client support.";
-    }
-    UInt32 randomCaps = PALM_TLS_CAP_QUALIFIED_RANDOM;
-#ifdef PALMSYNCTHING_EMULATOR_TEST
-    randomCaps |= PALM_TLS_CAP_TEST_RANDOM;
-#endif
-    if (!(caps & randomCaps)) {
-        TlsClose(tls);
-        return "No verified random provider for this Palm.";
     }
     return NULL;
 }
 
+static const Char *OpenForPairing(SyncRandom *tls)
+{
+    UInt32 caps = 0;
+    const Char *error = TlsOpen(tls, &caps);
+    if (error) return error;
+    UInt32 randomCaps = PALM_TLS_CAP_QUALIFIED_RANDOM | PALM_TLS_CAP_STYLUS_RANDOM;
+#ifdef PALMSYNCTHING_EMULATOR_TEST
+    randomCaps |= PALM_TLS_CAP_TEST_RANDOM;
+#endif
+    if (!(caps & randomCaps)) {
+        sync_close_random(tls);
+        return syncRandomNeeded;
+    }
+    return NULL;
+}
+
+const Char syncRandomNeeded[] = "Collect stylus input in Settings first.";
+
+const Char *sync_seed_random(SyncRandom *tls, const PalmTlsStylusSample *samples,
+                            UInt16 count)
+{
+    UInt32 caps = 0;
+    Boolean wasOpen = tls->open;
+    if (wasOpen) {
+        if (PalmTlsLibGetCapabilities(tls->ref, &caps) != errNone)
+            return "Could not read PalmTLS capabilities.";
+    } else {
+        const Char *error = TlsOpen(tls, &caps);
+        if (error) return error;
+    }
+    const Char *error = NULL;
+    if (!(caps & PALM_TLS_CAP_STYLUS_SEED)) {
+        error = "Install PalmTLS with stylus support.";
+    } else {
+        UInt16 status;
+        if (PalmTlsLibSeedFromStylus(tls->ref, samples, count, &status) != errNone ||
+            status != palmTlsStatusOk)
+            error = "Try again and vary your drawing.";
+    }
+    if (error && !wasOpen) sync_close_random(tls);
+    return error;
+}
+
 const Char *sync_generate_identity(SyncIdentity *identity)
 {
-    TlsLibrary tls = {0};
-    const Char *error = TlsOpen(&tls);
+    SyncRandom tls = {0};
+    const Char *error = OpenForPairing(&tls);
     if (error) return error;
     PalmTlsIdentityParams params = {
         .structSize = sizeof(params), .commonNameP = "syncthing",
@@ -171,13 +199,13 @@ const Char *sync_generate_identity(SyncIdentity *identity)
     };
     PalmTlsIdentityResult result = { .structSize = sizeof(result) };
     Err call = PalmTlsLibGenerateIdentity(tls.ref, &params, &result);
-    TlsClose(&tls);
+    sync_close_random(&tls);
     if (call != errNone || result.status != palmTlsStatusOk ||
         !result.certificateLength || result.certificateLength > sizeof(identity->certificate) ||
         !result.privateKeyLength || result.privateKeyLength > sizeof(identity->privateKey)) {
         MemSet(identity, sizeof(*identity), 0);
         return result.status == palmTlsStatusRandomUnavailable ?
-            "No verified random provider for this Palm." : "Could not generate Palm identity.";
+            syncRandomNeeded : "Could not generate Palm identity.";
     }
     identity->certificateLength = result.certificateLength;
     identity->privateKeyLength = result.privateKeyLength;
@@ -512,7 +540,7 @@ static Boolean TlsHandshake(SyncJob *job, Boolean first)
     if (result.status == palmTlsStatusPeerMismatch)
         return Fail(job, "Peer certificate does not match its Device ID.", 0);
     if (result.status == palmTlsStatusRandomUnavailable)
-        return Fail(job, "No verified random provider for this Palm.", 0);
+        return Fail(job, syncRandomNeeded, 0);
     return Fail(job, "TLS handshake failed.", error ? (Int16)error : result.tlsError);
 }
 
@@ -784,7 +812,7 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
     if (!job->timeout) job->timeout = 1;
     storage_init(&job->transfer.storage);
 
-    *error = TlsOpen(&job->tls);
+    *error = OpenForPairing(&job->tls);
     if (*error) goto fail;
     if (SysLibFind("Net.lib", &job->net) != errNone) {
         if (SysLibLoad(netLibType, netCreator, &job->net) != errNone) {
@@ -1080,7 +1108,7 @@ void sync_free(SyncJob *job)
     }
     if (job->netOpen) NetLibClose(job->net, false);
     if (job->netLoaded) SysLibRemove(job->net);
-    TlsClose(&job->tls);
+    sync_close_random(&job->tls);
     storage_close(&job->transfer.storage);
     if (job->recordRx) MemPtrFree(job->recordRx);
     MemPtrFree(job);
