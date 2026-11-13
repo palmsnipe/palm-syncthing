@@ -102,6 +102,46 @@ static void transform(uint32_t state[8], const uint8_t input[64])
     state[6] += g;
     state[7] += h;
 }
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+/* The schedule and round constants depend only on the input block. Build
+ * their sums once, then apply the same rounds to each independent state. */
+static void prepare_rounds(uint32_t rounds[64], const uint8_t input[64])
+{
+    for (unsigned i = 0; i < 16; ++i) rounds[i] = get_u32(input + i * 4);
+    for (unsigned i = 16; i < 64; ++i) {
+        uint32_t x = rounds[i - 15], y = rounds[i - 2];
+        uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
+        uint32_t smallY = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
+        rounds[i] = rounds[i - 16] + smallX + rounds[i - 7] + smallY;
+    }
+    for (unsigned i = 0; i < 64; ++i) rounds[i] += roundConstants[i];
+}
+
+static __attribute__((noinline)) void apply_rounds(uint32_t state[8],
+                                                    const uint32_t rounds[64])
+{
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (const uint32_t *w = rounds; w < rounds + 64; w += 8) {
+        ROUND(a, b, c, d, e, f, g, h, w[0], 0);
+        ROUND(h, a, b, c, d, e, f, g, w[1], 0);
+        ROUND(g, h, a, b, c, d, e, f, w[2], 0);
+        ROUND(f, g, h, a, b, c, d, e, w[3], 0);
+        ROUND(e, f, g, h, a, b, c, d, w[4], 0);
+        ROUND(d, e, f, g, h, a, b, c, w[5], 0);
+        ROUND(c, d, e, f, g, h, a, b, w[6], 0);
+        ROUND(b, c, d, e, f, g, h, a, w[7], 0);
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+#endif
 #undef ROUND8
 #undef ROUND
 #else
@@ -155,7 +195,7 @@ static void transform(uint32_t state[8], const uint8_t input[64])
 
 #ifdef PALMSYNCTHING_SHA256_ARMLET
 /* PACE and ARM share memory. This request contains a big-endian address,
- * block count, and eight big-endian state words. */
+ * block count (with a high bit for paired hashing), and one or two states. */
 uint32_t __attribute__((section(".text.entry")))
 sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback)
 {
@@ -164,6 +204,25 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
     const uint8_t *input = (const uint8_t *)(uintptr_t)get_u32(request);
     uint32_t blocks = get_u32(request + 4);
     uint32_t state[8];
+    if (blocks & SHA256_ARMLET_PAIR) {
+        uint32_t other[8], rounds[64];
+        blocks &= ~SHA256_ARMLET_PAIR;
+        for (unsigned i = 0; i < 8; ++i) {
+            state[i] = get_u32(request + 8 + i * 4);
+            other[i] = get_u32(request + 40 + i * 4);
+        }
+        while (blocks--) {
+            prepare_rounds(rounds, input);
+            apply_rounds(state, rounds);
+            apply_rounds(other, rounds);
+            input += 64;
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            put_u32(request + 8 + i * 4, state[i]);
+            put_u32(request + 40 + i * 4, other[i]);
+        }
+        return 1;
+    }
     for (unsigned i = 0; i < 8; ++i)
         state[i] = get_u32(request + 8 + i * 4);
     while (blocks--) {

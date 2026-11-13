@@ -15,4 +15,7 @@ void palm_sha256_close(PalmSha256 *native);
 void palm_sha256_update(const PalmSha256 *native, Sha256 *hash, const void *data,
                         UInt32 length);
 
+void palm_sha256_update_pair(const PalmSha256 *native, Sha256 *first, Sha256 *second,
+                             const void *data, UInt32 length);
+
 #endif

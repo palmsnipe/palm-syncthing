@@ -51,6 +51,44 @@ void palm_sha256_update(const PalmSha256 *native, Sha256 *hash, const void *data
     sha256_update(hash, (const UInt8 *)data + consumed, length - consumed);
 }
 
+void palm_sha256_update_pair(const PalmSha256 *native, Sha256 *first, Sha256 *second,
+                             const void *data, UInt32 length)
+{
+    UInt32 prefix = first->buffered ? 64 - first->buffered : 0;
+    /* Different block boundaries need independent schedules. */
+    if (!native->entry || first->buffered != second->buffered ||
+        length < prefix + 64) {
+        palm_sha256_update(native, first, data, length);
+        palm_sha256_update(native, second, data, length);
+        return;
+    }
+    if (prefix) {
+        sha256_update(first, data, prefix);
+        sha256_update(second, data, prefix);
+        data = (const UInt8 *)data + prefix;
+        length -= prefix;
+    }
+    UInt32 request[18];
+    request[0] = (UInt32)data;
+    request[1] = (length / 64) | SHA256_ARMLET_PAIR;
+    MemMove(request + 2, first->state, sizeof(first->state));
+    MemMove(request + 10, second->state, sizeof(second->state));
+    if (PceNativeCall(native->entry, request) != 1) {
+        sha256_update(first, data, length);
+        sha256_update(second, data, length);
+        return;
+    }
+    UInt32 consumed = length & ~63UL;
+    MemMove(first->state, request + 2, sizeof(first->state));
+    MemMove(second->state, request + 10, sizeof(second->state));
+    first->byteCountLow += consumed;
+    second->byteCountLow += consumed;
+    if (first->byteCountLow < consumed) ++first->byteCountHigh;
+    if (second->byteCountLow < consumed) ++second->byteCountHigh;
+    sha256_update(first, (const UInt8 *)data + consumed, length - consumed);
+    sha256_update(second, (const UInt8 *)data + consumed, length - consumed);
+}
+
 void palm_sha256_close(PalmSha256 *native)
 {
     if (!native->resource) return;

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define SHA256_ARMLET_PAIR UINT32_C(0x80000000)
+
 typedef struct {
     uint32_t state[8];
     uint32_t byteCountLow;

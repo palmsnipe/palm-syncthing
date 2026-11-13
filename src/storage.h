@@ -71,7 +71,9 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
                                  const UInt8 version[STORAGE_DIGEST_SIZE]);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store);
-StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length);
+/* Also update the optional caller-owned block hash after a successful write. */
+StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
+                                 Sha256 *blockHash);
 StorageResult storage_file_finish(PalmStorage *store);
 void storage_file_abort(PalmStorage *store);
 const Char *storage_error_text(StorageResult result);

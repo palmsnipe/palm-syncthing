@@ -43,7 +43,7 @@ static StorageResult begin(PalmStorage *store, const Char *path, const Char *dat
     MemSet(id, sizeof(id), version);
     result = storage_file_begin(store, path, StrLen(data), id);
     while (result == storageChecking) result = storage_file_prepare_step(store);
-    if (result == storageOk) result = storage_file_write(store, data, StrLen(data));
+    if (result == storageOk) result = storage_file_write(store, data, StrLen(data), NULL);
     return result;
 }
 
@@ -122,23 +122,31 @@ static UInt16 exercise(void)
      * input so the ARMlet also sees a block at an odd memory address. */
     Char data[260];
     Char *large = data + 1;
-    UInt8 version[32], expected[32];
-    Sha256 portable;
+    UInt8 version[32], expected[32], actualBlock[32];
+    Sha256 portable, block;
     CatalogRecord installed;
     Boolean found;
     for (UInt16 i = 0; i < sizeof(data) - 2; ++i) large[i] = 'a' + i % 26;
     large[sizeof(data) - 2] = '\0';
     MemSet(version, sizeof(version), 15);
     CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);
-    CHECK(storage_file_write(store, large, 13) == storageOk, 43);
-    CHECK(storage_file_write(store, large + 13, 180) == storageOk, 44);
-    CHECK(storage_file_write(store, large + 193, StrLen(large) - 193) == storageOk, 45);
+    /* Start the block digest after an earlier 64-byte write. Its buffer
+     * aligns with the file digest, but its chaining state differs. */
+    CHECK(storage_file_write(store, large, 64, NULL) == storageOk, 43);
+    sha256_init(&block);
+    CHECK(storage_file_write(store, large + 64, 13, &block) == storageOk, 44);
+    CHECK(storage_file_write(store, large + 77, StrLen(large) - 77, &block) == storageOk, 45);
     CHECK(storage_file_finish(store) == storageOk, 37);
     sha256_init(&portable);
     sha256_update(&portable, large, StrLen(large));
     sha256_final(&portable, expected);
     CHECK(catalog_read(cards[0], "checked.txt", &installed, &found) == errNone && found &&
           digest_equal(installed.digest, expected), 46);
+    sha256_init(&portable);
+    sha256_update(&portable, large + 64, StrLen(large) - 64);
+    sha256_final(&portable, expected);
+    sha256_final(&block, actualBlock);
+    CHECK(digest_equal(actualBlock, expected), 47);
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
     CHECK(VFSFileOpen(cards[0], ROOT "/checked.txt", vfsModeWrite, &fd) == errNone, 39);

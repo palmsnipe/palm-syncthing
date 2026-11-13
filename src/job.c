@@ -54,7 +54,7 @@ struct SyncJob {
     UInt32 unsafePaths, caseCollisions, symlinks, tooLarge, invalidFiles, changedRemote;
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 started, tlsStarted, tlsDone, indexDone, blocks, checkEventTicks;
-    UInt32 downloadEventTicks, downloadReadTicks, blockHashTicks, publishTicks;
+    UInt32 downloadEventTicks, downloadReadTicks, publishTicks;
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     uint64_t bytes;
 #endif
@@ -329,14 +329,8 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         return 0;
     case BEP_RESPONSE_DATA: {
         if (!job->request || length > job->block.size - job->blockReceived) break;
-        if (!StorageOk(job, storage_file_write(&job->storage, data, length))) return 1;
-#ifdef PALMSYNCTHING_BENCHMARK
-        UInt32 started = TimGetTicks();
-#endif
-        palm_sha256_update(&job->storage.nativeHash, &job->blockHash, data, length);
-#ifdef PALMSYNCTHING_BENCHMARK
-        job->blockHashTicks += TimGetTicks() - started;
-#endif
+        if (!StorageOk(job, storage_file_write(&job->storage, data, length,
+                                               &job->blockHash))) return 1;
         job->blockReceived += length;
         return 0;
     }
@@ -883,14 +877,14 @@ void sync_benchmark_save(const SyncJob *job)
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
-        ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+        ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
         (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
         job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
         finished - job->indexDone, finished - job->started,
         job->downloaded, job->unchanged, job->blocks, (UInt32)job->bytes,
         job->storage.readTicks, job->storage.hashTicks, job->checkEventTicks,
         job->storage.readCalls, job->downloadReadTicks, job->storage.writeTicks,
-        job->storage.writeHashTicks, job->blockHashTicks, job->downloadEventTicks,
+        job->storage.writeHashTicks, job->downloadEventTicks,
         job->publishTicks, job->fileReadyEventTicks, job->fileBlockedEventTicks,
         job->fileTlsStalls);
     UInt16 at = StrLen(record);

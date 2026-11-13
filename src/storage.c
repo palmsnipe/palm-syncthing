@@ -747,7 +747,8 @@ StorageResult storage_file_prepare_step(PalmStorage *store)
     return prepare_temporary(store);
 }
 
-StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length)
+StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
+                                 Sha256 *blockHash)
 {
     Err error;
     if (!store->volume) return storageNoCard;
@@ -762,7 +763,10 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
     store->writeTicks += writeDone - started;
 #endif
     if (error == errNone) {
-        palm_sha256_update(&store->nativeHash, &store->digest, data, length);
+        if (blockHash)
+            palm_sha256_update_pair(&store->nativeHash, &store->digest, blockHash, data, length);
+        else
+            palm_sha256_update(&store->nativeHash, &store->digest, data, length);
 #ifdef PALMSYNCTHING_BENCHMARK
         store->writeHashTicks += TimGetTicks() - writeDone;
 #endif
