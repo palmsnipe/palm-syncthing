@@ -118,13 +118,28 @@ static UInt16 exercise(void)
     CHECK(begin(store, file, "new", 13) == storageConflict, 23);
     CHECK(contents(cards[0], full, "edited"), 24);
 
-    /* Exercise multiple native SHA-256 blocks and a portable partial block.
-     * A same-length edit must still be detected before replacing the file. */
-    Char large[130];
-    MemSet(large, sizeof(large) - 1, 'a');
-    large[sizeof(large) - 1] = '\0';
-    CHECK(begin(store, "checked.txt", large, 15) == storageOk, 36);
+    /* Feed fragmented writes to the staging digest as TLS would. Offset the
+     * input so the ARMlet also sees a block at an odd memory address. */
+    Char data[260];
+    Char *large = data + 1;
+    UInt8 version[32], expected[32];
+    Sha256 portable;
+    CatalogRecord installed;
+    Boolean found;
+    for (UInt16 i = 0; i < sizeof(data) - 2; ++i) large[i] = 'a' + i % 26;
+    large[sizeof(data) - 2] = '\0';
+    MemSet(version, sizeof(version), 15);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);
+    CHECK(storage_file_write(store, large, 13) == storageOk, 43);
+    CHECK(storage_file_write(store, large + 13, 180) == storageOk, 44);
+    CHECK(storage_file_write(store, large + 193, StrLen(large) - 193) == storageOk, 45);
     CHECK(storage_file_finish(store) == storageOk, 37);
+    sha256_init(&portable);
+    sha256_update(&portable, large, StrLen(large));
+    sha256_final(&portable, expected);
+    CHECK(catalog_read(cards[0], "checked.txt", &installed, &found) == errNone && found &&
+          digest_equal(installed.digest, expected), 46);
+    /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
     CHECK(VFSFileOpen(cards[0], ROOT "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
     CHECK(finish_handle(fd, write_exact(fd, "b", 1)) == errNone, 40);

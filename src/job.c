@@ -53,6 +53,7 @@ struct SyncJob {
     UInt32 unsafePaths, caseCollisions, symlinks, tooLarge, invalidFiles, changedRemote;
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 started, tlsStarted, tlsDone, indexDone, blocks, checkEventTicks;
+    UInt32 downloadEventTicks, downloadReadTicks, blockHashTicks, publishTicks;
     uint64_t bytes;
 #endif
     UInt16 txAt, txEnd;
@@ -324,12 +325,19 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
     case BEP_RESPONSE_BEGIN:
         if (!job->request) break;
         return 0;
-    case BEP_RESPONSE_DATA:
+    case BEP_RESPONSE_DATA: {
         if (!job->request || length > job->block.size - job->blockReceived) break;
         if (!StorageOk(job, storage_file_write(&job->storage, data, length))) return 1;
-        sha256_update(&job->blockHash, data, length);
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 started = TimGetTicks();
+#endif
+        palm_sha256_update(&job->storage.nativeHash, &job->blockHash, data, length);
+#ifdef PALMSYNCTHING_BENCHMARK
+        job->blockHashTicks += TimGetTicks() - started;
+#endif
         job->blockReceived += length;
         return 0;
+    }
     case BEP_RESPONSE_END: {
         const BepResponse *response = data;
         if (!job->request || response->id != job->request) break;
@@ -465,7 +473,13 @@ static Boolean ReadTls(SyncJob *job)
         .options = PALM_TLS_IO_COOPERATIVE
     };
     PalmTlsSessionIoResult result = { .structSize = sizeof(result) };
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 started = job->request ? TimGetTicks() : 0;
+#endif
     Err error = PalmTlsLibSessionRead(job->tls.ref, &params, &result);
+#ifdef PALMSYNCTHING_BENCHMARK
+    if (job->request) job->downloadReadTicks += TimGetTicks() - started;
+#endif
     if (error == errNone && result.status == palmTlsStatusWouldBlock) return true;
     if (error != errNone || result.status != palmTlsStatusOk) {
         job->tlsStatus = result.status;
@@ -592,7 +606,14 @@ static Boolean BepStep(SyncJob *job)
         return FilePrepared(job, storage_file_prepare_step(&job->storage));
     if (job->downloading) {
         if (!job->readyToPublish) return RequestBlock(job);
-        if (!StorageOk(job, storage_file_finish(&job->storage))) return false;
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 started = TimGetTicks();
+#endif
+        StorageResult result = storage_file_finish(&job->storage);
+#ifdef PALMSYNCTHING_BENCHMARK
+        job->publishTicks += TimGetTicks() - started;
+#endif
+        if (!StorageOk(job, result)) return false;
         job->readyToPublish = job->downloading = false;
         ++job->downloaded;
         StrCopy(job->lastDownloaded, job->entry.file.name);
@@ -823,6 +844,7 @@ Int32 sync_event_timeout(const SyncJob *job)
 void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks)
 {
     if (job->preparing) job->checkEventTicks += ticks;
+    else if (job->downloading) job->downloadEventTicks += ticks;
 }
 
 void sync_benchmark_save(const SyncJob *job)
@@ -832,13 +854,16 @@ void sync_benchmark_save(const SyncJob *job)
     Char record[300];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
-        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
+        ",%lu,%lu,%lu,%lu,%lu,%lu\n",
         (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
         job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
         finished - job->indexDone, finished - job->started,
         job->downloaded, job->unchanged, job->blocks, (UInt32)job->bytes,
         job->storage.readTicks, job->storage.hashTicks, job->checkEventTicks,
-        job->storage.readCalls);
+        job->storage.readCalls, job->downloadReadTicks, job->storage.writeTicks,
+        job->storage.writeHashTicks, job->blockHashTicks, job->downloadEventTicks,
+        job->publishTicks);
     const Char *path = "/PalmSyncthing/PSYNC.BEN";
     FileRef file;
     UInt32 written;

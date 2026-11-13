@@ -24,9 +24,17 @@ static Boolean NativeSupported(void)
 void palm_sha256_update(const PalmSha256 *native, Sha256 *hash, const void *data,
                         UInt32 length)
 {
-    if (!native->entry || hash->buffered || length < 64) {
+    UInt32 prefix = hash->buffered ? 64 - hash->buffered : 0;
+    if (!native->entry || length < prefix + 64) {
         sha256_update(hash, data, length);
         return;
+    }
+    /* Finish a partial block from the previous write, then pass the bulk of
+     * this fragment to ARM without copying it. The ARMlet uses byte loads. */
+    if (prefix) {
+        sha256_update(hash, data, prefix);
+        data = (const UInt8 *)data + prefix;
+        length -= prefix;
     }
     UInt32 request[10];
     request[0] = (UInt32)data;
@@ -63,15 +71,19 @@ void palm_sha256_open(PalmSha256 *native)
         return;
     }
 
-    /* Check the native ABI, multiple blocks and a partial final block. */
-    UInt8 input[129], expected[32], actual[32];
+    /* Check the native ABI, fragmented input, and a partial final block.
+     * The offset exercises an input address without word alignment. */
+    UInt8 buffer[194], expected[32], actual[32];
+    const UInt16 length = sizeof(buffer) - 1;
+    UInt8 *input = buffer + 1;
     Sha256 hash;
-    for (UInt16 i = 0; i < sizeof(input); ++i) input[i] = (UInt8)i;
+    for (UInt16 i = 0; i < length; ++i) input[i] = (UInt8)i;
     sha256_init(&hash);
-    sha256_update(&hash, input, sizeof(input));
+    sha256_update(&hash, input, length);
     sha256_final(&hash, expected);
     sha256_init(&hash);
-    palm_sha256_update(native, &hash, input, sizeof(input));
+    palm_sha256_update(native, &hash, input, 13);
+    palm_sha256_update(native, &hash, input + 13, length - 13);
     sha256_final(&hash, actual);
     if (MemCmp(actual, expected, sizeof(actual)) != 0)
         palm_sha256_close(native);

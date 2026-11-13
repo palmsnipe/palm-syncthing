@@ -753,9 +753,19 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
     if (!store->volume) return storageNoCard;
     if (!store->file || length > store->size - store->written) return storageIo;
     if (!length) return storageOk;
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 started = TimGetTicks();
+#endif
     error = write_exact(store->file, data, length);
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 writeDone = TimGetTicks();
+    store->writeTicks += writeDone - started;
+#endif
     if (error == errNone) {
-        sha256_update(&store->digest, data, length);
+        palm_sha256_update(&store->nativeHash, &store->digest, data, length);
+#ifdef PALMSYNCTHING_BENCHMARK
+        store->writeHashTicks += TimGetTicks() - writeDone;
+#endif
         store->written += length;
     }
     return from_vfs(error);
