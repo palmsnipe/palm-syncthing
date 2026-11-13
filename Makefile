@@ -81,7 +81,7 @@ $(CODE): $(ELF)
 	$(OBJCOPY) -O binary $< $@ -j .vec -j .text
 
 $(BUILD_DIR)/sha256-armlet.o: src/sha256.c src/sha256.h Makefile | $(BUILD_DIR)
-	$(ARM_PREFIX)gcc -march=armv4t -marm -Os -ffreestanding -fno-builtin \
+	$(ARM_PREFIX)gcc -march=armv4t -marm -O2 -ffreestanding -fno-builtin \
 		-fpic -fno-unwind-tables -fno-asynchronous-unwind-tables \
 		-Wall -Wextra -Werror -DPALMSYNCTHING_SHA256_ARMLET -c $< -o $@
 

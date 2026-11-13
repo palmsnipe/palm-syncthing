@@ -112,9 +112,13 @@ static void prepare_rounds(uint32_t rounds[64], const uint8_t input[64])
         uint32_t x = rounds[i - 15], y = rounds[i - 2];
         uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
         uint32_t smallY = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
-        rounds[i] = rounds[i - 16] + smallX + rounds[i - 7] + smallY;
+        uint32_t oldest = rounds[i - 16];
+        rounds[i] = oldest + smallX + rounds[i - 7] + smallY;
+        /* This was the last expansion step that reads the oldest word.
+         * Fold in its constant while its value is still in a register. */
+        rounds[i - 16] = oldest + roundConstants[i - 16];
     }
-    for (unsigned i = 0; i < 64; ++i) rounds[i] += roundConstants[i];
+    for (unsigned i = 48; i < 64; ++i) rounds[i] += roundConstants[i];
 }
 
 static __attribute__((noinline)) void apply_rounds(uint32_t state[8],

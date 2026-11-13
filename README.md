@@ -129,3 +129,5 @@ download hashing with the optimized PalmTLS build. The
 measures moving the remaining fragment-boundary compression to ARM. See the
 [TLS read profile](docs/benchmarks/e2-tls-reads) and
 [record buffer profile](docs/benchmarks/e2-record-buffer) for the receive path.
+The [ARM SHA-256 schedule profile](docs/benchmarks/e2-arm-sha256-schedule)
+measures the remaining hashing cost with the record buffer enabled.
