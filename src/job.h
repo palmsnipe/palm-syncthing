@@ -39,7 +39,7 @@ const Char *sync_generate_identity(SyncIdentity *identity);
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const Char **error);
 Boolean sync_step(SyncJob *job);
-/* Poll input without sleeping while local verification has work ready. */
+/* Poll input without sleeping while file processing can make progress. */
 Int32 sync_event_timeout(const SyncJob *job);
 void sync_stop(SyncJob *job);
 void sync_card_removed(SyncJob *job, UInt16 volume);

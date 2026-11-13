@@ -112,6 +112,9 @@ wall time is a comparison baseline and does not predict physical Palm speeds.
 For existing-file verification, the CSV records SD reads and time spent
 reading, hashing, and waiting for events. For downloads, it also separates TLS
 reads, SD writes, whole-file and block hashing, event waits, and publishing.
-Individual calls shorter than one Palm system tick can register as zero.
-See the [unchanged sync profile](docs/benchmarks/e2-sd-verification) and
-[fresh sync profile](docs/benchmarks/e2-fresh-sync) for the E2 comparison runs.
+After the index arrives, the CSV distinguishes event waits after a TLS stall
+from waits when sync can still make progress. Calls shorter than one Palm
+system tick can register as zero. See the E2 profiles for
+[unchanged syncs](docs/benchmarks/e2-sd-verification),
+[fresh downloads](docs/benchmarks/e2-fresh-sync), and
+[event waits](docs/benchmarks/e2-event-waits).

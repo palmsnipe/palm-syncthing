@@ -1,0 +1,7 @@
+run,case,ticks_per_second,setup_ticks,tls_ticks,index_ticks,files_ticks,total_ticks,downloaded,unchanged,blocks,bytes,check_read_ticks,check_sha256_ticks,check_event_ticks,check_reads,download_tls_read_ticks,download_sd_write_ticks,download_file_sha256_ticks,download_block_sha256_ticks,download_event_ticks,download_publish_ticks,file_ready_event_ticks,file_blocked_event_ticks,file_tls_stalls,host_seconds
+1,fresh,100,0,230,62,604,896,17,0,32,2162688,0,0,0,0,122,99,139,148,5,36,6,0,0,10.004
+1,unchanged,100,0,231,61,310,602,0,17,0,0,69,165,20,2112,0,0,0,0,0,0,20,0,0,6.95
+2,fresh,100,0,231,69,599,899,17,0,32,2162688,0,0,0,0,95,87,175,149,6,31,7,0,0,9.997
+2,unchanged,100,23,235,65,305,628,0,17,0,0,66,169,23,2112,0,0,0,0,0,0,23,0,0,7.363
+3,fresh,100,0,228,63,607,898,17,0,32,2162688,0,0,0,0,125,97,150,129,10,34,11,0,0,10.0
+3,unchanged,100,0,230,63,312,605,0,17,0,0,68,170,28,2112,0,0,0,0,0,0,29,0,0,7.131

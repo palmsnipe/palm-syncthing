@@ -46,6 +46,7 @@ struct SyncJob {
     Sha256 blockHash;
     UInt32 blockNumber, blockReceived, request, requestId;
     Boolean preparing, downloading, readyToPublish, finish;
+    Boolean waitingForTls; /* Last BEP step could not make I/O progress. */
     UInt32 entries, processed;
     Char peerName[BEP_DEVICE_NAME_MAX + 1];
     Char lastDownloaded[BEP_PATH_MAX + 1];
@@ -54,6 +55,7 @@ struct SyncJob {
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 started, tlsStarted, tlsDone, indexDone, blocks, checkEventTicks;
     UInt32 downloadEventTicks, downloadReadTicks, blockHashTicks, publishTicks;
+    UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     uint64_t bytes;
 #endif
     UInt16 txAt, txEnd;
@@ -461,6 +463,8 @@ static Boolean WriteTls(SyncJob *job)
         if (job->txAt == job->txEnd) job->txAt = job->txEnd = 0;
     } else if (Expired(job->lastTx, 35)) {
         return Fail(job, "Timed out writing to the peer.", 0);
+    } else {
+        job->waitingForTls = true;
     }
     return true;
 }
@@ -480,7 +484,10 @@ static Boolean ReadTls(SyncJob *job)
 #ifdef PALMSYNCTHING_BENCHMARK
     if (job->request) job->downloadReadTicks += TimGetTicks() - started;
 #endif
-    if (error == errNone && result.status == palmTlsStatusWouldBlock) return true;
+    if (error == errNone && result.status == palmTlsStatusWouldBlock) {
+        job->waitingForTls = true;
+        return true;
+    }
     if (error != errNone || result.status != palmTlsStatusOk) {
         job->tlsStatus = result.status;
         return Fail(job, "TLS read failed.", error ? (Int16)error : result.tlsError);
@@ -736,6 +743,7 @@ static Boolean Connect(SyncJob *job)
 
 Boolean sync_step(SyncJob *job)
 {
+    job->waitingForTls = false;
     if (job->stop || job->removed) {
         if (job->removed) Fail(job, "SD card removed.", 0);
         job->finish = true;
@@ -749,7 +757,13 @@ Boolean sync_step(SyncJob *job)
     case JOB_HANDSHAKE:
         return TlsHandshake(job, job->state == JOB_TLS);
     case JOB_BEP:
-        return BepStep(job);
+    {
+        Boolean running = BepStep(job);
+#ifdef PALMSYNCTHING_BENCHMARK
+        if (job->indexed && job->waitingForTls) ++job->fileTlsStalls;
+#endif
+        return running;
+    }
     case JOB_CLOSING:
         if (job->txEnd && !Expired(job->since, 2)) return WriteTls(job);
         job->finish = true;
@@ -837,7 +851,10 @@ Boolean sync_report(const SyncJob *job, Char *out)
 
 Int32 sync_event_timeout(const SyncJob *job)
 {
-    return job ? (job->preparing ? 0 : 1) : evtWaitForever;
+    if (!job) return evtWaitForever;
+    /* After the index, poll UI events without sleeping while file work can
+     * advance. A TLS stall restores the one-tick backoff until progress. */
+    return job->indexed && !job->waitingForTls ? 0 : 1;
 }
 
 #ifdef PALMSYNCTHING_BENCHMARK
@@ -845,6 +862,10 @@ void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks)
 {
     if (job->preparing) job->checkEventTicks += ticks;
     else if (job->downloading) job->downloadEventTicks += ticks;
+    if (job->indexed) {
+        if (job->waitingForTls) job->fileBlockedEventTicks += ticks;
+        else job->fileReadyEventTicks += ticks;
+    }
 }
 
 void sync_benchmark_save(const SyncJob *job)
@@ -855,7 +876,7 @@ void sync_benchmark_save(const SyncJob *job)
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
-        ",%lu,%lu,%lu,%lu,%lu,%lu\n",
+        ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
         (UInt32)SysTicksPerSecond(), job->tlsStarted - job->started,
         job->tlsDone - job->tlsStarted, job->indexDone - job->tlsDone,
         finished - job->indexDone, finished - job->started,
@@ -863,7 +884,8 @@ void sync_benchmark_save(const SyncJob *job)
         job->storage.readTicks, job->storage.hashTicks, job->checkEventTicks,
         job->storage.readCalls, job->downloadReadTicks, job->storage.writeTicks,
         job->storage.writeHashTicks, job->blockHashTicks, job->downloadEventTicks,
-        job->publishTicks);
+        job->publishTicks, job->fileReadyEventTicks, job->fileBlockedEventTicks,
+        job->fileTlsStalls);
     const Char *path = "/PalmSyncthing/PSYNC.BEN";
     FileRef file;
     UInt32 written;
