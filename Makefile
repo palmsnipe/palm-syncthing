@@ -110,6 +110,22 @@ test: $(PRC) host-test
 	node $(TOOLCHAIN_ROOT)/tools/validate-prc.mjs \
 		$(PRC) '$(APP_NAME)' $(APP_TYPE) $(APP_CREATOR)
 
+# An initialized E2 session and the emulator-only PalmTLS build are inputs.
+EMU_TEST_BUILD := $(ROOT)/build/emulator-integration
+CP_UARM ?= ../cloudpilot-emu/src/uarm/cp-uarm
+SYNCTHING ?= syncthing
+EMU_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.prc
+.PHONY: test-emulator
+test-emulator:
+	@test -n "$(E2_SESSION)" && test -f "$(E2_SESSION)" || { \
+		echo "Set E2_SESSION to an initialized, unpaired Tungsten E2 session."; exit 1; }
+	@test -f "$(EMU_TLS_PRC)" || { \
+		echo "Set EMU_TLS_PRC to the test-random ARM TLS 1.3 PalmTLS PRC."; exit 1; }
+	$(MAKE) EMULATOR_TEST=1 BENCHMARK=0 BUILD_DIR="$(EMU_TEST_BUILD)" test
+	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --emulator "$(CP_UARM)" \
+		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
+		--prc "$(EMU_TEST_BUILD)/PalmSyncthing.prc" --library "$(EMU_TLS_PRC)"
+
 HOST_CC ?= cc
 host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
 	$(BUILD_DIR)/test_sha256_unrolled

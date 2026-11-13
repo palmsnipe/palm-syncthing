@@ -95,6 +95,26 @@ Install `../palm-tls/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.pr
 `build/emulator/PalmSyncthing.prc` in that session. Build and install the ordinary PRCs to
 exercise the production provider check.
 
+On macOS with Python 3.11 or later and the Swift command line tools, run the SD import and
+**Sync All** integration test with one command. Supply an initialized, unpaired
+Tungsten E2 session, a stock Syncthing binary (tested with v2.1.7), and the
+emulator-only PalmTLS PRC from the build above. If your PalmTLS checkout has
+moved beyond `palm-tls.rev`, point `PALM_TLS_ROOT` at a checkout of the pinned
+revision. The test builds its own PalmSyncthing PRC.
+
+```sh
+make test-emulator E2_SESSION=/path/to/clean-e2.img \
+  SYNCTHING=/path/to/syncthing \
+  EMU_TLS_PRC=/path/to/insecure-test-random/palm/PalmTLSArm-TLS13.prc
+```
+
+The test reads the Palm's Device ID from its QR screen, creates a temporary
+Syncthing instance and FAT16 image, then imports the desktop settings through
+the Palm UI. It relaunches PalmSyncthing before syncing two shares and checks
+their exported files byte-for-byte and the desktop log for exactly one TLS
+connection. The input session is copied. Logs and screenshots are kept under
+`build/emulator-test-*`. Set `CP_UARM` if your CloudpilotEmu binary is elsewhere.
+
 For the VFS recovery probe, run `make storage-probe` and install
 `build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.
 Launch StorageProbe and check for `Storage result: 0`. The probe injects failures between

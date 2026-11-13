@@ -118,28 +118,35 @@ def make_share(share):
 
 
 def make_config(args, home, share):
-    subprocess.run([args.syncthing, "generate", f"--home={home}"], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for name in ("cert.pem", "key.pem"):
-        shutil.copyfile(args.desktop_identity / name, home / name)
+    configure_syncthing(args.syncthing, home, args.palm_id, args.port,
+                        {args.folder: share}, args.desktop_identity)
+
+
+def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=None):
+    subprocess.run([binary, "generate", f"--home={home}"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    if desktop_identity is not None:
+        for name in ("cert.pem", "key.pem"):
+            shutil.copyfile(desktop_identity / name, home / name)
     desktop_id = subprocess.check_output(
-        [args.syncthing, "device-id", f"--home={home}"], text=True).strip()
+        [binary, "device-id", f"--home={home}"], text=True, timeout=30).strip()
     path = home / "config.xml"
     doc = ET.parse(path)
     root = doc.getroot()
     for elem in list(root):
         if elem.tag in ("folder", "device"):
             root.remove(elem)
-    for ident in (desktop_id, args.palm_id):
+    for ident in (desktop_id, palm_id):
         device = ET.SubElement(root, "device", id=ident, compression="never")
         ET.SubElement(device, "address").text = "dynamic"
-    folder = ET.SubElement(root, "folder", id=args.folder, path=str(share), type="sendonly",
-                           fsWatcherEnabled="false")
-    for ident in (desktop_id, args.palm_id):
-        ET.SubElement(folder, "device", id=ident)
+    for folder_id, share in shares.items():
+        folder = ET.SubElement(root, "folder", id=folder_id, path=str(share), type="sendonly",
+                               fsWatcherEnabled="false")
+        for ident in (desktop_id, palm_id):
+            ET.SubElement(folder, "device", id=ident)
     root.find("gui").set("enabled", "false")
     options = root.find("options")
-    for key, value in {"listenAddress": f"tcp://127.0.0.1:{args.port}",
+    for key, value in {"listenAddress": f"tcp://127.0.0.1:{port}",
                        "globalAnnounceEnabled": "false", "localAnnounceEnabled": "false",
                        "natEnabled": "false", "relaysEnabled": "false",
                        "crashReportingEnabled": "false", "urAccepted": "-1"}.items():
