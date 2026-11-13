@@ -1,0 +1,75 @@
+# PalmSyncthing
+
+PalmSyncthing is a foreground Syncthing client for Palm OS 5. It downloads one shared folder
+from a configured IPv4 peer to a FAT SD card. It keeps files removed on the desktop and
+reports a conflict when a destination already exists or a previously installed copy has
+changed on the Palm.
+
+## Screenshots
+
+| Sync in progress | Sync complete | Sync settings |
+| --- | --- | --- |
+| ![Connected peer, progress bar, and current file transfer](docs/screenshots/syncing.png) | ![Completed sync with download totals and last file](docs/screenshots/complete.png) | ![Peer, folder, SD card, and Palm Device ID settings](docs/screenshots/settings.png) |
+
+Captured on a Tungsten E2 in CloudpilotEmu using the emulator test build.
+
+## Build
+
+Use the [Palm OS toolchain](https://github.com/palmsnipe/palm-toolchain) and the
+[PalmTLS](https://github.com/palmsnipe/palm-tls) revision recorded in `palm-tls.rev`.
+By default both checkouts are expected beside this project. The pinned revision is
+available in the local PalmTLS repository.
+
+```sh
+make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
+```
+
+The installable app is `build/PalmSyncthing.prc`. Install the ARM PalmTLS PRC with TLS 1.3
+and pinned-client support as a separate library.
+
+PalmTLS requires a qualified cryptographic random provider to generate a device identity
+and open a pinned TLS session. The Tungsten E2's built-in provider has not been qualified.
+Production builds display a setup error on devices without a qualified provider.
+
+## Setup
+
+1. On the Palm, open **Options → Settings** from the menu bar and tap **My Device ID**.
+   Add that ID as a device in the desktop Syncthing app. In
+   the device's advanced settings, set **Compression** to **Never**.
+2. Share a regular, unencrypted folder with that device. Use its **Folder ID**.
+3. On the Palm, enter the desktop's IPv4 address (optionally followed by `:port`,
+   default `22000`), the folder ID, and the desktop's Device ID.
+4. Choose the card, tap **Done**, then tap **Sync Now** on the main screen.
+   The card uses the `/PalmSyncthing` directory.
+   The directory is bound to the pairing. Use a different card or move the old directory
+   out of the way before pairing it with a different peer or folder.
+
+The dashboard shows the configured peer with an icon and label for its connection state.
+During a sync,
+the progress bar tracks the share's entries and the screen shows the current file and its
+transfer progress. The Palm reports completion because it does not advertise its local
+files to the peer. A remote rename
+downloads the new path and leaves the old path on the card. The client skips symlinks,
+names incompatible with its FAT path rules, and files at or above 2 GiB.
+
+## Emulator
+
+Use a disposable Tungsten E2 session with CloudpilotEmu's `cp-uarm --device e2 --net-native`
+and a disposable FAT SD image. Use a separate Syncthing v2.1.7 configuration and share for
+test data. For interoperability tests on unqualified emulator hardware, build the explicitly
+test-only library and app. These builds use test identities that must stay in the test session.
+
+```sh
+make -C ../palm-tls bootstrap
+make -C ../palm-tls/library TLS_PROFILE=tls13 PALM_TLS_TEST_RANDOM=1 test-prc
+make EMULATOR_TEST=1 test
+```
+
+Install `../palm-tls/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.prc` and
+`build/emulator/PalmSyncthing.prc` in that session. Build and install the ordinary PRCs to
+exercise the production provider check.
+
+For the VFS recovery probe, run `make storage-probe` and install
+`build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.
+Launch StorageProbe and check for `Storage result: 0`. The probe injects failures between
+renames and before backup removal.

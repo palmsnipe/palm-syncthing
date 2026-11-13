@@ -1,0 +1,115 @@
+SHELL := /bin/bash
+
+ROOT := $(CURDIR)
+PALM_TOOLCHAIN_ROOT ?= ../palm-toolchain
+PALM_TLS_ROOT ?= ../palm-tls
+PALM_TLS_REV := $(shell cat $(ROOT)/palm-tls.rev)
+TOOLCHAIN_ROOT := $(abspath $(PALM_TOOLCHAIN_ROOT))
+PREFIX := $(if $(PALM_TOOLCHAIN_PREFIX),$(PALM_TOOLCHAIN_PREFIX),$(TOOLCHAIN_ROOT)/.toolchain/prefix)
+SDK := $(PREFIX)/palmdev/sdk/include
+CC := $(PREFIX)/bin/m68k-none-elf-gcc
+OBJCOPY := $(PREFIX)/bin/m68k-none-elf-objcopy
+SIZE := $(PREFIX)/bin/m68k-none-elf-size
+PILRC := $(PREFIX)/bin/pilrc
+BUILD_PRC := $(PREFIX)/bin/build-prc
+
+APP_NAME := PalmSyncthing
+APP_ID := PalmSyncthing
+APP_CREATOR := PSyn
+APP_TYPE := appl
+ifeq ($(EMULATOR_TEST),1)
+BUILD_DIR ?= $(ROOT)/build/emulator
+else
+BUILD_DIR ?= $(ROOT)/build
+endif
+ELF := $(BUILD_DIR)/code0001.68k.elf
+CODE := $(BUILD_DIR)/code0001.bin
+RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
+PRC := $(BUILD_DIR)/$(APP_ID).prc
+APP_RESOURCE := resources/app.rcp
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o device_id.o bep.o storage.o sha256.o manifest.o)
+DEPS := $(OBJECTS:.o=.d)
+
+SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
+	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
+	-isystem$(SDK)/Core/UI -isystem$(SDK)/Dynamic \
+	-isystem$(SDK)/Libraries -isystem$(SDK)/Extensions/ExpansionMgr
+ABI_FLAGS := -Wno-multichar -m68000 -mno-align-int -mpcrel -fpic \
+	-fshort-enums -mshort
+CFLAGS := $(ABI_FLAGS) -std=gnu17 -Os -Wall -Wextra -Wno-unused-parameter \
+	-Wno-old-style-declaration -MMD -MP -ffunction-sections -fdata-sections \
+	-I$(ROOT)/resources -I$(PALM_TLS_ROOT)/library/include $(SDK_INCLUDES)
+ifeq ($(EMULATOR_TEST),1)
+CFLAGS += -DPALMSYNCTHING_EMULATOR_TEST
+endif
+LDFLAGS := $(ABI_FLAGS) -Os -nostartfiles -Wl,--gc-sections \
+	-Wl,-T,$(ROOT)/linker.lkr -Wl,-Map,$(BUILD_DIR)/$(APP_ID).map
+
+.PHONY: all test host-test storage-probe check-palm-tls clean
+
+all: $(PRC)
+
+$(BUILD_DIR):
+	@mkdir -p $@
+
+check-palm-tls:
+	@test "$$(git -C "$(PALM_TLS_ROOT)" rev-parse HEAD 2>/dev/null)" = "$(PALM_TLS_REV)" || { \
+		echo "Use PalmTLS revision $(PALM_TLS_REV) in PALM_TLS_ROOT ($(PALM_TLS_ROOT))."; exit 1; }
+
+$(BUILD_DIR)/%.o: src/%.c resources/resource.h | $(BUILD_DIR) check-palm-tls
+	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ELF): $(OBJECTS) linker.lkr
+	$(CC) -o $@.stage1 $(LDFLAGS) -Wl,--emit-relocs $(OBJECTS)
+	node $(TOOLCHAIN_ROOT)/tools/generate-m68k-relocs.mjs \
+		$@.stage1 $(BUILD_DIR)/reloc_offsets.s $(PREFIX)/bin/m68k-none-elf-readelf
+	$(CC) $(ABI_FLAGS) -c $(BUILD_DIR)/reloc_offsets.s -o $(BUILD_DIR)/reloc_offsets.o
+	$(CC) -o $@ $(LDFLAGS) -Wl,--emit-relocs $(OBJECTS) $(BUILD_DIR)/reloc_offsets.o
+	rm -f $@.stage1
+
+$(CODE): $(ELF)
+	$(OBJCOPY) -O binary $< $@ -j .vec -j .text
+
+$(RESOURCES): $(CODE) $(APP_RESOURCE) resources/resource.h
+	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
+		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
+		$(ROOT)/$(APP_RESOURCE)
+
+$(PRC): $(RESOURCES)
+	$(BUILD_PRC) --no-check -o $@ -n '$(APP_NAME)' -c $(APP_CREATOR) \
+		-t $(APP_TYPE) $(RESOURCES)
+	$(SIZE) $(ELF)
+	@echo "Built $@"
+
+test: $(PRC) host-test
+	node $(TOOLCHAIN_ROOT)/tools/validate-prc.mjs \
+		$(PRC) '$(APP_NAME)' $(APP_TYPE) $(APP_CREATOR)
+
+HOST_CC ?= cc
+host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256
+	$(BUILD_DIR)/test_bep
+	$(BUILD_DIR)/test_device_id
+	$(BUILD_DIR)/test_sha256
+
+$(BUILD_DIR)/test_bep: tests/test_bep.c src/bep.c src/bep.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_bep.c src/bep.c -o $@
+
+$(BUILD_DIR)/test_device_id: tests/test_device_id.c src/device_id.c src/device_id.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_device_id.c src/device_id.c -o $@
+
+$(BUILD_DIR)/test_sha256: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_sha256.c src/sha256.c -o $@
+
+storage-probe:
+	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
+		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
+		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o sha256.o)"
+
+$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+-include $(DEPS)

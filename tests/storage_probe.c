@@ -1,0 +1,150 @@
+/* Palm OS integration probe. Run only with a disposable SD image. */
+#include <PalmOS.h>
+#include <VFSMgr.h>
+
+/* Inject a failure at the VFS boundary that would otherwise need a device
+ * reset during the tiny interval between two rename traps. */
+static Err probe_rename(UInt16 volume, const Char *path, const Char *name);
+static Err probe_delete(UInt16 volume, const Char *path);
+#define PROBE_CREATOR 'PsPb'
+#define PROBE_FAIL 1
+#define VFSFileRename probe_rename
+#define VFSFileDelete probe_delete
+#include "../src/storage.c"
+#undef VFSFileRename
+#undef VFSFileDelete
+
+static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
+{
+    UInt32 failPublish = 0;
+    (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
+    if (failPublish == 1 && StrCompare(base_name(path), TEMP_NAME) == 0) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrVolumeBadRef;
+    }
+    return VFSFileRename(volume, path, name);
+}
+
+static Err probe_delete(UInt16 volume, const Char *path)
+{
+    UInt32 failPublish = 0;
+    (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
+    if (failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrVolumeBadRef;
+    }
+    return VFSFileDelete(volume, path);
+}
+
+static StorageResult begin(PalmStorage *store, const Char *path, const Char *data, UInt8 version)
+{
+    UInt8 id[32];
+    StorageResult result;
+    MemSet(id, sizeof(id), version);
+    result = storage_file_begin(store, path, StrLen(data), id);
+    while (result == storageChecking) result = storage_file_prepare_step(store);
+    if (result == storageOk) result = storage_file_write(store, data, StrLen(data));
+    return result;
+}
+
+static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
+{
+    UInt8 data[32];
+    UInt16 length = StrLen(expected);
+    return read_fixed(volume, path, data, length) == errNone &&
+           MemCmp(data, expected, length) == 0;
+}
+
+static UInt16 exercise(void)
+{
+    static const Char file[] = "Mixed Parent/Long File Name.txt";
+    static const Char full[] = ROOT "/Mixed Parent/Long File Name.txt";
+    UInt8 scope[16];
+    UInt16 cards[2], count;
+    StorageBinding binding, second;
+    PalmStorage *store;
+    FileRef fd;
+    UInt16 error = 0;
+
+    if (!storage_path_valid(file) || storage_path_valid("a/../b") ||
+        storage_path_valid("/absolute") || storage_path_valid("PSYNC.J0") ||
+        storage_path_valid("d/Foo~1.TXT") || storage_path_valid("d/CON.txt") ||
+        storage_path_valid("trailing.")) return 1;
+
+    store = MemPtrNew(sizeof(*store));
+    if (!store) return 2;
+    storage_init(store);
+    MemSet(scope, sizeof(scope), 29);
+
+#define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
+    count = storage_list_cards(cards, 2);
+    CHECK(count == 1, 3);
+    CHECK(storage_bind(cards[0], scope, &binding) == storageOk, 4);
+    CHECK(storage_open(store, &binding) == storageOk, 5);
+    CHECK(storage_spool_open(store, &fd) == storageOk && fd != vfsInvalidFileRef, 6);
+    CHECK(write_exact(fd, "index", 5) == errNone, 7);
+    storage_spool_close(store);
+
+    CHECK(storage_make_directory(store, "Empty Directory") == storageOk, 8);
+    CHECK(begin(store, "empty.txt", "", 10) == storageOk, 30);
+    CHECK(storage_file_finish(store) == storageOk, 31);
+    CHECK(begin(store, "empty.txt", "", 10) == storageUnchanged, 32);
+    CHECK(begin(store, "EMPTY.txt", "case", 10) == storageConflict, 33);
+    CHECK(begin(store, file, "old", 11) == storageOk, 9);
+    CHECK(storage_file_finish(store) == storageOk, 10);
+    CHECK(begin(store, file, "old", 11) == storageUnchanged, 11);
+    CHECK(begin(store, "mixed parent/Long File Name.txt", "change", 12) == storageConflict, 12);
+    CHECK(contents(cards[0], full, "old"), 13);
+
+    CHECK(begin(store, file, "interrupted", 12) == storageOk, 14);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, true) == errNone, 29);
+    CHECK(storage_file_finish(store) == storageRecoveryNeeded, 15);
+    storage_close(store);
+    CHECK(storage_open(store, &binding) == storageOk, 16);
+    CHECK(contents(cards[0], full, "old"), 17);
+
+    CHECK(begin(store, file, "new", 13) == storageOk, 18);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 2) == errNone, 34);
+    CHECK(storage_file_finish(store) == storageRecoveryNeeded, 19);
+    storage_close(store);
+    CHECK(storage_open(store, &binding) == storageOk, 35);
+    CHECK(contents(cards[0], full, "new"), 20);
+    CHECK(VFSFileOpen(cards[0], full, vfsModeWrite | vfsModeTruncate, &fd) == errNone, 21);
+    CHECK(finish_handle(fd, write_exact(fd, "edited", 6)) == errNone, 22);
+    CHECK(begin(store, file, "new", 13) == storageConflict, 23);
+    CHECK(contents(cards[0], full, "edited"), 24);
+
+    scope[0] = 42;
+    CHECK(storage_bind(cards[0], scope, &second) == storageConflict, 25);
+    CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 26);
+    storage_file_abort(store);
+    CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 27);
+    storage_file_abort(store);
+    storage_on_unmount(store, cards[0]);
+    CHECK(storage_spool_open(store, &fd) == storageNoCard, 28);
+
+done:
+    FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+    storage_close(store);
+    MemPtrFree(store);
+    return error;
+}
+
+UInt32 PilotMain(UInt16 command, void *parameters, UInt16 flags)
+{
+    EventType event;
+    Char status[24];
+    UInt16 result;
+    (void)parameters;
+    (void)flags;
+    if (command != sysAppLaunchCmdNormalLaunch) return errNone;
+    result = exercise();
+    StrPrintF(status, "Storage result: %u", result);
+    WinEraseWindow();
+    WinDrawChars(status, StrLen(status), 4, 16);
+    do {
+        EvtGetEvent(&event, evtWaitForever);
+        SysHandleEvent(&event);
+    } while (event.eType != appStopEvent);
+    return errNone;
+}

@@ -1,0 +1,59 @@
+#include "resource.h"
+
+DATA "code" ID 1 "code0001.bin"
+// SysAppPrefsType: priority 30, 32 KiB stack, 4 KiB minimum free heap.
+HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
+
+FORM ID MainForm AT (0 0 160 160)
+MENUID MainMenu
+BEGIN
+    TITLE "PalmSyncthing"
+    BUTTON "Sync Now" ID SyncButton AT (5 142 58 14)
+    BUTTON "Stop" ID StopButton AT (69 142 39 14) NONUSABLE
+    BUTTON "Details" ID DetailsButton AT (69 142 46 14) NONUSABLE
+END
+
+MENU ID MainMenu
+BEGIN
+    PULLDOWN "Options"
+    BEGIN
+        MENUITEM "Settings..." ID SettingsMenuItem "S"
+    END
+END
+
+FORM ID SettingsForm AT (0 0 160 160)
+BEGIN
+    TITLE "Sync Settings"
+    LABEL "Address" ID 1011 AT (4 16)
+    FIELD ID AddressField AT (48 15 106 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 21
+    LABEL "Folder ID" ID 1012 AT (4 30)
+    FIELD ID FolderField AT (48 29 106 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 64
+    LABEL "Peer ID" ID 1013 AT (4 44)
+    FIELD ID PeerField AT (4 55 150 34) EDITABLE UNDERLINED MULTIPLELINES MAXCHARS 80
+    LABEL "SD card" ID 1014 AT (4 94)
+    POPUPTRIGGER "Choose card" ID CardTrigger AT (48 92 104 13) LEFTANCHOR
+    LIST "" ID CardList AT (48 92 104 48) VISIBLEITEMS 4 NONUSABLE
+    POPUPLIST ID CardTrigger CardList
+    FIELD ID DeviceField AT (4 108 152 34) NONEDITABLE MULTIPLELINES MAXCHARS 63
+    BUTTON "My Device ID" ID IdentityButton AT (50 142 78 14)
+    BUTTON "Done" ID SettingsDoneButton AT (5 142 40 14)
+    GRAFFITISTATEINDICATOR AT (146 144)
+END
+
+ALERT ID ReportAlert
+BEGIN
+    TITLE "Sync report"
+    MESSAGE "^1"
+    BUTTONS "OK"
+END
+
+ALERT ID SetupAlert
+BEGIN
+    TITLE "Sync Settings"
+    MESSAGE "^1"
+    BUTTONS "OK"
+END
+
+APPLICATIONICONNAME ID AppName "PalmSyncthing"
+VERSION ID AppVersion AppVersionText
+STRING ID AppVersion AppVersionText

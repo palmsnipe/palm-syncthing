@@ -1,0 +1,270 @@
+#include "bep.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    unsigned hello, clusters, index_begin, index_end;
+    unsigned file_begin, file_end, blocks, response_begin, response_end;
+    unsigned requests, pings, closes, data_length;
+    uint8_t stop_on_ping;
+    char data[16];
+    BepHello greeting;
+    BepCluster cluster;
+    BepIndex index;
+    BepFile file;
+    BepBlock block;
+    BepResponse response;
+    BepIncomingRequest request;
+    BepClose close;
+} Events;
+
+static const uint8_t local[BEP_ID_SIZE] = {1};
+static const uint8_t peer[BEP_ID_SIZE] = {2};
+
+static int collect(void *context, BepEvent event, const void *data, uint16_t len)
+{
+    Events *e = context;
+    switch (event) {
+    case BEP_HELLO: ++e->hello; e->greeting = *(const BepHello *)data; break;
+    case BEP_CLUSTER: ++e->clusters; e->cluster = *(const BepCluster *)data; break;
+    case BEP_INDEX_BEGIN: ++e->index_begin; break;
+    case BEP_FILE_BEGIN: ++e->file_begin; break;
+    case BEP_BLOCK: ++e->blocks; e->block = *(const BepBlock *)data; break;
+    case BEP_FILE_END: ++e->file_end; e->file = *(const BepFile *)data; break;
+    case BEP_INDEX_END: ++e->index_end; e->index = *(const BepIndex *)data; break;
+    case BEP_RESPONSE_BEGIN: ++e->response_begin; break;
+    case BEP_RESPONSE_DATA:
+        assert(e->data_length + len <= sizeof(e->data));
+        memcpy(e->data + e->data_length, data, len);
+        e->data_length += len;
+        break;
+    case BEP_RESPONSE_END:
+        ++e->response_end;
+        e->response = *(const BepResponse *)data;
+        break;
+    case BEP_REQUEST:
+        ++e->requests;
+        e->request = *(const BepIncomingRequest *)data;
+        break;
+    case BEP_PING:
+        ++e->pings;
+        return e->stop_on_ping;
+    case BEP_CLOSE: ++e->closes; e->close = *(const BepClose *)data; break;
+    }
+    return 0;
+}
+
+static void hello(BepParser *p, Events *e, const char *folder, uint16_t chunk)
+{
+    uint8_t wire[BEP_TX_CAPACITY];
+    uint16_t n = bep_encode_hello(wire, sizeof(wire), "Palm", "0.1", 123);
+    uint16_t offset = 0;
+    assert(n == 36);
+    assert(memcmp(wire, "\x2e\xa7\xd9\x0b\x00\x1e", 6) == 0);
+    assert(memcmp(wire + n - 4, "\x20\x01\x28\x7b", 4) == 0);
+    memset(e, 0, sizeof(*e));
+    bep_parser_init(p, folder, local, peer, collect, e);
+    while (offset < n) {
+        uint16_t piece = (uint16_t)(n - offset);
+        if (piece > chunk)
+            piece = chunk;
+        assert(bep_parser_feed(p, wire + offset, piece) == BEP_OK);
+        offset += piece;
+    }
+    assert(e->hello == 1);
+    assert(strcmp(e->greeting.name, "Palm") == 0);
+    assert(bep_parser_finish(p) == BEP_OK);
+}
+
+static void one_byte_at_a_time(BepParser *p, const uint8_t *wire, uint16_t len)
+{
+    uint16_t i;
+    for (i = 0; i < len; ++i)
+        assert(bep_parser_feed(p, wire + i, 1) == BEP_OK);
+}
+
+static void test_cluster(void)
+{
+    BepParser p;
+    Events e;
+    uint8_t wire[BEP_TX_CAPACITY];
+    const uint8_t extras[] = {0x30, 0xac, 0x02, 0x40, 0x7b, 0x52, 0x01, 0xff};
+    uint16_t n;
+
+    hello(&p, &e, "share", 2);
+    n = bep_encode_cluster(wire, sizeof(wire), "share", local, peer);
+    assert(n == 95);
+    assert(wire[0] == 0 && wire[1] == 0);
+    /* Add sequence, IndexID, and encryption token after the desktop ID. */
+    wire[n - 37] += sizeof(extras);
+    wire[7] += sizeof(extras);
+    wire[5] += sizeof(extras);
+    memcpy(wire + n, extras, sizeof(extras));
+    one_byte_at_a_time(&p, wire, n + sizeof(extras));
+    assert(e.clusters == 1 && e.cluster.found);
+    assert(e.cluster.has_local && e.cluster.has_peer);
+    assert(e.cluster.max_sequence == 300 && e.cluster.index_id == 123);
+    assert(e.cluster.encrypted && !e.cluster.paused);
+
+    /* A valid cluster for another folder must not match the configured one. */
+    n = bep_encode_cluster(wire, sizeof(wire), "other", local, peer);
+    assert(bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.clusters == 2 && !e.cluster.found);
+}
+
+static void test_frames(void)
+{
+    BepParser p;
+    Events e;
+    uint8_t wire[BEP_TX_CAPACITY];
+    uint16_t n;
+    /* A top-level update with a block before its name and the file before
+     * its folder. Fixed wire types and unknown fields must be skippable. */
+    const uint8_t index[] = {
+        0, 2, 8, 2, 0, 0, 0, 72,
+        0x12, 54, 0x82, 1, 38,
+        0x1a, 32, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+        0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+        0x10, 3, 0x08, 2,
+        0x0a, 7, 'd', 'i', 'r', '/', 'a', '.', 'c',
+        0x18, 5, 0x50, 12,
+        0x0a, 5, 's', 'h', 'a', 'r', 'e', 0x18, 12, 0x20, 9,
+        0x7d, 0, 1, 2, 3
+    };
+    const uint8_t response[] = {0, 2, 8, 4, 0, 0, 0, 7,
+                                0x12, 3, 'a', 'b', 'c', 0x08, 9};
+    hello(&p, &e, "share", 1);
+    one_byte_at_a_time(&p, index, sizeof(index));
+    assert(e.index_begin == 1 && e.index_end == 1 && e.file_begin == 1 &&
+           e.file_end == 1 && e.blocks == 1);
+    assert(e.index.update && e.index.folder_valid);
+    assert(e.index.last_sequence == 12 && e.index.prev_sequence == 9);
+    assert(strcmp(e.index.folder, "share") == 0 && e.file.name_valid);
+    assert(strcmp(e.file.name, "dir/a.c") == 0 && e.file.size == 5);
+    assert(e.file.sequence == 12 && e.block.offset == 2 && e.block.size == 3);
+    assert(e.block.hash_valid && e.block.hash[0] == 0xa0 && e.block.hash[31] == 0xbf);
+
+    memcpy(wire, response, sizeof(response));
+    n = sizeof(response);
+    n += bep_encode_ping(wire + n, (uint16_t)(sizeof(wire) - n));
+    assert(n == sizeof(response) + 8);
+    assert(bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.response_begin == 1 && e.response_end == 1 && e.pings == 1);
+    assert(e.response.id == 9 && e.response.code == BEP_RESPONSE_OK);
+    assert(e.response.data_size == 3 && e.data_length == 3 &&
+           memcmp(e.data, "abc", 3) == 0);
+
+    n = bep_encode_request(wire, sizeof(wire), 77, "share", "dir/a.c", 8, &e.block);
+    assert(n != 0 && wire[3] == 3);
+    assert(memcmp(wire + n - 2, "\x48\x08", 2) == 0);
+    assert(bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.requests == 1 && e.request.id == 77);
+    n = bep_encode_error(wire, sizeof(wire), 77, BEP_RESPONSE_NO_FILE);
+    assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.response_end == 2 && e.response.code == BEP_RESPONSE_NO_FILE);
+    assert(e.response.id == 77 && e.response.data_size == 0);
+    n = bep_encode_empty_index(wire, sizeof(wire), "share");
+    assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.index_end == 2 && !e.index.update && e.index.folder_valid);
+    n = bep_encode_close(wire, sizeof(wire), "done");
+    assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
+    assert(e.closes == 1 && strcmp(e.close.reason, "done") == 0);
+    assert(bep_parser_finish(&p) == BEP_OK);
+    assert(bep_parser_feed(&p, wire, 1) == BEP_BAD_MESSAGE);
+}
+
+static void test_malformed(void)
+{
+    BepParser p;
+    Events e;
+    uint8_t wire[BEP_TX_CAPACITY];
+    uint16_t n;
+    const uint8_t compressed[] = {0, 2, 0x10, 1};
+    const uint8_t bad_length[] = {0, 2, 8, 1, 0, 0, 0, 2, 0x12, 0x01};
+    const uint8_t split_key[] = {0, 2, 8, 1, 0, 0, 0, 5, 0x12, 1, 0x80, 0x08, 0};
+    const uint8_t repeated_data[] = {0, 2, 8, 4, 0, 0, 0, 4, 0x12, 0, 0x12, 0};
+    const uint8_t wrong_wire[] = {0, 2, 8, 4, 0, 0, 0, 2, 0x1a, 0};
+    const uint8_t unsigned_overflow[] = {
+        0, 2, 8, 1, 0, 0, 0, 11,
+        0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02
+    };
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, compressed, sizeof(compressed)) == BEP_COMPRESSED);
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, bad_length, sizeof(bad_length)) == BEP_BAD_MESSAGE);
+    assert(e.index_end == 0 && e.file_begin == 0);
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, split_key, sizeof(split_key)) == BEP_BAD_MESSAGE);
+    assert(e.file_begin == 1 && e.file_end == 0);
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, repeated_data, sizeof(repeated_data)) == BEP_BAD_MESSAGE);
+    assert(e.response_begin == 1 && e.response_end == 0);
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, wrong_wire, sizeof(wrong_wire)) == BEP_BAD_MESSAGE);
+    assert(e.response_begin == 1 && e.response_end == 0);
+    hello(&p, &e, "share", 32);
+    assert(bep_parser_feed(&p, unsigned_overflow, sizeof(unsigned_overflow)) == BEP_BAD_MESSAGE);
+    assert(e.index_end == 0);
+
+    hello(&p, &e, "share", 32);
+    n = bep_encode_ping(wire, sizeof(wire));
+    assert(n == 8 && bep_parser_feed(&p, wire, n - 1) == BEP_OK);
+    assert(bep_parser_finish(&p) == BEP_TRUNCATED);
+    e.stop_on_ping = 1;
+    assert(bep_parser_feed(&p, wire + n - 1, 1) == BEP_STOPPED);
+    assert(bep_parser_finish(&p) == BEP_STOPPED);
+    assert(bep_encode_cluster(wire, 10, "share", local, peer) == 0);
+    assert(bep_encode_ping(wire, 7) == 0);
+    assert(bep_encode_ping(NULL, 20) == 0);
+}
+
+typedef struct { uint32_t bytes; unsigned complete; } LargeResponse;
+
+static int collect_large(void *context, BepEvent event, const void *data, uint16_t length)
+{
+    LargeResponse *r = context;
+    if (event == BEP_RESPONSE_DATA) {
+        assert(length > 0 && length <= 4096 && r->complete == 0);
+        r->bytes += length;
+    } else if (event == BEP_RESPONSE_END) {
+        const BepResponse *response = data;
+        assert(response->id == 13 && response->code == BEP_RESPONSE_OK);
+        assert(r->bytes == BEP_BLOCK_MAX && response->data_size == BEP_BLOCK_MAX);
+        ++r->complete;
+    }
+    return 0;
+}
+
+static void test_largest_block(void)
+{
+    const uint8_t before[] = {0, 2, 8, 4, 1, 0, 0, 7, 0x12, 0x80, 0x80, 0x80, 8};
+    const uint8_t after[] = {0x08, 13};
+    uint8_t chunk[4096] = {0};
+    LargeResponse response = {0, 0};
+    uint32_t i;
+    BepParser p;
+    Events e;
+    hello(&p, &e, "share", 7);
+    p.sink = collect_large;
+    p.context = &response;
+    one_byte_at_a_time(&p, before, sizeof(before));
+    for (i = 0; i < BEP_BLOCK_MAX; i += sizeof(chunk))
+        assert(bep_parser_feed(&p, chunk, sizeof(chunk)) == BEP_OK);
+    assert(bep_parser_finish(&p) == BEP_TRUNCATED);
+    one_byte_at_a_time(&p, after, sizeof(after));
+    assert(response.complete == 1 && bep_parser_finish(&p) == BEP_OK);
+}
+
+int main(void)
+{
+    test_cluster();
+    test_frames();
+    test_malformed();
+    test_largest_block();
+    puts("BEP tests passed");
+    return 0;
+}

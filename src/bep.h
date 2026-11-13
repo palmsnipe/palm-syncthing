@@ -1,0 +1,167 @@
+#ifndef PALMSYNCTHING_BEP_H
+#define PALMSYNCTHING_BEP_H
+
+#include <stdint.h>
+
+#define BEP_PATH_MAX 191
+#define BEP_FOLDER_MAX 127
+#define BEP_CLOSE_MAX 127
+#define BEP_DEVICE_NAME_MAX 63
+#define BEP_ID_SIZE 32
+#define BEP_HASH_SIZE 32
+#define BEP_BLOCK_MIN UINT32_C(131072)
+#define BEP_BLOCK_MAX UINT32_C(16777216)
+#define BEP_FRAME_MAX UINT32_C(500000000)
+#define BEP_TX_CAPACITY 512
+
+typedef enum {
+    BEP_OK = 0,
+    BEP_BAD_MESSAGE,
+    BEP_COMPRESSED,
+    BEP_STOPPED,
+    BEP_TRUNCATED
+} BepStatus;
+
+typedef enum {
+    BEP_HELLO,
+    BEP_CLUSTER,
+    BEP_INDEX_BEGIN,
+    BEP_FILE_BEGIN,
+    BEP_BLOCK,
+    BEP_FILE_END,
+    BEP_INDEX_END,
+    BEP_RESPONSE_BEGIN,
+    BEP_RESPONSE_DATA,
+    BEP_RESPONSE_END,
+    BEP_REQUEST,
+    BEP_PING,
+    BEP_CLOSE
+} BepEvent;
+
+enum { BEP_REGULAR = 0, BEP_DIRECTORY = 1 };
+enum { BEP_RESPONSE_OK = 0, BEP_RESPONSE_GENERIC = 1,
+       BEP_RESPONSE_NO_FILE = 2, BEP_RESPONSE_INVALID = 3 };
+
+typedef struct { char name[BEP_DEVICE_NAME_MAX + 1]; } BepHello;
+
+typedef struct {
+    uint64_t max_sequence;
+    uint64_t index_id;
+    uint8_t found;
+    uint8_t has_local;
+    uint8_t has_peer;
+    uint8_t paused;
+    uint8_t encrypted;
+    uint8_t secondary;
+} BepCluster;
+
+typedef struct {
+    uint64_t last_sequence;
+    uint64_t prev_sequence;
+    char folder[BEP_FOLDER_MAX + 1];
+    uint8_t folder_valid;
+    uint8_t update;
+} BepIndex;
+
+typedef struct {
+    uint64_t size;
+    uint64_t sequence;
+    uint32_t type;
+    uint32_t block_size;
+    char name[BEP_PATH_MAX + 1];
+    uint8_t name_valid;
+    uint8_t deleted;
+    uint8_t invalid;
+    uint8_t encrypted;
+} BepFile;
+
+typedef struct {
+    uint64_t offset;
+    uint32_t size;
+    uint8_t hash[BEP_HASH_SIZE];
+    uint8_t hash_valid;
+} BepBlock;
+
+typedef struct {
+    uint32_t id;
+    uint32_t code;
+    uint32_t data_size;
+} BepResponse;
+
+typedef struct { uint32_t id; } BepIncomingRequest;
+typedef struct { char reason[BEP_CLOSE_MAX + 1]; } BepClose;
+
+/* Data is borrowed for the duration of the callback. BEGIN and PING have
+ * no payload. RESPONSE_DATA is a subspan of the input. Do not commit file
+ * changes before the matching END event validates its enclosing frame. */
+typedef int (*BepSink)(void *context, BepEvent event, const void *data,
+                       uint16_t length);
+
+/* Allocate with application state. Fields below are private to the codec. */
+typedef struct {
+    uint32_t remaining;
+    uint8_t kind;
+} BepScope;
+
+typedef struct {
+    BepSink sink;
+    void *context;
+    BepStatus status;
+    uint32_t prefix;
+    uint32_t type;
+    uint32_t compression;
+    uint32_t field;
+    uint32_t bytes_left;
+    uint32_t bytes_used;
+    uint64_t varint;
+    uint8_t state, count, shift, depth, step, bytes_kind, response_seen;
+    BepScope scopes[3];
+    char folder[BEP_FOLDER_MAX + 1];
+    uint8_t local_id[BEP_ID_SIZE];
+    uint8_t peer_id[BEP_ID_SIZE];
+    union {
+        BepHello hello;
+        struct {
+            BepCluster result;
+            BepCluster folder;
+            uint64_t device_max_sequence;
+            uint64_t device_index_id;
+            char folder_id[BEP_FOLDER_MAX + 1];
+            uint8_t device_id[BEP_ID_SIZE];
+            uint8_t device_id_valid;
+            uint8_t device_encrypted;
+            uint8_t folder_valid;
+        } cluster;
+        struct { BepIndex index; BepFile file; BepBlock block; } index;
+        BepResponse response;
+        BepIncomingRequest request;
+        BepClose close;
+    } message;
+} BepParser;
+
+void bep_parser_init(BepParser *parser, const char *folder,
+                     const uint8_t local_id[BEP_ID_SIZE],
+                     const uint8_t peer_id[BEP_ID_SIZE], BepSink sink,
+                     void *context);
+BepStatus bep_parser_feed(BepParser *parser, const void *bytes, uint16_t length);
+BepStatus bep_parser_finish(const BepParser *parser);
+
+/* Each encoder writes one complete frame and returns its size, or zero if
+ * the input or buffer capacity is invalid. Timestamp is nonzero signed Unix ns. */
+uint16_t bep_encode_hello(void *output, uint16_t capacity,
+                          const char *device, const char *version,
+                          int64_t timestamp);
+uint16_t bep_encode_cluster(void *output, uint16_t capacity, const char *folder,
+                            const uint8_t local_id[BEP_ID_SIZE],
+                            const uint8_t peer_id[BEP_ID_SIZE]);
+uint16_t bep_encode_empty_index(void *output, uint16_t capacity,
+                                const char *folder);
+uint16_t bep_encode_request(void *output, uint16_t capacity, uint32_t id,
+                            const char *folder, const char *name,
+                            uint32_t block_number, const BepBlock *block);
+uint16_t bep_encode_error(void *output, uint16_t capacity,
+                          uint32_t id, uint32_t code);
+uint16_t bep_encode_ping(void *output, uint16_t capacity);
+uint16_t bep_encode_close(void *output, uint16_t capacity, const char *reason);
+
+#endif

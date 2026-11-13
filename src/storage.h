@@ -1,0 +1,74 @@
+#ifndef PALM_SYNCTHING_STORAGE_H
+#define PALM_SYNCTHING_STORAGE_H
+
+#include <PalmOS.h>
+#include <VFSMgr.h>
+
+#include "sha256.h"
+
+#define STORAGE_PATH_MAX 191
+#define STORAGE_BINDING_SIZE 16
+#define STORAGE_DIGEST_SIZE 32
+
+typedef enum {
+    storageOk,
+    storageChecking,
+    storageUnchanged,
+    storageConflict,
+    storageUnsafePath,
+    storageNoCard,
+    storageFull,
+    storageIo,
+    storageRecoveryNeeded
+} StorageResult;
+
+typedef struct {
+    UInt8 id[STORAGE_BINDING_SIZE];
+} StorageBinding;
+
+typedef struct {
+    UInt16 volume;
+    FileRef spool;
+    FileRef file;
+    FileRef previous;
+    Char path[STORAGE_PATH_MAX + 1];
+    UInt8 version[STORAGE_DIGEST_SIZE];
+    UInt8 previousDigest[STORAGE_DIGEST_SIZE];
+    UInt8 previousVersion[STORAGE_DIGEST_SIZE];
+    UInt32 size;
+    UInt32 written;
+    UInt32 remainingToCheck;
+    Boolean replacing;
+    Boolean stageStarted;
+    Boolean ownsTemporary;
+    Sha256 digest;
+} PalmStorage;
+
+void storage_init(PalmStorage *store);
+UInt16 storage_list_cards(UInt16 *refs, UInt16 capacity);
+StorageResult storage_card_label(UInt16 volume, Char *label, UInt16 length);
+/* The scope must identify the local identity, peer, and folder selection. */
+StorageResult storage_bind(UInt16 volume, const UInt8 proposedId[STORAGE_BINDING_SIZE],
+                           StorageBinding *binding);
+StorageResult storage_open(PalmStorage *store, const StorageBinding *binding);
+void storage_close(PalmStorage *store);
+void storage_on_unmount(PalmStorage *store, UInt16 volume);
+
+/* Returns a borrowed handle, owned and closed by PalmStorage. */
+StorageResult storage_spool_open(PalmStorage *store, FileRef *spool);
+void storage_spool_close(PalmStorage *store);
+
+Boolean storage_path_valid(const Char *relative);
+StorageResult storage_make_directory(PalmStorage *store, const Char *path);
+/* The remote version represents the ordered block hashes. The caller checks
+ * block integrity before calling storage_file_finish. */
+StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
+                                 const UInt8 version[STORAGE_DIGEST_SIZE]);
+/* Call once per event-loop slice while the previous call returns storageChecking. */
+StorageResult storage_file_prepare_step(PalmStorage *store);
+StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length);
+StorageResult storage_file_finish(PalmStorage *store);
+void storage_file_abort(PalmStorage *store);
+const Char *storage_error_text(StorageResult result);
+
+#endif

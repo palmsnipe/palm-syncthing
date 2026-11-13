@@ -1,0 +1,169 @@
+#include "manifest.h"
+#include <stdint.h>
+
+/* Offsets are transient and bounded to the signed VFS seek range. Zero is
+ * reserved as the null link between entries in a hash bucket. */
+#define START_OFFSET 4UL
+#define MAX_OFFSET 0x7fffffffUL
+
+static Boolean SeekAt(FileRef file, UInt32 offset)
+{
+    if (offset > MAX_OFFSET) return false;
+    Err result = VFSFileSeek(file, vfsOriginBeginning, (Int32)offset);
+    if (result == errNone) return true;
+    UInt32 actual;
+    return result == vfsErrFileEOF && VFSFileTell(file, &actual) == errNone && actual == offset;
+}
+
+static Boolean ReadAt(FileRef file, UInt32 offset, void *data, UInt32 length)
+{
+    UInt32 actual = 0;
+    return SeekAt(file, offset) &&
+        VFSFileRead(file, length, data, &actual) == errNone && actual == length;
+}
+
+static Boolean WriteAt(Manifest *manifest, UInt32 offset, const void *data, UInt32 length)
+{
+    UInt32 actual = 0;
+    if (offset > MAX_OFFSET || length > MAX_OFFSET - offset ||
+        !SeekAt(manifest->file, offset)) {
+        manifest->error = vfsErrBadData;
+        return false;
+    }
+    manifest->error = VFSFileWrite(manifest->file, length, data, &actual);
+    if (manifest->error == errNone && actual != length)
+        manifest->error = vfsErrVolumeFull;
+    return manifest->error == errNone;
+}
+
+static UInt8 Fold(UInt8 value)
+{
+    return value >= 'A' && value <= 'Z' ? value + 'a' - 'A' : value;
+}
+
+static UInt16 Bucket(const Char *name)
+{
+    UInt32 hash = 2166136261UL;
+    while (*name) {
+        hash ^= Fold((UInt8)*name++);
+        hash *= 16777619UL;
+    }
+    return (UInt16)(hash & (MANIFEST_BUCKETS - 1));
+}
+
+static Boolean SamePath(const Char *a, const Char *b)
+{
+    while (*a && Fold((UInt8)*a) == Fold((UInt8)*b)) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+void manifest_init(Manifest *manifest, FileRef file)
+{
+    MemSet(manifest, sizeof(*manifest), 0);
+    manifest->file = file;
+    manifest->end = START_OFFSET;
+    manifest->next = START_OFFSET;
+}
+
+Boolean manifest_begin_file(Manifest *manifest)
+{
+    ManifestEntry empty;
+    MemSet(&empty, sizeof(empty), 0);
+    manifest->begin = manifest->end;
+    manifest->blocks = 0;
+    manifest->blocksValid = true;
+    manifest->blockEnd = 0;
+    manifest->firstSize = 0;
+    manifest->finalSize = 0;
+    sha256_init(&manifest->version);
+
+    /* Seeking past EOF is not supported by VFS. Reserve the null offset on
+     * the first append, then reserve the fixed header before streaming. */
+    if (manifest->begin == START_OFFSET &&
+        !WriteAt(manifest, 0, &empty, START_OFFSET))
+        return false;
+    if (!WriteAt(manifest, manifest->end, &empty, sizeof(empty))) return false;
+    manifest->end += sizeof(empty);
+    return true;
+}
+
+Boolean manifest_add_block(Manifest *manifest, const BepBlock *block)
+{
+    if (manifest->blocks && manifest->finalSize != manifest->firstSize)
+        manifest->blocksValid = false;
+    if (!block->hash_valid || block->offset != manifest->blockEnd ||
+        block->size > BEP_BLOCK_MAX || (manifest->blocks && block->size == 0))
+        manifest->blocksValid = false;
+    if (manifest->blocks == 0) manifest->firstSize = block->size;
+    manifest->finalSize = block->size;
+    manifest->blockEnd += block->size;
+    sha256_update(&manifest->version, block->hash, sizeof(block->hash));
+
+    if (!WriteAt(manifest, manifest->end, block, sizeof(*block))) return false;
+    ++manifest->blocks;
+    manifest->end += sizeof(*block);
+    return true;
+}
+
+Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
+{
+    ManifestEntry entry;
+    MemSet(&entry, sizeof(entry), 0);
+    entry.file = *file;
+    entry.blocks = manifest->blocks;
+    entry.usable = file->name_valid && storage_path_valid(file->name);
+    if (!file->deleted && !file->invalid && file->type == BEP_REGULAR &&
+        (file->size > MAX_OFFSET || file->size != manifest->blockEnd ||
+         !manifest->blocks || !manifest->blocksValid ||
+         (file->size > 0 && (manifest->firstSize > file->block_size ||
+                           manifest->finalSize > manifest->firstSize)) ||
+         (manifest->blocks > 1 && manifest->firstSize != file->block_size)))
+        entry.usable = false;
+
+    sha256_final(&manifest->version, entry.version);
+    UInt16 bucket = Bucket(file->name);
+    if (file->name_valid) entry.older = manifest->buckets[bucket];
+    if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
+    if (file->name_valid) manifest->buckets[bucket] = manifest->begin;
+    return true;
+}
+
+ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
+{
+    if (manifest->next == manifest->end) return manifestDone;
+    manifest->current = manifest->next;
+    if (manifest->current >= manifest->end ||
+        manifest->end - manifest->current < sizeof(*entry) ||
+        !ReadAt(manifest->file, manifest->current, entry, sizeof(*entry)) ||
+        entry->blocks > (manifest->end - manifest->current - sizeof(*entry)) / sizeof(BepBlock))
+        return manifestIo;
+
+    manifest->next += sizeof(*entry) + entry->blocks * sizeof(BepBlock);
+    if (!entry->file.name_valid) return manifestFile;
+
+    ManifestEntry probe;
+    UInt32 link = manifest->buckets[Bucket(entry->file.name)];
+    while (link) {
+        if (link >= manifest->end || !ReadAt(manifest->file, link, &probe, sizeof(probe)) ||
+            (probe.older && probe.older >= link))
+            return manifestIo;
+        if (link != manifest->current && SamePath(entry->file.name, probe.file.name)) {
+            if (StrCompare(entry->file.name, probe.file.name) == 0) {
+                if (link > manifest->current) return manifestSkip;
+            } else if (!probe.file.deleted && !probe.file.invalid) {
+                return manifestCollision;
+            }
+        }
+        link = probe.older;
+    }
+    return manifestFile;
+}
+
+Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
+{
+    return ReadAt(manifest->file, manifest->current + sizeof(ManifestEntry) +
+        index * sizeof(*block), block, sizeof(*block));
+}
