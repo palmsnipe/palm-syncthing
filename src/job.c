@@ -5,6 +5,8 @@
 #include <NetMgr.h>
 
 #define RX_SIZE 4096
+#define RX_RECORD_SIZE 16384
+#define RX_HEAP_RESERVE (64UL * 1024)
 #define TX_SIZE 2048
 #define DEFAULT_PORT 22000
 #define PALM_UNIX_EPOCH 2082844800UL
@@ -62,6 +64,8 @@ struct SyncJob {
     UInt16 txAt, txEnd;
     UInt8 tx[TX_SIZE];
     UInt8 rx[RX_SIZE];
+    UInt8 *recordRx;
+    Boolean triedRecordRx;
 };
 
 static Boolean ReadNumber(const Char **cursor, UInt32 max, UInt32 *value)
@@ -476,9 +480,20 @@ static Boolean WriteTls(SyncJob *job)
 
 static Boolean ReadTls(SyncJob *job)
 {
+    if (job->request && !job->triedRecordRx) {
+        UInt32 freeBytes, largest;
+        job->triedRecordRx = true;
+        /* Allocate after the handshake and index, when PalmTLS already has
+         * its receive buffer. Keep room for VFS and UI allocations. */
+        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+            freeBytes >= RX_RECORD_SIZE + RX_HEAP_RESERVE && largest >= RX_RECORD_SIZE)
+            job->recordRx = MemPtrNew(RX_RECORD_SIZE);
+    }
+    UInt8 *buffer = job->request && job->recordRx ? job->recordRx : job->rx;
+    UInt16 capacity = buffer == job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx);
     PalmTlsSessionIoParams params = {
         .structSize = sizeof(params), .sessionId = job->session,
-        .bufferP = job->rx, .length = sizeof(job->rx), .timeoutTicks = job->timeout,
+        .bufferP = buffer, .length = capacity, .timeoutTicks = job->timeout,
         .options = PALM_TLS_IO_COOPERATIVE
     };
     PalmTlsSessionIoResult result = { .structSize = sizeof(result) };
@@ -502,9 +517,9 @@ static Boolean ReadTls(SyncJob *job)
     }
     if (!result.transferred)
         return Fail(job, "Peer disconnected before sync completed.", 0);
-    if (result.transferred > sizeof(job->rx)) return Fail(job, "Invalid TLS read count.", 0);
+    if (result.transferred > capacity) return Fail(job, "Invalid TLS read count.", 0);
     job->lastRx = TimGetTicks();
-    BepStatus status = bep_parser_feed(&job->parser, job->rx, (UInt16)result.transferred);
+    BepStatus status = bep_parser_feed(&job->parser, buffer, (UInt16)result.transferred);
     if (status == BEP_OK) return true;
     if (job->error) return false;
     if (status == BEP_COMPRESSED)
@@ -934,5 +949,6 @@ void sync_free(SyncJob *job)
     if (job->netLoaded) SysLibRemove(job->net);
     TlsClose(&job->tls);
     storage_close(&job->storage);
+    if (job->recordRx) MemPtrFree(job->recordRx);
     MemPtrFree(job);
 }

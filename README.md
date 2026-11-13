@@ -127,4 +127,5 @@ tick can register as zero. See the E2 profiles for
 download hashing with the optimized PalmTLS build. The
 [fragmented SHA-256 profile](docs/benchmarks/e2-native-sha256-fragments)
 measures moving the remaining fragment-boundary compression to ARM. See the
-[TLS read profile](docs/benchmarks/e2-tls-reads) for the receive path.
+[TLS read profile](docs/benchmarks/e2-tls-reads) and
+[record buffer profile](docs/benchmarks/e2-record-buffer) for the receive path.
