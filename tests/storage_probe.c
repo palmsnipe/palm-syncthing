@@ -40,11 +40,12 @@ static Err probe_delete(UInt16 volume, const Char *path)
 
 static StorageResult begin(PalmStorage *store, const Char *path, const Char *data, UInt8 version)
 {
-    UInt8 id[32];
+    UInt8 id[32], buffer[1024];
     StorageResult result;
     MemSet(id, sizeof(id), version);
     result = storage_file_begin(store, path, StrLen(data), id);
-    while (result == storageChecking) result = storage_file_prepare_step(store);
+    while (result == storageChecking)
+        result = storage_file_prepare_step(store, buffer, sizeof(buffer));
     if (result == storageOk) result = storage_file_write(store, data, StrLen(data), NULL);
     return result;
 }

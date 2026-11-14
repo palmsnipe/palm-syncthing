@@ -12,6 +12,9 @@
 #define LOCAL_INDEX_ID UINT64_C(0x5053594e434c4f43)
 #define LOCAL_SCAN_DEPTH ((STORAGE_PATH_MAX + 1) / 2)
 
+_Static_assert(BEP_BLOCK_MIN % RX_RECORD_SIZE == 0 && BEP_BLOCK_MIN % RX_SIZE == 0,
+    "SD read slices must not cross local index block boundaries");
+
 typedef enum {
     JOB_CONNECT, JOB_CONNECTING, JOB_TLS, JOB_HANDSHAKE, JOB_BEP, JOB_CLOSING
 } JobState;
@@ -846,9 +849,10 @@ static Boolean WriteTls(SyncJob *job)
     return true;
 }
 
-static Boolean ReadTls(SyncJob *job)
+/* The download reader and SD file checks run in separate event-loop slices. */
+static void EnsureRecordBuffer(SyncJob *job)
 {
-    if (job->request && !job->triedRecordRx) {
+    if (!job->triedRecordRx) {
         UInt32 freeBytes, largest;
         job->triedRecordRx = true;
         /* Allocate after the handshake and index, when PalmTLS already has
@@ -857,6 +861,11 @@ static Boolean ReadTls(SyncJob *job)
             freeBytes >= RX_RECORD_SIZE + RX_HEAP_RESERVE && largest >= RX_RECORD_SIZE)
             job->recordRx = MemPtrNew(RX_RECORD_SIZE);
     }
+}
+
+static Boolean ReadTls(SyncJob *job)
+{
+    if (job->request) EnsureRecordBuffer(job);
     UInt8 *buffer = job->request && job->recordRx ? job->recordRx : job->rx;
     UInt16 capacity = buffer == job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx);
     PalmTlsSessionIoParams params = {
@@ -1135,9 +1144,11 @@ static Boolean ScanLocal(SyncJob *job)
     LocalScan *scan = &transfer->local;
     PalmStorage *storage = &transfer->storage;
     if (scan->input) {
-        UInt8 buffer[4096];
+        EnsureRecordBuffer(job);
+        UInt8 *buffer = job->recordRx ? job->recordRx : job->rx;
+        UInt16 capacity = job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx);
         UInt32 size = scan->size - scan->offset;
-        if (size > sizeof(buffer)) size = sizeof(buffer);
+        if (size > capacity) size = capacity;
         if (size) {
             UInt32 read;
             Err error = VFSFileRead(scan->input, size, buffer, &read);
@@ -1432,8 +1443,12 @@ static Boolean BepStep(SyncJob *job)
         }
     }
     transfer->local.sendingLocal = false;
-    if (transfer->preparing)
-        return FilePrepared(job, storage_file_prepare_step(&transfer->storage));
+    if (transfer->preparing) {
+        EnsureRecordBuffer(job);
+        return FilePrepared(job, storage_file_prepare_step(&transfer->storage,
+            job->recordRx ? job->recordRx : job->rx,
+            job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx)));
+    }
     if (transfer->downloading) {
         if (!transfer->readyToPublish) return RequestBlock(job);
 #ifdef PALMSYNCTHING_BENCHMARK

@@ -294,8 +294,10 @@ python3 tools/benchmark.py \
 
 The runner defaults to three fresh/unchanged pairs at 300 MIPS. It writes raw
 Palm tick counts and host wall time to `results.csv`, with hashes of the inputs
-and emulator settings in `metadata.json`. Palm timings cover connection setup,
-TLS, index reception, and file processing through BEP Close. Use the same
+and emulator settings in `metadata.json`. For a paired Palm TX session with
+desktop Metadata Only compression, add `--device tx --compression metadata`.
+Palm timings cover connection setup, TLS, index reception, and file processing
+through BEP Close. Use the same
 session, card, emulator speed, and desktop peer when comparing builds. Emulator
 wall time is a comparison baseline and does not predict physical Palm speeds.
 
@@ -321,5 +323,7 @@ measures moving the remaining fragment-boundary compression to ARM. See the
 [record buffer profile](docs/benchmarks/e2-record-buffer) for the receive path.
 The [ARM SHA-256 schedule profile](docs/benchmarks/e2-arm-sha256-schedule)
 measures the remaining hashing cost with the record buffer enabled.
+The [Palm TX file verification profile](docs/benchmarks/tx-file-verification)
+measures native hashing and larger SD reads with Metadata Only compression.
 
 The Device ID QR uses [Project Nayuki’s QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT, version 1.8.0).

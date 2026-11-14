@@ -1070,17 +1070,16 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     return storageChecking;
 }
 
-StorageResult storage_file_prepare_step(PalmStorage *store)
+StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity)
 {
-    UInt8 buffer[1024];
     UInt8 current[STORAGE_DIGEST_SIZE];
     UInt32 count;
     Err error;
 
     if (!store->volume) return storageNoCard;
-    if (!store->previous || !store->path[0] || store->stageStarted) return storageIo;
+    if (!store->previous || !store->path[0] || store->stageStarted || !capacity) return storageIo;
     if (store->remainingToCheck) {
-        count = store->remainingToCheck > sizeof(buffer) ? sizeof(buffer) : store->remainingToCheck;
+        count = store->remainingToCheck > capacity ? capacity : store->remainingToCheck;
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif

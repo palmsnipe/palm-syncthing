@@ -119,10 +119,11 @@ def make_share(share):
 
 def make_config(args, home, share):
     configure_syncthing(args.syncthing, home, args.palm_id, args.port,
-                        {args.folder: share}, args.desktop_identity)
+                        {args.folder: share}, args.desktop_identity, args.compression)
 
 
-def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=None):
+def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=None,
+                        compression="never"):
     subprocess.run([binary, "generate", f"--home={home}"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     if desktop_identity is not None:
@@ -137,7 +138,7 @@ def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=No
         if elem.tag in ("folder", "device"):
             root.remove(elem)
     for ident in (desktop_id, palm_id):
-        device = ET.SubElement(root, "device", id=ident, compression="never")
+        device = ET.SubElement(root, "device", id=ident, compression=compression)
         ET.SubElement(device, "address").text = "dynamic"
     for folder_id, share in shares.items():
         folder = ET.SubElement(root, "folder", id=folder_id, path=str(share), type="sendonly",
@@ -216,7 +217,9 @@ def run(args):
         make_config(args, home, share)
         inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
         metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
-        metadata.update({"schema": 7, "mips": args.mips, "device": "Tungsten E2",
+        metadata.update({"schema": 7, "mips": args.mips,
+                         "device": {"e2": "Tungsten E2", "tx": "Palm TX"}[args.device],
+                         "compression": args.compression,
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
                          "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
@@ -238,12 +241,15 @@ def run(args):
                 shutil.copyfile(args.session, session)
                 shutil.copyfile(args.card, card)
                 with (args.output / f"emulator-{run_number}.log").open("w", buffering=1) as log:
-                    emulator = Emulator([str(args.emulator), "--device", "e2", "--net-native",
-                                         "--no-sound", "--mips", str(args.mips), str(session)], log)
+                    # The TX can warm boot when a card is inserted after launch.
+                    sd = ["--sd", str(card)] if args.device == "tx" else []
+                    emulator = Emulator([str(args.emulator), "--device", args.device, "--net-native",
+                                         "--no-sound", "--mips", str(args.mips), *sd, str(session)], log)
                     try:
                         until(lambda: emulator.send("automation-status", "automation ready", 1),
                               30, "Palm OS not ready")
-                        emulator.require(f"mount {cli_path(card)}", "CMD5")
+                        if not sd:
+                            emulator.require(f"mount {cli_path(card)}", "CMD5")
                         time.sleep(2)
                         emulator.require('launch "Launcher"', "launch successful")
                         for key in ("library", "prc"):
@@ -284,6 +290,8 @@ def main():
     parser.add_argument("--folder", required=True)
     parser.add_argument("--port", type=int, default=22000)
     parser.add_argument("--mips", type=int, default=300)
+    parser.add_argument("--device", choices=("e2", "tx"), default="e2")
+    parser.add_argument("--compression", choices=("never", "metadata"), default="never")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
     args = parser.parse_args()

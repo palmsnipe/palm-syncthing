@@ -105,7 +105,9 @@ void palm_sha256_close(PalmSha256 *native)
 void palm_sha256_open(PalmSha256 *native)
 {
     if (!NativeSupported()) return;
-    native->resource = DmGet1Resource('armc', SHA256_ARMLET_ID);
+    /* PalmTLS also has an armc/1. Use our own resource type so opening the
+     * shared library cannot hide the SHA-256 code behind its resource DB. */
+    native->resource = DmGetResource('psha', SHA256_ARMLET_ID);
     if (!native->resource) return;
     native->entry = (NativeFuncType *)MemHandleLock(native->resource);
     if (!native->entry) {

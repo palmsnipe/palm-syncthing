@@ -91,7 +91,7 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
                                  const UInt8 version[STORAGE_DIGEST_SIZE]);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
-StorageResult storage_file_prepare_step(PalmStorage *store);
+StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
 /* Also update the optional caller-owned block hash after a successful write. */
 StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
                                  Sha256 *blockHash);

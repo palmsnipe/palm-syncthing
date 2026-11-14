@@ -1,7 +1,7 @@
 #include "resource.h"
 
 DATA "code" ID 1 "code0001.bin"
-DATA "armc" ID 1 "sha256-armlet.bin"
+DATA "psha" ID 1 "sha256-armlet.bin"
 DATA "armc" ID 2 "raw-pen.bin"
 DATA "armc" ID 3 "qr-armlet.bin"
 DATA "ps68" ID 1 "bep-segment.bin"
