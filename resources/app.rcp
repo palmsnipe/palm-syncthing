@@ -199,6 +199,21 @@ BEGIN
     BUTTONS "OK"
 END
 
+ICONFAMILYEX
+BEGIN
+    BITMAP "icons/launcher-mono-1x.bmp" BPP 1 DENSITY 72
+    BITMAP "icons/launcher-color-1x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 72
+    BITMAP "icons/launcher-mono-2x.bmp" BPP 1 DENSITY 144
+    BITMAP "icons/launcher-color-2x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 144
+END
+SMALLICONFAMILYEX
+BEGIN
+    BITMAP "icons/launcher-small-mono-1x.bmp" BPP 1 DENSITY 72
+    BITMAP "icons/launcher-small-color-1x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 72
+    BITMAP "icons/launcher-small-mono-2x.bmp" BPP 1 DENSITY 144
+    BITMAP "icons/launcher-small-color-2x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 144
+END
+
 APPLICATIONICONNAME ID AppName "PalmSyncthing"
 VERSION ID AppVersion AppVersionText
 STRING ID AppVersion AppVersionText

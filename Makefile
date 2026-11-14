@@ -30,6 +30,8 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
+ICON_DIR := $(BUILD_DIR)/icons
+ICON_STAMP := $(ICON_DIR)/stamp
 OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
 DEPS := $(OBJECTS:.o=.d) $(addprefix $(BUILD_DIR)/,bep.d peer_address.d discovery.d device_id.d)
 
@@ -126,7 +128,12 @@ $(BUILD_DIR)/raw-pen.o: $(PALM_TLS_ROOT)/apps/pen-probe/raw-pen.S | $(BUILD_DIR)
 $(BUILD_DIR)/raw-pen.bin: $(BUILD_DIR)/raw-pen.o
 	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
 
-$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(APP_RESOURCE) resources/resource.h
+$(ICON_STAMP): tools/make_launcher_icons.py | $(BUILD_DIR)
+	mkdir -p $(ICON_DIR)
+	python3 $< $(ICON_DIR)
+	touch $@
+
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(ICON_STAMP) $(APP_RESOURCE) resources/resource.h
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)
