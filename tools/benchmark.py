@@ -31,6 +31,10 @@ FIELDS = ("ticks_per_second", "setup_ticks", "tls_ticks", "index_ticks",
           "hs_ticket_ticks", "hs_idle_ticks", "download_tls_read_calls",
           "post_tls_network_ticks", "post_tls_network_calls", "post_tls_record_ticks",
           "post_tls_record_calls", "post_tls_other_ticks")
+SCAN_FIELDS = ("scan_ticks", "scan_read_ticks", "scan_hash_ticks", "scan_stage_ticks",
+               "scan_compare_ticks", "scan_reads", "scan_bytes", "scanned_files",
+               "local_open_ticks", "delete_ticks", "replay_ticks", "apply_ticks",
+               "file_begin_ticks", "uploads")
 
 
 def digest(path):
@@ -106,10 +110,15 @@ def cli_path(path):
     return f'"{path}"'
 
 
-def make_share(share):
+def make_share(share, workload="standard"):
     share.mkdir()
-    sizes = {"large.bin": 2 * 1024 * 1024}
-    sizes.update({f"notes/item-{i:02d}.txt": 4096 for i in range(16)})
+    if workload == "standard":
+        sizes = {"large.bin": 2 * 1024 * 1024}
+        sizes.update({f"notes/item-{i:02d}.txt": 4096 for i in range(16)})
+    elif workload == "many-files":
+        sizes = {f"group-{i // 64:02d}/item-{i:04d}.bin": 16384 for i in range(512)}
+    else:
+        sizes = {f"item-{i:02d}.bin": 1024 * 1024 for i in range(8)}
     for i, (name, size) in enumerate(sizes.items()):
         path = share / name
         path.parent.mkdir(exist_ok=True)
@@ -119,11 +128,12 @@ def make_share(share):
 
 def make_config(args, home, share):
     configure_syncthing(args.syncthing, home, args.palm_id, args.port,
-                        {args.folder: share}, args.desktop_identity, args.compression)
+                        {args.folder: share}, args.desktop_identity, args.compression,
+                        "sendreceive" if args.send_receive else "sendonly")
 
 
 def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=None,
-                        compression="never"):
+                        compression="never", folder_type="sendonly"):
     subprocess.run([binary, "generate", f"--home={home}"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     if desktop_identity is not None:
@@ -141,7 +151,7 @@ def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=No
         device = ET.SubElement(root, "device", id=ident, compression=compression)
         ET.SubElement(device, "address").text = "dynamic"
     for folder_id, share in shares.items():
-        folder = ET.SubElement(root, "folder", id=folder_id, path=str(share), type="sendonly",
+        folder = ET.SubElement(root, "folder", id=folder_id, path=str(share), type=folder_type,
                                fsWatcherEnabled="false")
         for ident in (desktop_id, palm_id):
             ET.SubElement(folder, "device", id=ident)
@@ -163,12 +173,13 @@ def read_card(image, mount, share, sizes):
         dest = mount / "PalmSyncthing"
         record = (dest / RECORD).read_text().strip()
         values = [int(value) for value in record.split(",")]
-        if len(values) != len(FIELDS):
+        fields = FIELDS + SCAN_FIELDS if len(values) == len(FIELDS) + len(SCAN_FIELDS) else FIELDS
+        if len(values) != len(fields):
             raise ValueError(f"unexpected benchmark record: {record!r}")
         for name in sizes:
             if digest(dest / name) != digest(share / name):
                 raise ValueError(f"download differs from source: {name}")
-        return dict(zip(FIELDS, values))
+        return dict(zip(fields, values))
     finally:
         subprocess.run(["hdiutil", "detach", disk], check=True,
                        stdout=subprocess.DEVNULL, timeout=30)
@@ -203,6 +214,9 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
     if ((row["blocks"] > 0) != cold or row["ticks_per_second"] <= 0 or
             row["total_ticks"] != sum(row[field] for field in FIELDS[1:5])):
         raise ValueError(f"inconsistent timings or block count: {row}")
+    if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"), row.get("uploads")) != (
+            0 if cold else len(sizes), 0 if cold else sum(sizes.values()), 0):
+        raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
     return {"case": phase, **row, "host_seconds": round(wall, 3)}
 
 
@@ -213,13 +227,14 @@ def run(args):
         work = Path(temporary)
         (work / "mount").mkdir()
         share, home = work / "share", work / "syncthing"
-        sizes = make_share(share)
+        sizes = make_share(share, args.workload)
         make_config(args, home, share)
         inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
         metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
-        metadata.update({"schema": 7, "mips": args.mips,
+        metadata.update({"mips": args.mips,
                          "device": {"e2": "Tungsten E2", "tx": "Palm TX"}[args.device],
-                         "compression": args.compression,
+                         "compression": args.compression, "workload": args.workload,
+                         "send_receive": args.send_receive,
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
                          "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
@@ -259,6 +274,10 @@ def run(args):
                         time.sleep(1)
                         for phase in ("fresh", "unchanged"):
                             row = measure(args, emulator, phase, work, share, sizes, server_log)
+                            if not rows:
+                                metadata["schema"] = 8 if "scan_ticks" in row else 7
+                                (args.output / "metadata.json").write_text(
+                                    json.dumps(metadata, indent=2) + "\n")
                             row = {"run": run_number, **row}
                             with (args.output / "results.csv").open(
                                     "a", newline="") as csv_file:
@@ -292,6 +311,10 @@ def main():
     parser.add_argument("--mips", type=int, default=300)
     parser.add_argument("--device", choices=("e2", "tx"), default="e2")
     parser.add_argument("--compression", choices=("never", "metadata"), default="never")
+    parser.add_argument("--workload", choices=("standard", "many-files", "large-files"),
+                        default="standard")
+    parser.add_argument("--send-receive", action="store_true",
+                        help="require a fixture already set to Send & Receive on the Palm")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
     args = parser.parse_args()

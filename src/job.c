@@ -70,6 +70,9 @@ typedef struct {
     UInt32 downloadEventTicks, downloadReadTicks, publishTicks;
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     UInt32 downloadReadCalls;
+    UInt32 scanTicks, scanReadTicks, scanHashTicks, scanStageTicks, scanCompareTicks;
+    UInt32 scanReads, scanBytes, scannedFiles;
+    UInt32 localOpenTicks, deleteTicks, replayTicks, applyTicks, fileBeginTicks;
     uint64_t bytes;
 #endif
 } FolderTransfer;
@@ -1007,9 +1010,17 @@ static Boolean NextFile(SyncJob *job)
         CompleteEntry(job);
         return true;
     }
-    if (file->type == BEP_REGULAR)
-        return FilePrepared(job, storage_file_begin(&transfer->storage, file->name,
-            (UInt32)file->size, transfer->entry.version));
+    if (file->type == BEP_REGULAR) {
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 started = TimGetTicks();
+#endif
+        StorageResult result = storage_file_begin(&transfer->storage, file->name,
+            (UInt32)file->size, transfer->entry.version);
+#ifdef PALMSYNCTHING_BENCHMARK
+        transfer->fileBeginTicks += TimGetTicks() - started;
+#endif
+        return FilePrepared(job, result);
+    }
 
     StorageResult result = storage_make_directory(&transfer->storage, file->name);
     if (result == storageOk || result == storageUnchanged) {
@@ -1151,25 +1162,50 @@ static Boolean ScanLocal(SyncJob *job)
         if (size > capacity) size = capacity;
         if (size) {
             UInt32 read;
+#ifdef PALMSYNCTHING_BENCHMARK
+            UInt32 started = TimGetTicks();
+#endif
             Err error = VFSFileRead(scan->input, size, buffer, &read);
             if ((error != errNone && error != vfsErrFileEOF) || read != size)
                 return FolderFail(job, "Could not read a Palm file.", error);
+#ifdef PALMSYNCTHING_BENCHMARK
+            UInt32 readDone = TimGetTicks();
+            transfer->scanReadTicks += readDone - started;
+            ++transfer->scanReads;
+            transfer->scanBytes += size;
+#endif
             palm_sha256_update_pair(&storage->nativeHash, &scan->hash, &scan->content, buffer, size);
+#ifdef PALMSYNCTHING_BENCHMARK
+            transfer->scanHashTicks += TimGetTicks() - readDone;
+#endif
             scan->offset += size;
             scan->hashed += size;
         }
         if (scan->hashed == BEP_BLOCK_MIN || scan->offset == scan->size) {
             BepBlock block = {.offset = scan->offset - scan->hashed,
                               .size = scan->hashed, .hash_valid = 1};
+#ifdef PALMSYNCTHING_BENCHMARK
+            UInt32 started = TimGetTicks();
+#endif
             sha256_final(&scan->hash, block.hash);
             if (!manifest_add_block(&scan->manifest, &block))
                 return FolderFail(job, "Could not stage Palm file blocks.", 0);
             scan->hashed = 0;
             sha256_init(&scan->hash);
+#ifdef PALMSYNCTHING_BENCHMARK
+            transfer->scanStageTicks += TimGetTicks() - started;
+#endif
             if (scan->offset == scan->size) {
                 UInt32 end = scan->manifest.begin;
                 uint64_t sequence = scan->sequence;
+#ifdef PALMSYNCTHING_BENCHMARK
+                started = TimGetTicks();
+#endif
                 Boolean result = FinishLocalFile(job);
+#ifdef PALMSYNCTHING_BENCHMARK
+                transfer->scanCompareTicks += TimGetTicks() - started;
+                ++transfer->scannedFiles;
+#endif
                 if (scan->sequence == sequence) scan->manifest.end = end;
                 return result;
             }
@@ -1225,6 +1261,19 @@ static Boolean ScanLocal(SyncJob *job)
     sha256_init(&scan->content);
     return true;
 }
+
+#ifdef PALMSYNCTHING_BENCHMARK
+static Boolean ProfileStep(SyncJob *job, Boolean (*step)(SyncJob *), UInt32 *ticks)
+{
+    UInt32 started = TimGetTicks();
+    Boolean result = step(job);
+    *ticks += TimGetTicks() - started;
+    return result;
+}
+#define PROFILE_STEP(job, fn, field) ProfileStep(job, fn, &job->transfer.field)
+#else
+#define PROFILE_STEP(job, fn, field) fn(job)
+#endif
 
 static Boolean ReplayLocal(SyncJob *job)
 {
@@ -1434,12 +1483,12 @@ static Boolean BepStep(SyncJob *job)
     SyncDirection direction = job->folders[job->active].direction;
     if (direction != SYNC_RECEIVE_ONLY) {
         LocalScan *scan = &transfer->local;
-        if (!scan->file) return StartLocal(job);
+        if (!scan->file) return PROFILE_STEP(job, StartLocal, localOpenTicks);
         if (job->scanLocal) {
-            if (!scan->done) return ScanLocal(job);
+            if (!scan->done) return PROFILE_STEP(job, ScanLocal, scanTicks);
             if (direction == SYNC_PREVIEW) { transfer->done = true; return true; }
-            if (!scan->deletionsChecked) return DetectLocalDeletes(job);
-            if (!scan->replay) return ReplayLocal(job);
+            if (!scan->deletionsChecked) return PROFILE_STEP(job, DetectLocalDeletes, deleteTicks);
+            if (!scan->replay) return PROFILE_STEP(job, ReplayLocal, replayTicks);
         }
     }
     transfer->local.sendingLocal = false;
@@ -1466,7 +1515,7 @@ static Boolean BepStep(SyncJob *job)
         if (!RememberInstalled(job) || transfer->error) return true;
         return Advertise(job);
     }
-    return NextFile(job);
+    return PROFILE_STEP(job, NextFile, applyTicks);
 }
 
 static SyncJob *Start(const SyncSettings *settings, const SyncIdentity *identity,
@@ -1851,7 +1900,7 @@ static void SaveBenchmark(const SyncJob *job)
     PalmTlsSessionProfile profile = { .structSize = PALM_TLS_SESSION_PROFILE_SIZE };
     if (PalmTlsLibGetSessionProfile(job->tls.ref, job->session, &profile) != errNone ||
         !profile.handshake.complete) return;
-    Char record[480];
+    Char record[620];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
@@ -1868,12 +1917,18 @@ static void SaveBenchmark(const SyncJob *job)
     UInt16 at = StrLen(record);
     for (UInt16 i = 0; i < palmTlsHsPhaseCount; ++i)
         at += StrPrintF(record + at, ",%lu", job->active ? 0UL : profile.handshake.ticks[i]);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu\n", transfer->downloadReadCalls,
+    at += StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu", transfer->downloadReadCalls,
         profile.postHandshake.ticks[palmTlsHsNetwork] - job->beforeFolder.postHandshake.ticks[palmTlsHsNetwork],
         profile.postHandshake.calls[palmTlsHsNetwork] - job->beforeFolder.postHandshake.calls[palmTlsHsNetwork],
         profile.postHandshake.ticks[palmTlsHsRecord] - job->beforeFolder.postHandshake.ticks[palmTlsHsRecord],
         profile.postHandshake.calls[palmTlsHsRecord] - job->beforeFolder.postHandshake.calls[palmTlsHsRecord],
         profile.postHandshake.ticks[palmTlsHsOther] - job->beforeFolder.postHandshake.ticks[palmTlsHsOther]);
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        transfer->scanTicks, transfer->scanReadTicks, transfer->scanHashTicks,
+        transfer->scanStageTicks, transfer->scanCompareTicks, transfer->scanReads,
+        transfer->scanBytes, transfer->scannedFiles, transfer->localOpenTicks,
+        transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
+        transfer->fileBeginTicks, transfer->uploads);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;

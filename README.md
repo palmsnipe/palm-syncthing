@@ -1,7 +1,5 @@
 # PalmSyncthing
 
-![PalmSyncthing grid and list icons](docs/screenshots/launcher-icons.png)
-
 PalmSyncthing is a foreground Syncthing client for Palm OS 5. It syncs shared folders
 from paired IPv4 peers to FAT SD cards. Folders default to receive-only and keep copies
 of files removed on the desktop. Enable **Send & Receive** on individual folders to
@@ -267,16 +265,17 @@ archiving and verifies that recovery can finish the deletion and restore the old
 
 ## Sync benchmark
 
-The benchmark measures a fresh sync of one 2 MiB file and sixteen 4 KiB files,
-then repeats with the same card to measure an unchanged sync. It runs against a
-temporary stock Syncthing instance on loopback and checks every resulting file
-against the source after each run.
+By default the benchmark measures a fresh sync of one 2 MiB file and sixteen
+4 KiB files, then repeats with the same card to measure an unchanged sync. It
+runs against a temporary stock Syncthing instance on loopback and checks every
+resulting file against the source after each run.
 
-On macOS with Python 3.11 or later, prepare a disposable E2 session using the
+On macOS with Python 3.11 or later, prepare a disposable Palm session using the
 emulator setup above. Pair it with a dedicated test Syncthing identity and an
 empty FAT card. Set the Palm address to `127.0.0.1:22000` or the port passed
-to the runner, and use the same folder ID in both places. Save the session and
-the paired card image separately **before the first sync**, then stop the
+to the runner, use the same folder ID in both places, and set the SD destination
+to `PalmSyncthing`. Leave **Stay connected while open** off. Save the session
+and paired card image separately **before the first measured sync**, then stop the
 test Syncthing instance so the runner can use its port. The runner creates
 its own share and uses copies of the session, card, and test desktop keys.
 
@@ -296,9 +295,17 @@ The runner defaults to three fresh/unchanged pairs at 300 MIPS. It writes raw
 Palm tick counts and host wall time to `results.csv`, with hashes of the inputs
 and emulator settings in `metadata.json`. For a paired Palm TX session with
 desktop Metadata Only compression, add `--device tx --compression metadata`.
+To profile **Send & Receive**, enable that mode on the Palm using a temporary
+empty share before saving the fixture. Add `--send-receive --workload many-files`
+for 512 files in eight directories, or `--send-receive --workload large-files`
+for eight 1 MiB files. Both workloads have 8 MiB of content. The runner verifies
+that the unchanged pass scans all expected files and downloads no blocks.
+The benchmark build isolates local work by suppressing outbound file
+announcements and block serving, so it does not measure upload performance.
+
 Palm timings cover connection setup, TLS, index reception, and file processing
-through BEP Close. Use the same
-session, card, emulator speed, and desktop peer when comparing builds. Emulator
+through folder completion. Use the same session, card, emulator speed, and
+desktop peer when comparing builds. Emulator
 wall time is a comparison baseline and does not predict physical Palm speeds.
 
 For existing-file verification, the CSV records SD reads and time spent
@@ -325,5 +332,7 @@ The [ARM SHA-256 schedule profile](docs/benchmarks/e2-arm-sha256-schedule)
 measures the remaining hashing cost with the record buffer enabled.
 The [Palm TX file verification profile](docs/benchmarks/tx-file-verification)
 measures native hashing and larger SD reads with Metadata Only compression.
+The [Palm TX Send & Receive profile](docs/benchmarks/tx-send-receive) compares
+file scanning and index work on two equally sized folders with different file counts.
 
 The Device ID QR uses [Project Nayuki’s QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT, version 1.8.0).
