@@ -3,7 +3,6 @@
 #include <PceNativeCall.h>
 #include <UIColor.h>
 #include <VFSMgr.h>
-#include <stddef.h>
 #include "device_id.h"
 #include "discovery.h"
 #include "job.h"
@@ -25,10 +24,7 @@
 #endif
 #define PRESENCE_PREF_VERSION 1
 #define NAMES_PREF_VERSION 1
-#define LEGACY_PREF_VERSION 2
-#define SINGLE_PEER_PREF_VERSION 3
-#define MULTI_PEER_PREF_VERSION 4
-#define FOREGROUND_PREF_VERSION 5
+#define IDENTITY_PREF_VERSION 2
 #define PREF_VERSION 6
 #define MAX_PEERS 6
 #define NO_PEER 255
@@ -40,24 +36,15 @@
 #define AUTO_SYNC_INTERVAL 60UL
 
 typedef struct {
-    Char address[22];
-    Char folder[SYNC_FOLDER_MAX + 1];
-    Char peer[81];
-    Boolean bound;
-    StorageBinding binding;
-    UInt8 bindingScope[16];
-} LegacyPrefs;
-
-typedef struct {
     Char id[SYNC_FOLDER_MAX + 1];
     Char destination[STORAGE_DEST_MAX + 1];
     Boolean bound;
     StorageBinding binding;
     UInt8 bindingScope[16];
-} SinglePeerFolder;
+} FolderDestination;
 
 typedef struct {
-    SinglePeerFolder saved;
+    FolderDestination saved;
     UInt8 peer;
 } FolderPrefs;
 
@@ -65,13 +52,6 @@ typedef struct {
     UInt8 id[32];
     Char address[PEER_ADDRESS_SIZE];
 } PairedPeer;
-
-typedef struct {
-    Char address[22];
-    Char peer[81];
-    UInt16 count;
-    SinglePeerFolder folders[SYNC_MAX_FOLDERS];
-} SinglePeerPrefs;
 
 typedef struct {
     UInt32 lastSuccess;
@@ -268,68 +248,15 @@ static void LoadPrefs(App *app)
 {
     UInt16 size = sizeof(app->prefs);
     Int16 version = PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &app->prefs, &size, true);
-    if ((version == PREF_VERSION || version == FOREGROUND_PREF_VERSION) &&
-        size == sizeof(app->prefs) && app->prefs.count <= SYNC_MAX_FOLDERS &&
-        app->prefs.peerCount <= MAX_PEERS) {
-        for (UInt16 i = 0; i < SYNC_MAX_FOLDERS; ++i) {
-            if (version == FOREGROUND_PREF_VERSION) {
-                app->prefs.folderOptions[i].versioning = VERSIONING_OFF;
-                app->prefs.folderOptions[i].direction = SYNC_RECEIVE_ONLY;
-            }
-            if (app->prefs.folderOptions[i].direction > SYNC_SEND_RECEIVE)
-                app->prefs.folderOptions[i].direction = SYNC_RECEIVE_ONLY;
-        }
-        if (version == FOREGROUND_PREF_VERSION) SavePrefs(app);
+    if (version != PREF_VERSION || size != sizeof(app->prefs) ||
+        app->prefs.count > SYNC_MAX_FOLDERS || app->prefs.peerCount > MAX_PEERS) {
+        MemSet(&app->prefs, sizeof(app->prefs), 0);
         return;
     }
-    if (version == MULTI_PEER_PREF_VERSION && size == offsetof(AppPrefs, folderOptions) &&
-        app->prefs.count <= SYNC_MAX_FOLDERS && app->prefs.peerCount <= MAX_PEERS) {
-        MemSet(app->prefs.folderOptions, sizeof(app->prefs.folderOptions), 0);
-        SavePrefs(app);
-        return;
+    for (UInt16 i = 0; i < app->prefs.count; ++i) {
+        if (app->prefs.folderOptions[i].direction > SYNC_SEND_RECEIVE)
+            app->prefs.folderOptions[i].direction = SYNC_RECEIVE_ONLY;
     }
-
-    MemSet(&app->prefs, sizeof(app->prefs), 0);
-    if (version == SINGLE_PEER_PREF_VERSION) {
-        SinglePeerPrefs old;
-        size = sizeof(old);
-        if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true) != version ||
-            size != sizeof(old) || old.count > SYNC_MAX_FOLDERS) return;
-        old.address[sizeof(old.address) - 1] = 0;
-        old.peer[sizeof(old.peer) - 1] = 0;
-        if (device_id_parse(old.peer, app->prefs.peers[0].id)) {
-            Copy(app->prefs.peers[0].address, old.address, PEER_ADDRESS_SIZE);
-            app->prefs.peerCount = 1;
-        }
-        app->prefs.count = old.count;
-        for (UInt16 i = 0; i < old.count; ++i) {
-            app->prefs.folders[i].saved = old.folders[i];
-            app->prefs.folders[i].peer = app->prefs.peerCount ? 0 : NO_PEER;
-        }
-    } else if (version == LEGACY_PREF_VERSION) {
-        LegacyPrefs old;
-        size = sizeof(old);
-        if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true) != version ||
-            size != sizeof(old)) return;
-        old.address[sizeof(old.address) - 1] = 0;
-        old.peer[sizeof(old.peer) - 1] = 0;
-        old.folder[sizeof(old.folder) - 1] = 0;
-        if (device_id_parse(old.peer, app->prefs.peers[0].id)) {
-            Copy(app->prefs.peers[0].address, old.address, PEER_ADDRESS_SIZE);
-            app->prefs.peerCount = 1;
-        }
-        if (old.folder[0]) {
-            FolderPrefs *folder = &app->prefs.folders[0];
-            app->prefs.count = 1;
-            folder->peer = app->prefs.peerCount ? 0 : NO_PEER;
-            Copy(folder->saved.id, old.folder, sizeof(folder->saved.id));
-            Copy(folder->saved.destination, STORAGE_LEGACY_DEST, sizeof(folder->saved.destination));
-            folder->saved.bound = old.bound;
-            folder->saved.binding = old.binding;
-            MemMove(folder->saved.bindingScope, old.bindingScope, sizeof(folder->saved.bindingScope));
-        }
-    } else return;
-    SavePrefs(app);
 }
 
 static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings)
@@ -543,7 +470,7 @@ static Boolean EnsureIdentity(App *app)
         return false;
     }
 
-    PrefSetAppPreferences(APP_CREATOR, IDENTITY_PREF, LEGACY_PREF_VERSION,
+    PrefSetAppPreferences(APP_CREATOR, IDENTITY_PREF, IDENTITY_PREF_VERSION,
         &app->identity, sizeof(app->identity), false);
     if (FrmGetActiveFormID() == SettingsForm) ShowIdentity(app);
     return true;
@@ -553,7 +480,7 @@ static Boolean SaveFolder(App *app)
 {
     FolderPrefs *original = app->editingFolder >= 0 ?
         &app->prefs.folders[app->editingFolder] : NULL;
-    SinglePeerFolder folder;
+    FolderDestination folder;
     MemSet(&folder, sizeof(folder), 0);
     if (original) {
         folder = original->saved;
@@ -1047,7 +974,7 @@ static void StartPeerGroup(App *app)
         const Char *message = LoadPeer(app, app->activePeer, &app->settings);
         if (!message) {
             for (UInt16 pos = app->nextFolder; pos < app->groupEnd; ++pos) {
-                const SinglePeerFolder *folder = &app->prefs.folders[app->order[pos]].saved;
+                const FolderDestination *folder = &app->prefs.folders[app->order[pos]].saved;
                 UInt8 scope[32];
                 BindingScope(app, folder->id, scope);
                 SyncFolder *entry = &app->queue[pos - app->nextFolder];
@@ -1883,7 +1810,7 @@ static Boolean VersionsEvent(App *app, const EventType *event)
         ShowNotice("Tap Find latest for this file first.");
         return true;
     }
-    const SinglePeerFolder *folder = &app->prefs.folders[app->selectedFolder].saved;
+    const FolderDestination *folder = &app->prefs.folders[app->selectedFolder].saved;
     PalmStorage store;
     storage_init(&store);
     StorageResult result = folder->bound ? storage_open(&store, folder->destination,
@@ -2322,7 +2249,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     app->editingPeer = noListSelection;
     UInt16 size = sizeof(app->identity);
     if (PrefGetAppPreferences(APP_CREATOR, IDENTITY_PREF, &app->identity, &size, false)
-            != LEGACY_PREF_VERSION || size != sizeof(app->identity) ||
+            != IDENTITY_PREF_VERSION || size != sizeof(app->identity) ||
         app->identity.certificateLength > sizeof(app->identity.certificate) ||
         app->identity.privateKeyLength > sizeof(app->identity.privateKey) ||
         !app->identity.privateKeyLength)

@@ -44,6 +44,10 @@ of this input still needs to be measured on physical hardware.
 
 ## Setup
 
+When upgrading from a build before Send & Receive, re-add your peers and folders.
+The saved Device ID and SD files are retained. Select the same peer, Folder ID,
+card, and destination to reuse an existing sync directory.
+
 Collect a seed as described above before syncing with the normal build.
 
 1. On the Palm, open **Options → Settings → ID QR**. Scan the code with
@@ -206,8 +210,8 @@ Add `--browse` to select both offered folders on the Palm and confirm that
 removing a folder or forgetting its peer leaves the SD files in place.
 Add `--serve-test` to have stock Syncthing restore a deleted file from the
 Palm and compare the restored bytes on the same retained TLS connection.
-Use `--upgrade-from /path/to/previous/PalmSyncthing.prc` to sync with a prior
-build, upgrade it in place, and verify the saved identity and both folders.
+Use `--upgrade-from /path/to/PalmSyncthing.prc` to verify that replacing a build
+using the current settings format preserves the saved identity and both folders.
 Use `--controls-test` with `--presence` to exercise **Stop**,
 **Resume Auto**, and syncing a manual-only folder. Use `--conflict-test`
 with the same option to check that a local file is preserved and the report

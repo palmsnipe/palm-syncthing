@@ -31,10 +31,6 @@
 #include <limits.h>
 #include "qrcodegen.h"
 
-#ifdef PALMSYNCTHING_QR_PALM
-#include "palm_compat.h"
-#endif
-
 #ifndef QRCODEGEN_TEST
 	#define testable static  // Keep functions private
 #else

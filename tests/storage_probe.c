@@ -6,6 +6,7 @@
  * reset during the tiny interval between two rename traps. */
 static Err probe_rename(UInt16 volume, const Char *path, const Char *name);
 static Err probe_delete(UInt16 volume, const Char *path);
+#define PROBE_DESTINATION "PalmSyncthing"
 #define PROBE_CREATOR 'PsPb'
 #define PROBE_FAIL 1
 #define VFSFileRename probe_rename
@@ -59,7 +60,7 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 static UInt16 exercise(void)
 {
     static const Char file[] = "Mixed Parent/Long File Name.txt";
-    static const Char full[] = "/" STORAGE_LEGACY_DEST "/Mixed Parent/Long File Name.txt";
+    static const Char full[] = "/" PROBE_DESTINATION "/Mixed Parent/Long File Name.txt";
     UInt8 scope[16];
     UInt16 cards[2], count;
     StorageBinding binding, second;
@@ -80,8 +81,8 @@ static UInt16 exercise(void)
 #define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
     count = storage_list_cards(cards, 2);
     CHECK(count == 1, 3);
-    CHECK(storage_bind(cards[0], STORAGE_LEGACY_DEST, scope, &binding) == storageOk, 4);
-    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 5);
+    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &binding) == storageOk, 4);
+    CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 5);
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&
         (processor & sysFtrNumProcessorMask) == sysFtrNumProcessorXscale)
@@ -94,14 +95,14 @@ static UInt16 exercise(void)
     CHECK(storage_file_finish(store) == storageOk, 62);
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 3) == errNone, 63);
     CHECK(storage_delete_received(store, "delete.txt") == storageRecoveryNeeded, 64);
-    CHECK(contents(cards[0], "/" STORAGE_LEGACY_DEST "/delete.txt", "archive me"), 65);
+    CHECK(contents(cards[0], "/" PROBE_DESTINATION "/delete.txt", "archive me"), 65);
     storage_close(store);
-    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 66);
-    CHECK(ensure_absent(cards[0], "/" STORAGE_LEGACY_DEST "/delete.txt") == errNone, 67);
+    CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 66);
+    CHECK(ensure_absent(cards[0], "/" PROBE_DESTINATION "/delete.txt") == errNone, 67);
     UInt32 stamp;
     CHECK(storage_version_find(store, "delete.txt", 0, &stamp) == storageOk && stamp, 68);
     CHECK(storage_version_restore(store, "delete.txt", stamp, "restored.txt") == storageOk, 69);
-    CHECK(contents(cards[0], "/" STORAGE_LEGACY_DEST "/restored.txt", "archive me"), 70);
+    CHECK(contents(cards[0], "/" PROBE_DESTINATION "/restored.txt", "archive me"), 70);
 
     CHECK(storage_make_directory(store, "Empty Directory") == storageOk, 8);
     CHECK(begin(store, "empty.txt", "", 10) == storageOk, 30);
@@ -118,14 +119,14 @@ static UInt16 exercise(void)
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, true) == errNone, 29);
     CHECK(storage_file_finish(store) == storageRecoveryNeeded, 15);
     storage_close(store);
-    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 16);
+    CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 16);
     CHECK(contents(cards[0], full, "old"), 17);
 
     CHECK(begin(store, file, "new", 13) == storageOk, 18);
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 2) == errNone, 34);
     CHECK(storage_file_finish(store) == storageRecoveryNeeded, 19);
     storage_close(store);
-    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 35);
+    CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 35);
     CHECK(contents(cards[0], full, "new"), 20);
     CHECK(VFSFileOpen(cards[0], full, vfsModeWrite | vfsModeTruncate, &fd) == errNone, 21);
     CHECK(finish_handle(fd, write_exact(fd, "edited", 6)) == errNone, 22);
@@ -204,12 +205,12 @@ static UInt16 exercise(void)
 
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
-    CHECK(VFSFileOpen(cards[0], "/" STORAGE_LEGACY_DEST "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
+    CHECK(VFSFileOpen(cards[0], "/" PROBE_DESTINATION "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
     CHECK(finish_handle(fd, write_exact(fd, "b", 1)) == errNone, 40);
     CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
 
     scope[0] = 42;
-    CHECK(storage_bind(cards[0], STORAGE_LEGACY_DEST, scope, &second) == storageConflict, 25);
+    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &second) == storageConflict, 25);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 26);
     storage_file_abort(store);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 27);
