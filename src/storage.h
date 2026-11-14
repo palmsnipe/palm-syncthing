@@ -87,9 +87,10 @@ StorageResult storage_make_directory(PalmStorage *store, const Char *path);
 FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32 offset,
                                     UInt32 size, const UInt8 hash[32]);
 /* The remote version represents the ordered block hashes. The caller checks
- * block integrity before calling storage_file_finish. */
+ * block integrity before calling storage_file_finish. A match from this
+ * pass's scan may classify an unchanged file, but cannot authorize replacement. */
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE]);
+                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean scannedUnchanged);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
 /* Also update the optional caller-owned block hash after a successful write. */

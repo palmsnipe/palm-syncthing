@@ -43,7 +43,7 @@ static StorageResult begin(PalmStorage *store, const Char *path, const Char *dat
     UInt8 id[32], buffer[1024];
     StorageResult result;
     MemSet(id, sizeof(id), version);
-    result = storage_file_begin(store, path, StrLen(data), id);
+    result = storage_file_begin(store, path, StrLen(data), id, false);
     while (result == storageChecking)
         result = storage_file_prepare_step(store, buffer, sizeof(buffer));
     if (result == storageOk) result = storage_file_write(store, data, StrLen(data), NULL);
@@ -158,7 +158,7 @@ static UInt16 exercise(void)
     for (UInt16 i = 0; i < sizeof(data) - 2; ++i) large[i] = 'a' + i % 26;
     large[sizeof(data) - 2] = '\0';
     MemSet(version, sizeof(version), 15);
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, false) == storageOk, 36);
     /* Start the block digest after an earlier 64-byte write. Its buffer
      * aligns with the file digest, but its chaining state differs. */
     CHECK(storage_file_write(store, large, 64, NULL) == storageOk, 43);
@@ -206,9 +206,18 @@ static UInt16 exercise(void)
 
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) ==
+          storageUnchanged && !store->previous && !store->stageStarted, 71);
     CHECK(VFSFileOpen(cards[0], "/" PROBE_DESTINATION "/checked.txt", vfsModeWrite, &fd) == errNone, 39);
     CHECK(finish_handle(fd, write_exact(fd, "b", 1)) == errNone, 40);
     CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
+    /* Even a stale scan match must not authorize a different peer version. */
+    MemSet(version, sizeof(version), 16);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) ==
+          storageChecking, 72);
+    UInt8 checkBuffer[sizeof(data)];
+    CHECK(storage_file_prepare_step(store, checkBuffer, sizeof(checkBuffer)) ==
+          storageConflict && !store->stageStarted, 73);
 
     scope[0] = 42;
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &second) == storageConflict, 25);

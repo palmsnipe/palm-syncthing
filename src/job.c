@@ -11,6 +11,7 @@
 #define PALM_UNIX_EPOCH 2082844800UL
 #define LOCAL_INDEX_ID UINT64_C(0x5053594e434c4f43)
 #define LOCAL_SCAN_DEPTH ((STORAGE_PATH_MAX + 1) / 2)
+#define SCANNED_SLOTS 1024U
 
 _Static_assert(BEP_BLOCK_MIN % RX_RECORD_SIZE == 0 && BEP_BLOCK_MIN % RX_SIZE == 0,
     "SD read slices must not cross local index block boundaries");
@@ -42,6 +43,7 @@ typedef struct {
     UInt32 hashed;
     Sha256 content;
     Char path[STORAGE_PATH_MAX + 1];
+    UInt32 *scannedUnchanged;
 } LocalScan;
 
 typedef struct {
@@ -135,6 +137,8 @@ static void CloseLocal(LocalScan *scan)
     if (scan->input) VFSFileClose(scan->input);
     while (scan->depth) VFSFileClose(scan->directories[--scan->depth]);
     if (scan->file) VFSFileClose(scan->file);
+    if (scan->scannedUnchanged) MemPtrFree(scan->scannedUnchanged);
+    scan->scannedUnchanged = NULL;
     scan->input = scan->file = vfsInvalidFileRef;
 }
 
@@ -940,6 +944,13 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
     return true;
 }
 
+/* A peer update appends a new entry with a different offset. A cache
+ * collision can only cause the peer pass to read a file again. */
+static UInt32 *ScannedSlot(LocalScan *scan, UInt32 offset)
+{
+    return &scan->scannedUnchanged[(offset * 2654435761UL) >> 22];
+}
+
 static Boolean NextFile(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
@@ -1012,11 +1023,14 @@ static Boolean NextFile(SyncJob *job)
         return true;
     }
     if (file->type == BEP_REGULAR) {
+        UInt32 offset = transfer->manifest.current;
+        Boolean scanned = transfer->local.scannedUnchanged &&
+            *ScannedSlot(&transfer->local, offset) == offset;
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
         StorageResult result = storage_file_begin(&transfer->storage, file->name,
-            (UInt32)file->size, transfer->entry.version);
+            (UInt32)file->size, transfer->entry.version, scanned);
 #ifdef PALMSYNCTHING_BENCHMARK
         transfer->fileBeginTicks += TimGetTicks() - started;
 #endif
@@ -1053,10 +1067,16 @@ static Boolean StartLocal(SyncJob *job)
                       &scan->sequence, &entries))
         return FolderFail(job, "Could not open the Palm file index.", 0);
     if (!job->scanLocal) return true;
+    /* Reserve the I/O buffer before spending optional heap on scan matches. */
+    EnsureRecordBuffer(job);
+    UInt32 freeBytes, largest;
+    const UInt32 scannedSize = SCANNED_SLOTS * sizeof(UInt32);
+    if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+        freeBytes >= scannedSize + RX_HEAP_RESERVE && largest >= scannedSize)
+        scan->scannedUnchanged = MemPtrNew(scannedSize);
+    if (scan->scannedUnchanged) MemSet(scan->scannedUnchanged, scannedSize, 0);
     if (transfer->entries + entries >= 64) {
         const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
-        UInt32 freeBytes, largest;
-        EnsureRecordBuffer(job);
         if (!job->manifestLinks &&
             MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
             freeBytes >= size + RX_HEAP_RESERVE && largest >= size)
@@ -1103,12 +1123,17 @@ static Boolean FinishLocalFile(SyncJob *job)
         baselineVersion, baselineDigest, &hasBaseline);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
+    Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
+    if (scan->scannedUnchanged && matchesBaseline && hasRemote &&
+        MemCmp(remote.version, baselineVersion, 32) == 0) {
+        UInt32 offset = transfer->manifest.current;
+        *ScannedSlot(scan, offset) = offset;
+    }
     BepFile next = {0};
     if (hasLocal && !local.file.invalid && !local.file.deleted &&
         MemCmp(local.version, blockVersion, 32) == 0)
         return true;
-    if (hasBaseline && MemCmp(digest, baselineDigest, 32) == 0)
-        return true;
+    if (matchesBaseline) return true;
     if (hasRemote && remote.file.deleted)
         return true; /* A kept copy from the receive-only era. */
     if (hasRemote && !remote.file.deleted &&
