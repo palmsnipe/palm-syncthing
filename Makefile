@@ -30,8 +30,8 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o qrcodegen.o job.o peer_address.o discovery.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
-DEPS := $(OBJECTS:.o=.d)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o peer_address.o discovery.o device_id.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
+DEPS := $(OBJECTS:.o=.d) $(BUILD_DIR)/bep.d
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
@@ -70,8 +70,22 @@ $(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile | $(BUILD_DIR) check-pal
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The QR encoder is vendored from Project Nayuki, version 1.8.0 (MIT).
-$(BUILD_DIR)/qrcodegen.o: src/vendor/qrcodegen/qrcodegen.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -DNDEBUG -DPALMSYNCTHING_QR_PALM -c $< -o $@
+QR_CFLAGS := -march=armv4t -marm -Os -ffreestanding -fno-builtin -fpic \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections \
+	-fdata-sections -DNDEBUG -DPALMSYNCTHING_QR_ARM
+$(BUILD_DIR)/qr-encoder.o: src/vendor/qrcodegen/qrcodegen.c src/vendor/qrcodegen/qrcodegen.h src/vendor/qrcodegen/arm_compat.h Makefile | $(BUILD_DIR)
+	$(ARM_PREFIX)gcc $(QR_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/qr-armlet.o: src/qr_armlet.c src/qr_armlet.h src/vendor/qrcodegen/qrcodegen.h Makefile | $(BUILD_DIR)
+	$(ARM_PREFIX)gcc $(QR_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/qr-armlet.elf: $(BUILD_DIR)/qr-armlet.o $(BUILD_DIR)/qr-encoder.o qr-armlet.lkr
+	$(ARM_PREFIX)gcc -march=armv4t -marm -nostdlib -Wl,--gc-sections,--orphan-handling=error \
+		-T qr-armlet.lkr \
+		-o $@ $(filter %.o,$^) -lgcc
+
+$(BUILD_DIR)/qr-armlet.bin: $(BUILD_DIR)/qr-armlet.elf
+	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
 
 $(ELF): $(OBJECTS) linker.lkr
 	$(CC) -o $@.stage1 $(LDFLAGS) -Wl,--emit-relocs $(OBJECTS)
@@ -83,6 +97,17 @@ $(ELF): $(OBJECTS) linker.lkr
 
 $(CODE): $(ELF)
 	$(OBJCOPY) -O binary $< $@ -j .vec -j .text
+
+$(BUILD_DIR)/bep_vectors.o: src/bep_vectors.S | $(BUILD_DIR)
+	$(CC) $(ABI_FLAGS) -c $< -o $@
+
+$(BUILD_DIR)/bep-segment.elf: $(BUILD_DIR)/bep_vectors.o $(BUILD_DIR)/bep.o bep-segment.lkr tools/check-bep-relocs.mjs
+	$(CC) $(ABI_FLAGS) -nostartfiles -Wl,--gc-sections,--emit-relocs -T bep-segment.lkr \
+		-o $@ $(filter %.o,$^)
+	node tools/check-bep-relocs.mjs $@ $(PREFIX)/bin/m68k-none-elf-readelf
+
+$(BUILD_DIR)/bep-segment.bin: $(BUILD_DIR)/bep-segment.elf
+	$(OBJCOPY) -O binary $< $@ -j .text
 
 $(BUILD_DIR)/sha256-armlet.o: src/sha256.c src/sha256.h Makefile | $(BUILD_DIR)
 	$(ARM_PREFIX)gcc -march=armv4t -marm -O2 -ffreestanding -fno-builtin \
@@ -101,7 +126,7 @@ $(BUILD_DIR)/raw-pen.o: $(PALM_TLS_ROOT)/apps/pen-probe/raw-pen.S | $(BUILD_DIR)
 $(BUILD_DIR)/raw-pen.bin: $(BUILD_DIR)/raw-pen.o
 	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
 
-$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(APP_RESOURCE) resources/resource.h
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(APP_RESOURCE) resources/resource.h
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)
@@ -170,7 +195,7 @@ $(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
-		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o sha256.o sha256_palm.o)"
+		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
 
 $(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

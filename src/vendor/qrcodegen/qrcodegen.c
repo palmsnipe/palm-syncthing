@@ -21,10 +21,14 @@
  *   Software.
  */
 
+#ifndef PALMSYNCTHING_QR_ARM
 #include <assert.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#else
+#include "arm_compat.h"
+#endif
+#include <limits.h>
 #include "qrcodegen.h"
 
 #ifdef PALMSYNCTHING_QR_PALM

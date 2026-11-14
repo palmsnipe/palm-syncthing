@@ -1,6 +1,6 @@
 MEMORY
 {
-    main  : ORIGIN = 0x10000000, LENGTH = 65500
+    main  : ORIGIN = 0x10000000, LENGTH = 65000
     trash : ORIGIN = 0x40000000, LENGTH = 64K
 }
 
@@ -24,13 +24,14 @@ SECTIONS
         *job.o(.text.sync_free .text.sync_card_removed)
         *storage.o(.text.storage_list_cards .text.storage_card_label .text.storage_destination_valid .text.storage_error_text .text.storage_bind)
         *libgcc.a:_umodsi3.o(.text)
-        *job.o(.text.sync_keep_open .text.sync_start .text.sync_progress)
-        *sha256.o(.text .text.*)
-        *qrcodegen.o(.rodata .rodata.* .data.rel.ro .data.rel.ro.* .text .text.*)
-        *sha256_palm.o(.text .text.*)
+        *job.o(.text.sync_keep_open .text.sync_enable_index .text.sync_start .text.sync_progress .text.sync_generate_identity)
+        *storage.o(.text.storage_init .text.storage_version_find .text.storage_version_restore)
         *libgcc.a:*(.text .text.*)
         *libc.a:*(.text .text.*)
-        *storage.o(.text.storage_close .text.storage_open)
+        *storage.o(.text.storage_close .text.storage_open .text.storage_on_unmount)
+        *sha256.o(.text .text.*)
+        *sha256_palm.o(.text .text.*)
+        *storage.o(.text.storage_path_valid)
         *job.o(.text .text.*)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *manifest.o(.text .text.*)

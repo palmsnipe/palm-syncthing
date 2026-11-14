@@ -29,7 +29,8 @@ static Err probe_delete(UInt16 volume, const Char *path)
 {
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
-    if (failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) {
+    if ((failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) ||
+        (failPublish == 3 && StrCompare(base_name(path), "delete.txt") == 0)) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrVolumeBadRef;
     }
@@ -88,6 +89,19 @@ static UInt16 exercise(void)
     CHECK(storage_spool_open(store, &fd) == storageOk && fd != vfsInvalidFileRef, 6);
     CHECK(write_exact(fd, "index", 5) == errNone, 7);
     storage_spool_close(store);
+
+    CHECK(begin(store, "delete.txt", "archive me", 1) == storageOk, 61);
+    CHECK(storage_file_finish(store) == storageOk, 62);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 3) == errNone, 63);
+    CHECK(storage_delete_received(store, "delete.txt") == storageRecoveryNeeded, 64);
+    CHECK(contents(cards[0], "/" STORAGE_LEGACY_DEST "/delete.txt", "archive me"), 65);
+    storage_close(store);
+    CHECK(storage_open(store, STORAGE_LEGACY_DEST, &binding) == storageOk, 66);
+    CHECK(ensure_absent(cards[0], "/" STORAGE_LEGACY_DEST "/delete.txt") == errNone, 67);
+    UInt32 stamp;
+    CHECK(storage_version_find(store, "delete.txt", 0, &stamp) == storageOk && stamp, 68);
+    CHECK(storage_version_restore(store, "delete.txt", stamp, "restored.txt") == storageOk, 69);
+    CHECK(contents(cards[0], "/" STORAGE_LEGACY_DEST "/restored.txt", "archive me"), 70);
 
     CHECK(storage_make_directory(store, "Empty Directory") == storageOk, 8);
     CHECK(begin(store, "empty.txt", "", 10) == storageOk, 30);

@@ -110,6 +110,19 @@ typedef struct {
 } BepIncomingRequest;
 typedef struct { char reason[BEP_CLOSE_MAX + 1]; } BepClose;
 
+typedef enum {
+    BEP_VERSION_INVALID,
+    BEP_VERSION_EQUAL,
+    BEP_VERSION_OLDER,
+    BEP_VERSION_NEWER,
+    BEP_VERSION_CONCURRENT
+} BepVersionOrder;
+
+BepVersionOrder bep_version_compare(const BepFile *left, const BepFile *right);
+/* Advance a single device's counter while preserving the other counters.
+ * Return false if the vector is malformed or the new encoding cannot fit. */
+int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64_t unix_time);
+
 /* Data is borrowed for the duration of the callback. FILE_BEGIN carries the
  * current BepIndex. Other BEGIN events and PING have no payload. RESPONSE_DATA
  * is a subspan of the input. Wait for the matching END event to validate the
@@ -197,5 +210,18 @@ uint16_t bep_encode_error(void *output, uint16_t capacity,
                           uint32_t id, uint32_t code);
 uint16_t bep_encode_ping(void *output, uint16_t capacity);
 uint16_t bep_encode_close(void *output, uint16_t capacity, const char *reason);
+
+#ifdef PALMOS
+/* Entry offsets in the independent 68K BEP resource, see bep_vectors.S. */
+enum {
+    BEP_ENTRY_parser_init = 0, BEP_ENTRY_parser_feed = 4,
+    BEP_ENTRY_encode_hello = 8, BEP_ENTRY_encode_cluster_folders = 12,
+    BEP_ENTRY_encode_empty_index = 16, BEP_ENTRY_encode_installed = 20,
+    BEP_ENTRY_encode_index_block = 24, BEP_ENTRY_encode_request = 28,
+    BEP_ENTRY_encode_response_header = 32, BEP_ENTRY_encode_error = 36,
+    BEP_ENTRY_encode_ping = 40, BEP_ENTRY_encode_close = 44,
+    BEP_ENTRY_version_compare = 48, BEP_ENTRY_version_advance = 52
+};
+#endif
 
 #endif

@@ -46,8 +46,11 @@ Boolean manifest_begin_file(Manifest *manifest);
 Boolean manifest_add_block(Manifest *manifest, const BepBlock *block);
 Boolean manifest_end_file(Manifest *manifest, const BepFile *file);
 ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry);
+void manifest_rewind(Manifest *manifest);
 Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block);
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId);
 Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry);
+Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                              Boolean *found);
 
 #endif

@@ -3,6 +3,8 @@
 DATA "code" ID 1 "code0001.bin"
 DATA "armc" ID 1 "sha256-armlet.bin"
 DATA "armc" ID 2 "raw-pen.bin"
+DATA "armc" ID 3 "qr-armlet.bin"
+DATA "ps68" ID 1 "bep-segment.bin"
 // SysAppPrefsType: priority 30, 32 KiB stack, 4 KiB minimum free heap.
 HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
 
@@ -15,11 +17,13 @@ BEGIN
     PUSHBUTTON "Devices" ID DevicesTab AT (107 17 48 14) GROUP 1
     BUTTON "Add" ID AddFolderButton AT (5 36 35 14) NONUSABLE
     BUTTON "Edit" ID EditFolderButton AT (45 36 35 14) NONUSABLE
-    BUTTON "Details" ID FolderDetailsButton AT (86 36 46 14) NONUSABLE
+    BUTTON "Details" ID FolderDetailsButton AT (83 36 34 14) NONUSABLE
+    BUTTON "Versions" ID VersionsButton AT (119 36 36 14) NONUSABLE
     LIST "" ID FolderList AT (5 53 150 57) VISIBLEITEMS 5 NONUSABLE
     BUTTON "Add" ID AddPeerButton AT (5 36 35 14) NONUSABLE
     BUTTON "Edit" ID EditPeerButton AT (45 36 35 14) NONUSABLE
-    BUTTON "Forget" ID ForgetPeerButton AT (86 36 46 14) NONUSABLE
+    BUTTON "Forget" ID ForgetPeerButton AT (83 36 37 14) NONUSABLE
+    BUTTON "Name" ID PeerNameButton AT (123 36 32 14) NONUSABLE
     LIST "" ID PairedList AT (5 53 132 72) VISIBLEITEMS 6 NONUSABLE
     CHECKBOX "Stay connected while open" ID StayConnectedCheckbox AT (5 142 150 14) NONUSABLE
     BUTTON "Sync All" ID SyncButton AT (5 142 58 14)
@@ -35,7 +39,32 @@ BEGIN
     PULLDOWN "Options"
     BEGIN
         MENUITEM "Settings..." ID SettingsMenuItem "S"
+        MENUITEM "My Device Name..." ID MyNameMenuItem
     END
+END
+
+FORM ID NameForm AT (4 43 152 77) MODAL
+BEGIN
+    TITLE "Device Name"
+    LABEL "Name for this Palm" ID NameLabel AT (5 17)
+    FIELD ID NameField AT (5 31 140 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 63
+    BUTTON "Save" ID NameSaveButton AT (5 57 38 14)
+    BUTTON "Cancel" ID NameCancelButton AT (50 57 46 14)
+    GRAFFITISTATEINDICATOR AT (136 60)
+END
+
+FORM ID VersionsForm AT (0 0 160 160)
+BEGIN
+    TITLE "File Versions"
+    LABEL "File path relative to this folder" ID 1173 AT (5 18)
+    FIELD ID VersionPathField AT (5 30 150 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 191
+    BUTTON "Find latest" ID VersionFindButton AT (5 46 59 14)
+    BUTTON "Older" ID VersionOlderButton AT (72 46 41 14)
+    LABEL "Restore to a new relative path" ID 1174 AT (5 89)
+    FIELD ID VersionCopyField AT (5 102 150 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 191
+    BUTTON "Restore as Copy" ID VersionRestoreButton AT (5 142 81 14)
+    BUTTON "Back" ID VersionsDoneButton AT (97 142 42 14)
+    GRAFFITISTATEINDICATOR AT (146 145)
 END
 
 FORM ID SettingsForm AT (0 0 160 160)
@@ -101,7 +130,8 @@ BEGIN
     LABEL "Folder ID" ID 1021 AT (5 19)
     BUTTON "Browse" ID BrowseOffersButton AT (99 16 56 14)
     FIELD ID FolderField AT (5 32 150 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 64
-    LABEL "SD destination directory" ID 1022 AT (5 54)
+    LABEL "SD destination" ID 1022 AT (5 54)
+    CHECKBOX "Send & Receive" ID SendReceiveCheckbox AT (70 51 85 13)
     LABEL "/" ID 1023 AT (5 69)
     FIELD ID DestinationField AT (13 68 142 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 63
     LABEL "SD card" ID 1024 AT (5 92)
@@ -116,7 +146,18 @@ BEGIN
     BUTTON "Cancel" ID FolderCancelButton AT (53 142 48 14)
     BUTTON "Remove" ID RemoveFolderButton AT (105 142 43 14) NONUSABLE
     CHECKBOX "Auto sync" ID FolderAutoCheckbox AT (5 127 82 13)
+    POPUPTRIGGER "Versions off" ID VersionModeTrigger AT (88 127 67 13) LEFTANCHOR
+    LIST "Versions off" "Trash Can" "Simple" "Staggered" ID VersionModeList AT (78 84 77 48) VISIBLEITEMS 4 NONUSABLE
+    POPUPLIST ID VersionModeTrigger VersionModeList
     GRAFFITISTATEINDICATOR AT (146 144)
+END
+
+ALERT ID EnableSendAlert
+CONFIRMATION
+BEGIN
+    TITLE "Enable Send & Receive?"
+    MESSAGE "^1\n\nChoose Cancel to review paths in Details."
+    BUTTONS "Enable" "Cancel"
 END
 
 FORM ID OffersForm AT (0 0 160 160)

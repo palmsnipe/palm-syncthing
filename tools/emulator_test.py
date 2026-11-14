@@ -190,6 +190,7 @@ def sync_all(emulator, server_log, timeout):
     if not any("New device connection" in line and 'remote.client=PalmSyncthing' in line
                for line in lines):
         raise RuntimeError("Syncthing did not identify the connection as PalmSyncthing")
+    time.sleep(0.6)  # Let the Palm consume the close and redraw before another tap.
 
 
 def verify_files(mount, expected):
@@ -197,8 +198,10 @@ def verify_files(mount, expected):
         folder = mount / destination
         actual = {}
         for path in folder.rglob("*"):
-            if path.is_file() and not path.name.upper().startswith("PSYNC."):
-                actual[path.relative_to(folder).as_posix()] = path.read_bytes()
+            relative = path.relative_to(folder)
+            if (path.is_file() and not path.name.upper().startswith("PSYNC.")
+                    and ".stversions" not in relative.parts):
+                actual[relative.as_posix()] = path.read_bytes()
         if actual != files:
             missing = sorted(files.keys() - actual.keys())
             extra = sorted(actual.keys() - files.keys())
@@ -218,6 +221,181 @@ def index_checkpoint(mount, destination):
     if not checkpoints:
         raise RuntimeError(f"{destination}: no persisted index checkpoint")
     return max(checkpoints), len(checkpoints)
+
+
+def test_versioning(args, emulator, work, server_log, shares, expected, gui_port, api_key):
+    folder, name = "test-a", "same.txt"
+    destination, files = expected[folder]
+    old = files[name]
+    scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
+                   method="POST", data=b"", headers={"X-API-Key": api_key})
+    tap(emulator, 80, 24)
+    tap(emulator, 29, 58)
+    tap(emulator, 62, 43)
+    tap(emulator, 118, 132)
+    screenshot(emulator, args.output, "versioning-options")
+    mode = args.versioning_mode
+    tap(emulator, 109, {"trash": 100, "simple": 112, "staggered": 122}[mode])
+    tap(emulator, 24, 149)
+    sync_all(emulator, server_log, args.timeout)
+    for i in range(5):
+        data = f"desktop revision {i}\n".encode()
+        (shares[folder] / name).write_bytes(data)
+        with urlopen(scan, timeout=10):
+            pass
+        files[name] = data
+        tap(emulator, 80, 24)
+        sync_all(emulator, server_log, args.timeout)
+    card = work / "archive-test.img"
+    emulator.require(f"save-sd {cli_path(card)}", "wrote SD image to")
+    with mount_card(card, work / "mount", readonly=True):
+        copies = sorted((work / "mount" / destination / ".stversions").glob("*/*"))
+        archived = [path.read_bytes() for path in copies]
+        if mode == "trash":
+            wanted = [b"desktop revision 3\n"]
+        elif mode == "staggered":
+            wanted = [old]
+        else:
+            wanted = [f"desktop revision {i}\n".encode() for i in (1, 2, 3)]
+        if archived != wanted:
+            raise RuntimeError(f"{mode} versioning stored {archived!r} instead of {wanted!r}")
+    tap(emulator, 80, 24)
+    tap(emulator, 29, 58)
+    tap(emulator, 135, 43)
+    tap(emulator, 30, 35)
+    type_text(emulator, name)
+    tap(emulator, 34, 52)
+    screenshot(emulator, args.output, "latest-version")
+    tap(emulator, 29, 107)
+    type_text(emulator, "restored.txt")
+    tap(emulator, 45, 149)
+    screenshot(emulator, args.output, "restored-version")
+    files["restored.txt"] = wanted[-1]
+
+
+def set_test_device_name(emulator, output):
+    tap(emulator, 50, 5)
+    tap(emulator, 47, 32)
+    tap(emulator, 90, 79)
+    type_text(emulator, "\b" * len("PalmSyncthing") + "Palm TX Test")
+    screenshot(emulator, output, "device-name")
+    tap(emulator, 23, 106)
+
+
+def test_send_receive(args, emulator, work, server_log, shares, expected, gui_port, api_key):
+    folder = "test-a"
+    destination, files = expected[folder]
+    sync_all(emulator, server_log, args.timeout)
+    card = work / "send-receive.img"
+    emulator.require(f"save-sd {cli_path(card)}", "wrote SD image to")
+    payload = random.Random(31).randbytes(300000)
+    with mount_card(card, work / "mount"):
+        local = work / "mount" / destination
+        (local / "from-palm.bin").write_bytes(payload)
+        (local / "same.txt").write_bytes(b"edited on Palm\n")
+        for sidecar in local.glob("._*"):
+            sidecar.unlink()
+    launch_app(emulator, "Launcher")
+    emulator.send("unmount", "no sd card mounted", timeout=1)
+    emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
+    time.sleep(2)
+    launch_app(emulator, "PalmSyncthing")
+    tap(emulator, 80, 24)
+    tap(emulator, 22, 58)
+    tap(emulator, 62, 43)
+    tap(emulator, 75, 57)
+    tap(emulator, 24, 149)
+    tap(emulator, 31, 149)  # Sync Folder previews the upload
+    time.sleep(12)
+    screenshot(emulator, args.output, "send-receive-preview")
+    if (shares[folder] / "from-palm.bin").exists():
+        raise RuntimeError("The Palm uploaded a file during preview")
+    tap(emulator, 32, 147)  # Enable Send & Receive
+    time.sleep(3)
+    tap(emulator, 80, 24)
+    tap(emulator, 22, 58)
+    tap(emulator, 31, 149)
+    def uploaded():
+        file = shares[folder] / "from-palm.bin"
+        return file.is_file() and file.read_bytes() == payload and (
+            shares[folder] / "same.txt").read_bytes() == b"edited on Palm\n"
+    until(uploaded, args.timeout, "Stock Syncthing did not receive the new and edited Palm files")
+    if (shares[folder] / "._same.txt").exists():
+        raise RuntimeError("The Palm published a Finder sidecar")
+    files["from-palm.bin"] = payload
+    files["same.txt"] = b"edited on Palm\n"
+    screenshot(emulator, args.output, "send-receive-complete")
+    # Edit the on-card copy after Syncthing accepted the preceding local version.
+    changed_card = work / "renamed.img"
+    emulator.require(f"save-sd {cli_path(changed_card)}", "wrote SD image to")
+    with mount_card(changed_card, work / "mount"):
+        local = work / "mount" / destination
+        (local / "from-palm.bin").rename(local / "renamed.bin")
+    launch_app(emulator, "Launcher")
+    emulator.send("unmount", "no sd card mounted", timeout=1)
+    emulator.send(f"mount {cli_path(changed_card)}", "sd card already mounted", timeout=2)
+    time.sleep(2)
+    launch_app(emulator, "PalmSyncthing")
+    tap(emulator, 80, 24)
+    tap(emulator, 22, 58)
+    tap(emulator, 31, 149)
+    until(lambda: (shares[folder] / "renamed.bin").is_file() and
+          (shares[folder] / "renamed.bin").read_bytes() == payload and
+          not (shares[folder] / "from-palm.bin").exists(), args.timeout,
+          "Stock Syncthing did not apply the Palm rename")
+    del files["from-palm.bin"]
+    files["renamed.bin"] = payload
+    screenshot(emulator, args.output, "send-receive-rename")
+    # Issue the reverse rename from the desktop after the Palm session closes.
+    offset = server_log.stat().st_size
+    wait_for_sync(server_log, offset, args.timeout)
+    time.sleep(0.8)
+    renamed = next(path for path in shares[folder].iterdir() if path.name.lower() == "renamed.bin")
+    renamed.rename(shares[folder] / "desktop-renamed.bin")
+    scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
+                   method="POST", data=b"", headers={"X-API-Key": api_key})
+    with urlopen(scan, timeout=10):
+        pass
+    offset = server_log.stat().st_size
+    tap(emulator, 80, 24)
+    tap(emulator, 22, 58)
+    tap(emulator, 31, 149)
+    wait_for_sync(server_log, offset, args.timeout)
+    time.sleep(0.8)
+    archive = work / "removed-with-archive.img"
+    emulator.require(f"save-sd {cli_path(archive)}", "wrote SD image to")
+    with mount_card(archive, work / "mount", readonly=True):
+        versions = work / "mount" / destination / ".stversions"
+        if not any(path.is_file() and path.read_bytes() == payload for path in versions.glob("*/*")):
+            raise RuntimeError("The Palm did not archive the desktop-deleted version")
+    del files["renamed.bin"]
+    files["desktop-renamed.bin"] = payload
+    screenshot(emulator, args.output, "desktop-rename")
+    # Make two independent edits from the same installed version.
+    (shares[folder] / "same.txt").write_bytes(b"conflicting desktop edit\n")
+    with urlopen(Request(scan.full_url, method="POST", data=b"",
+                         headers={"X-API-Key": api_key}), timeout=10):
+        pass
+    conflicted = work / "conflicted.img"
+    emulator.require(f"save-sd {cli_path(conflicted)}", "wrote SD image to")
+    with mount_card(conflicted, work / "mount"):
+        local_file = work / "mount" / destination / "same.txt"
+        local_file.write_bytes(b"conflicting Palm edit\n")
+        local_file.with_name("._same.txt").unlink(missing_ok=True)
+    launch_app(emulator, "Launcher")
+    emulator.send("unmount", "no sd card mounted", timeout=1)
+    emulator.send(f"mount {cli_path(conflicted)}", "sd card already mounted", timeout=2)
+    time.sleep(2)
+    launch_app(emulator, "PalmSyncthing")
+    offset = server_log.stat().st_size
+    tap(emulator, 80, 24)
+    tap(emulator, 22, 58)
+    tap(emulator, 31, 149)
+    wait_for_sync(server_log, offset, args.timeout)
+    if (shares[folder] / "same.txt").read_bytes() != b"conflicting desktop edit\n":
+        raise RuntimeError("A concurrent edit overwrote the desktop file")
+    files["same.txt"] = b"conflicting Palm edit\n"
+    screenshot(emulator, args.output, "send-receive-conflict")
 
 
 def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expected, server_log):
@@ -543,6 +721,8 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     if args.stylus:
         collect_stylus(emulator, output, "first-seed", args.device)
     palm_id = get_palm_id(emulator, output)
+    if args.device_name:
+        set_test_device_name(emulator, output)
 
     home, mount = work / "syncthing", work / "mount"
     shares = make_shares(work)
@@ -553,7 +733,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         expected["test-b"][1]["nested/data.bin"] = data
         (shares["test-b"] / "nested/data.bin").write_bytes(data)
     configure_syncthing(args.syncthing, home, palm_id, port, shares, desktop_identity)
-    if args.presence:
+    if args.presence or args.versioning or args.send_receive:
         path = home / "config.xml"
         config = ET.parse(path)
         gui = config.getroot().find("gui")
@@ -561,6 +741,8 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         gui.set("enabled", "true")
         gui.find("address").text = f"127.0.0.1:{gui_port}"
         api_key = gui.findtext("apikey")
+        if args.send_receive:
+            config.getroot().find("folder[@id='test-a']").set("type", "sendreceive")
         config.write(path, encoding="utf-8")
     if args.discovery:
         path = home / "config.xml"
@@ -630,10 +812,16 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
                 screenshot(emulator, output, "upgraded-folders")
                 (output / "upgrade-result.txt").write_text(
                     "Verified SD bytes before upgrade and the same Device ID after upgrade.\n")
-            if args.presence:
+            if args.versioning:
+                test_versioning(args, emulator, work, server_log, shares, expected, gui_port, api_key)
+            elif args.send_receive:
+                test_send_receive(args, emulator, work, server_log, shares, expected, gui_port, api_key)
+            elif args.presence:
                 test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expected, server_log)
             else:
                 sync_all(emulator, server_log, args.timeout)
+            if args.device_name and 'remote.name="Palm TX Test"' not in server_log.read_text():
+                raise RuntimeError("Syncthing did not receive the configured Palm device name")
             result = work / "result.img"
             emulator.require(f"save-sd {cli_path(result)}", "wrote SD image to")
             with mount_card(result, mount, readonly=True):
@@ -676,6 +864,13 @@ def main():
                         help="select offered folders on the Palm after SD peer import")
     parser.add_argument("--discovery", action="store_true",
                         help="select a peer announced by stock Syncthing instead of importing SD settings")
+    parser.add_argument("--versioning", action="store_true",
+                        help="verify archive retention and restoring a copy")
+    parser.add_argument("--versioning-mode", choices=("trash", "simple", "staggered"), default="simple")
+    parser.add_argument("--device-name", action="store_true",
+                        help="verify stock Syncthing receives the persisted Palm name")
+    parser.add_argument("--send-receive", action="store_true",
+                        help="verify preview and actual uploads to stock Syncthing")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
     parser.add_argument("--timeout", type=int, help="sync timeout in seconds (600 for --serve-test, otherwise 60)")
     args = parser.parse_args()
@@ -745,7 +940,11 @@ def main():
                 emulator.close()
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
     reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
-    if args.serve_test:
+    if args.send_receive:
+        print("PASS: Preview, uploads, synchronized renames, and conflict preservation.")
+    elif args.versioning:
+        print(f"PASS: {args.versioning_mode} retention and Restore as Copy.")
+    elif args.serve_test:
         print(f"PASS: {setup}, verified both SD folders, and restored the desktop file from the Palm{reseed}.")
     elif args.conflict_test:
         print(f"PASS: {setup}, preserved the local file and skipped the symlink.")

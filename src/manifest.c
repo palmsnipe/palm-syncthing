@@ -252,6 +252,11 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
     return manifestFile;
 }
 
+void manifest_rewind(Manifest *manifest)
+{
+    manifest->next = START_OFFSET;
+}
+
 Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
 {
     return ReadAt(manifest->file, manifest->current + sizeof(ManifestEntry) +
@@ -260,8 +265,15 @@ Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
 
 Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry)
 {
+    Boolean found;
+    return manifest_find_checked(manifest, path, entry, &found) && found;
+}
+
+Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                              Boolean *found)
+{
     UInt32 offset = manifest->buckets[Bucket(path)];
-    Boolean found = false;
+    *found = false;
     while (offset) {
         ManifestEntry candidate;
         if (offset >= manifest->end || manifest->end - offset < sizeof(candidate) ||
@@ -271,8 +283,8 @@ Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry
             return false;
         if (SamePath(candidate.file.name, path)) {
             if (StrCompare(candidate.file.name, path) == 0) {
-                if (!found) {
-                    found = true;
+                if (!*found) {
+                    *found = true;
                     manifest->current = offset;
                     *entry = candidate;
                 }
@@ -282,7 +294,7 @@ Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry
         }
         offset = candidate.older;
     }
-    return found;
+    return true;
 }
 
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId)

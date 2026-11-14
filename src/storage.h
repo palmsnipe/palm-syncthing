@@ -5,6 +5,7 @@
 #include <VFSMgr.h>
 
 #include "sha256_palm.h"
+#include "retention.h"
 
 #define STORAGE_PATH_MAX 191
 #define STORAGE_DEST_MAX 63
@@ -22,7 +23,8 @@ typedef enum {
     storageNoCard,
     storageFull,
     storageIo,
-    storageRecoveryNeeded
+    storageRecoveryNeeded,
+    storageMissing
 } StorageResult;
 
 typedef struct {
@@ -45,6 +47,8 @@ typedef struct {
     Boolean replacing;
     Boolean stageStarted;
     Boolean ownsTemporary;
+    Boolean allowMissing;
+    VersioningMode versioning;
     Sha256 digest;
     PalmSha256 nativeHash;
 #ifdef PALMSYNCTHING_BENCHMARK
@@ -69,6 +73,14 @@ void storage_on_unmount(PalmStorage *store, UInt16 volume);
 /* Returns a borrowed handle, owned and closed by PalmStorage. */
 StorageResult storage_spool_open(PalmStorage *store, FileRef *spool);
 void storage_spool_close(PalmStorage *store);
+StorageResult storage_local_index(PalmStorage *store, FileRef *file);
+StorageResult storage_open_directory(PalmStorage *store, const Char *relative, FileRef *file);
+StorageResult storage_open_local(PalmStorage *store, const Char *relative, FileRef *file);
+StorageResult storage_local_baseline(PalmStorage *store, const Char *path, UInt8 version[32],
+                                     UInt8 digest[32], Boolean *found);
+StorageResult storage_track_local(PalmStorage *store, const Char *path, const UInt8 version[32],
+                                  const UInt8 digest[32]);
+StorageResult storage_delete_received(PalmStorage *store, const Char *path);
 
 Boolean storage_path_valid(const Char *relative);
 StorageResult storage_make_directory(PalmStorage *store, const Char *path);
@@ -87,6 +99,11 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
 /* Finalize a snapshot of the staged file's digest without ending the stream. */
 void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_DIGEST_SIZE]);
 StorageResult storage_file_finish(PalmStorage *store);
+/* Browse on the bound card. A zero cursor starts at the newest version. */
+StorageResult storage_version_find(PalmStorage *store, const Char *relative,
+                                   UInt32 before, UInt32 *stamp);
+StorageResult storage_version_restore(PalmStorage *store, const Char *relative,
+                                      UInt32 stamp, const Char *copy);
 void storage_file_abort(PalmStorage *store);
 const Char *storage_error_text(StorageResult result);
 

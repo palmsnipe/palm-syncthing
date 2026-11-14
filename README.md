@@ -1,9 +1,9 @@
 # PalmSyncthing
 
-PalmSyncthing is a foreground Syncthing client for Palm OS 5. It downloads shared folders
-from paired IPv4 peers to FAT SD cards. It keeps files removed on the desktop and
-reports a conflict when a destination already exists or a previously installed copy has
-changed on the Palm.
+PalmSyncthing is a foreground Syncthing client for Palm OS 5. It syncs shared folders
+from paired IPv4 peers to FAT SD cards. Folders default to receive-only and keep copies
+of files removed on the desktop. Enable **Send & Receive** on individual folders to
+publish Palm changes.
 
 ## Screenshots
 
@@ -89,8 +89,12 @@ bindings. To change a folder's source device, choose **Edit** and select a
 new SD directory. This keeps the prior downloads and their sync history separate.
 The same Folder ID can be configured on different devices with separate destinations.
 
-The **Devices** tab shows up to six paired peers by their Device ID prefix and address.
-Select a peer and tap **Edit** to see its full ID or update its address. The connection
+The **Devices** tab shows up to six paired peers. The Palm remembers each name it
+receives from an authenticated peer, and displays the device ID prefix and address
+until that peer provides a name. Select a peer and tap **Name** to set an alias
+on the Palm or clear the field to use the peer's name. Tap **Edit** to see its full
+ID or update its address. Use **Options > My Device Name** to choose the name the
+Palm sends to its peers. The connection
 icon shows a check when connected, dots while connecting, and a dash when
 there's no active connection. The selected peer shows its last connection
 time since you opened the app. By default the desktop dashboard shows the Palm
@@ -107,8 +111,7 @@ automatic sync. Tap **Resume Auto** on the Sync tab to re-enable it.
 The selected peer's connection can stay open after transfers and closes when
 you quit. The Palm advertises verified copies from that session so Syncthing
 can report them as up to date. If the peer requests a block, the Palm reads it
-from the bound card and checks its SHA-256 again before sending it. Local edits
-and SD-only files are never advertised as updates.
+from the bound card and checks its SHA-256 again before sending it.
 The Folders tab shows when the selected folder last finished without skips
 or conflicts. **Details** opens a scrollable report with totals and affected
 paths, plus a count of any paths beyond the report’s capacity.
@@ -123,9 +126,29 @@ from the SD index in bounded chunks. It verifies a requested block through an
 exclusive SD handle and sends it over that same handle in 4 KiB chunks. The
 Palm defers periodic sync while serving blocks and for 30 seconds after the
 last block sent. The remote index checkpoint stays on the bound card, and
-the Palm requests updates as long as the peer still has the same index. A
-remote rename downloads the new path and leaves the old path on the card. The client skips symlinks,
+the Palm requests updates as long as the peer still has the same index. In receive-only
+folders, a remote rename downloads the new path and leaves the old path on the card.
+The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
+
+To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
+**Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
+would send. Cancel the confirmation to inspect the paths under **Details**, or enable
+the mode and sync again. New files and edits can then flow in either direction.
+If both sides changed a file independently, the Palm reports a conflict and retains
+each device's copy for manual resolution. The Palm only propagates deletions of files
+it tracked in this mode, after scanning the bound SD card successfully. The Palm
+publishes files and their contents. Empty directories created on the Palm are skipped,
+and a remote folder removal can leave an empty directory on the card.
+
+The folder editor also offers **Trash Can** (one previous copy per path), **Simple**
+(three), and **Staggered** (thins older copies and expires them after a year). These
+archive files before the Palm applies a remote replacement. The Palm also archives a
+tracked file before applying a remote deletion, including a safety copy when
+versioning is off. Archives live in `.stversions` on the
+bound SD card. In **Folders > Versions**, enter the file's relative path, find a
+version, and enter a different path for **Restore as Copy**. Set versioning on the
+desktop separately to keep copies there when the Palm sends a change.
 
 LAN discovery listens for Syncthing's IPv4 broadcasts on UDP port 21027.
 It fills in the desktop's address and Device ID. Adding the Palm's ID and
@@ -193,6 +216,11 @@ names it alongside a skipped symlink.
 CloudpilotEmu can reboot the TX during these tests, so they cannot establish
 that a physical TX resumes a live Bluetooth LAP or Wi-Fi session.
 
+Use `--send-receive` to exercise the preview, upload, file renames in both
+directions, and concurrent edits. Use `--versioning --versioning-mode` with
+`simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
+`--device-name` checks that the Palm sends its saved name after relaunch.
+
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
 and provide the regular app and PalmTLS PRCs. Use a CloudpilotEmu build that
 forwards NetLib UDP binds in native network mode. The test listens on the host's
@@ -208,7 +236,8 @@ tests IPv4 and TLS without using the handheld's physical radio.
 For the VFS recovery probe, run `make storage-probe` and install
 `build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.
 Launch StorageProbe and check for `Storage result: 0`. The probe injects failures between
-renames and before backup removal.
+renames and before backup removal. It also interrupts a remote deletion after
+archiving and verifies that recovery can finish the deletion and restore the old bytes.
 
 ## Sync benchmark
 

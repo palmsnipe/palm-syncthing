@@ -705,6 +705,121 @@ static void put_data(Writer *w, uint16_t field, const void *data, uint16_t lengt
     put(w, data, length);
 }
 
+typedef struct {
+    const uint8_t *next, *end;
+    uint64_t id, value;
+    uint8_t seen;
+} VersionReader;
+
+static int vector_number(const uint8_t **next, const uint8_t *end, uint64_t *value)
+{
+    *value = 0;
+    for (uint8_t shift = 0; shift < 64 && *next < end; shift += 7) {
+        uint8_t byte = *(*next)++;
+        if (shift == 63 && byte > 1) return 0;
+        *value |= (uint64_t)(byte & 127) << shift;
+        if (!(byte & 128)) return 1;
+    }
+    return 0;
+}
+
+/* The wire vector contains a repeated list of Counter messages sorted by ID. */
+static int next_counter(VersionReader *reader)
+{
+    uint64_t length, id = 0, value = 0;
+    uint8_t fields = 0;
+    if (reader->next == reader->end) return 0;
+    if (*reader->next++ != 10 ||
+        !vector_number(&reader->next, reader->end, &length) ||
+        length > (uint64_t)(reader->end - reader->next))
+        return -1;
+    const uint8_t *end = reader->next + (size_t)length;
+    while (reader->next < end) {
+        uint8_t key = *reader->next++;
+        if (key == 8 && !(fields & 1)) {
+            if (!vector_number(&reader->next, end, &id)) return -1;
+            fields |= 1;
+        } else if (key == 16 && !(fields & 2)) {
+            if (!vector_number(&reader->next, end, &value)) return -1;
+            fields |= 2;
+        } else {
+            return -1;
+        }
+    }
+    if (!value || (reader->seen && id <= reader->id)) return -1;
+    reader->seen = 1;
+    reader->id = id;
+    reader->value = value;
+    return 1;
+}
+
+BepVersionOrder bep_version_compare(const BepFile *left, const BepFile *right)
+{
+    if (left->version_len > BEP_VERSION_MAX || right->version_len > BEP_VERSION_MAX)
+        return BEP_VERSION_INVALID;
+    VersionReader a = {left->version, left->version + left->version_len, 0, 0, 0};
+    VersionReader b = {right->version, right->version + right->version_len, 0, 0, 0};
+    int has_a = next_counter(&a), has_b = next_counter(&b);
+    int older = 0, newer = 0;
+    while (has_a > 0 || has_b > 0) {
+        if (has_a < 0 || has_b < 0) return BEP_VERSION_INVALID;
+        if (!has_b || (has_a && a.id < b.id)) {
+            newer = 1;
+            has_a = next_counter(&a);
+        } else if (!has_a || b.id < a.id) {
+            older = 1;
+            has_b = next_counter(&b);
+        } else {
+            older |= a.value < b.value;
+            newer |= a.value > b.value;
+            has_a = next_counter(&a);
+            has_b = next_counter(&b);
+        }
+    }
+    if (has_a < 0 || has_b < 0) return BEP_VERSION_INVALID;
+    if (older && newer) return BEP_VERSION_CONCURRENT;
+    if (older) return BEP_VERSION_OLDER;
+    return newer ? BEP_VERSION_NEWER : BEP_VERSION_EQUAL;
+}
+
+static void put_counter(Writer *vector, uint64_t id, uint64_t value)
+{
+    uint8_t bytes[22];
+    Writer counter = {bytes, sizeof(bytes), 0, 0};
+    put_number(&counter, 1, id);
+    put_number(&counter, 2, value);
+    put_data(vector, 1, bytes, counter.used);
+}
+
+int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64_t unix_time)
+{
+    if (file->version_len > BEP_VERSION_MAX) return 0;
+    uint64_t id = 0;
+    for (uint8_t i = 0; i < 8; ++i) id = (id << 8) | device[i];
+    uint8_t bytes[BEP_VERSION_MAX];
+    Writer vector = {bytes, sizeof(bytes), 0, 0};
+    VersionReader old = {file->version, file->version + file->version_len, 0, 0, 0};
+    int added = 0, result;
+    while ((result = next_counter(&old)) > 0) {
+        if (!added && id <= old.id) {
+            uint64_t previous = id == old.id ? old.value : 0;
+            if (previous == UINT64_MAX) return 0;
+            uint64_t counter = previous + 1;
+            put_counter(&vector, id, unix_time > counter ? unix_time : counter);
+            added = 1;
+            if (id == old.id) continue;
+        }
+        put_counter(&vector, old.id, old.value);
+    }
+    if (result < 0) return 0;
+    if (!added) put_counter(&vector, id, unix_time ? unix_time : 1);
+    if (vector.failed) return 0;
+    memcpy(file->version, bytes, vector.used);
+    file->version_len = (uint8_t)vector.used;
+    file->modified_by = id;
+    return 1;
+}
+
 static uint16_t checked_length(const char *value, uint16_t maximum)
 {
     size_t length = value ? strlen(value) : 0;
@@ -851,6 +966,7 @@ uint16_t bep_encode_installed(void *output, uint16_t capacity, const char *folde
     put_number(&meta, 3, file->size);
     put_number(&meta, 4, 0666);
     put_number(&meta, 5, file->modified_s);
+    put_number(&meta, 6, file->deleted != 0);
     put_number(&meta, 8, 1);
     put_data(&meta, 9, file->version, file->version_len);
     put_number(&meta, 10, sequence);

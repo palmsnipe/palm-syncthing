@@ -336,10 +336,34 @@ static void test_installed_index(void)
     assert(!bep_encode_installed(wire, 8, "share", &file, blockLen, 4));
 }
 
+static void test_versions(void)
+{
+    BepFile empty = {0}, first = {0}, edited, concurrent;
+    assert(bep_version_advance(&first, local, 100));
+    assert(first.modified_by == UINT64_C(0x0100000000000000));
+    assert(bep_version_compare(&first, &empty) == BEP_VERSION_NEWER);
+    edited = first;
+    assert(bep_version_advance(&edited, local, 50));
+    assert(bep_version_compare(&first, &edited) == BEP_VERSION_OLDER);
+    concurrent = first;
+    assert(bep_version_advance(&concurrent, peer, 102));
+    assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_CONCURRENT);
+    assert(bep_version_advance(&edited, peer, 102));
+    assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_NEWER);
+    assert(bep_version_advance(&concurrent, local, 101));
+    assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_EQUAL);
+    assert(edited.version_len == concurrent.version_len);
+    assert(!memcmp(edited.version, concurrent.version, edited.version_len));
+    --concurrent.version_len;
+    assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_INVALID);
+    assert(!bep_version_advance(&concurrent, local, 200));
+}
+
 int main(void)
 {
     test_cluster();
     test_installed_index();
+    test_versions();
     test_frames();
     test_malformed();
     test_largest_block();

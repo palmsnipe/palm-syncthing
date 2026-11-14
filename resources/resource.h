@@ -68,4 +68,23 @@
 #define OffersForm 1153
 #define OffersList 1154
 #define OffersBackButton 1155
+#define MyNameMenuItem 1156
+#define PeerNameButton 1157
+#define NameForm 1158
+#define NameField 1159
+#define NameSaveButton 1160
+#define NameCancelButton 1161
+#define NameLabel 1162
+#define VersionModeTrigger 1163
+#define VersionModeList 1164
+#define VersionsButton 1165
+#define VersionsForm 1166
+#define VersionPathField 1167
+#define VersionCopyField 1168
+#define VersionFindButton 1169
+#define VersionOlderButton 1170
+#define VersionRestoreButton 1171
+#define VersionsDoneButton 1172
+#define SendReceiveCheckbox 1175
+#define EnableSendAlert 1176
 #endif

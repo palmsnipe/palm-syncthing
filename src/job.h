@@ -10,6 +10,13 @@
 #define SYNC_MAX_FOLDERS 8
 #define SYNC_REPORT_SIZE 448
 #define SYNC_MAX_OFFERS 16
+#define SYNC_DEVICE_NAME_MAX 63
+
+typedef enum {
+    SYNC_RECEIVE_ONLY,
+    SYNC_PREVIEW,
+    SYNC_SEND_RECEIVE
+} SyncDirection;
 
 typedef struct {
     UInt32 certificateLength, privateKeyLength;
@@ -22,12 +29,15 @@ typedef struct {
     UInt32 address; /* IPv4 network-order value on the big-endian Palm. */
     UInt16 port;
     UInt8 peer[32];
+    const Char *deviceName;
 } SyncSettings;
 
 typedef struct {
     const Char *id;
     const Char *destination;
     const StorageBinding *binding;
+    VersioningMode versioning;
+    SyncDirection direction;
 } SyncFolder;
 
 typedef struct SyncJob SyncJob;
@@ -58,6 +68,7 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
 SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *identity,
                              const Char **error);
 void sync_keep_open(SyncJob *job, UInt16 generation);
+void sync_enable_index(SyncJob *job, UInt16 generation);
 Boolean sync_step(SyncJob *job);
 Boolean sync_serving(const SyncJob *job);
 Boolean sync_peer_connected(const SyncJob *job);
