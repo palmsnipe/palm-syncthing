@@ -8,6 +8,8 @@
 
 #define SYNC_FOLDER_MAX 64
 #define SYNC_MAX_FOLDERS 8
+#define SYNC_REPORT_SIZE 448
+#define SYNC_MAX_OFFERS 16
 
 typedef struct {
     UInt32 certificateLength, privateKeyLength;
@@ -36,7 +38,7 @@ typedef struct {
     const Char *lastDownloaded;
     UInt32 checked, total;
     UInt32 fileBytes, fileSize;
-    Boolean authenticated, hasTotal, transferring, completed;
+    Boolean authenticated, hasTotal, transferring, completed, partial;
 } SyncProgress;
 
 typedef struct {
@@ -55,8 +57,11 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const SyncFolder *folders, UInt16 count, const Char **error);
 SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *identity,
                              const Char **error);
+void sync_keep_open(SyncJob *job, UInt16 generation);
 Boolean sync_step(SyncJob *job);
+Boolean sync_serving(const SyncJob *job);
 Boolean sync_peer_connected(const SyncJob *job);
+UInt16 sync_offered_folders(const SyncJob *job, Char ids[][SYNC_FOLDER_MAX + 1]);
 /* While running, report a finished folder before advancing to the next one. */
 Boolean sync_folder_finished(const SyncJob *job);
 void sync_next_folder(SyncJob *job);

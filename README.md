@@ -59,8 +59,9 @@ Collect a seed as described above before syncing with the normal build.
    **Import SD**. The default TCP port is `22000`. Use `address:port` if needed.
    To keep another peer, use **Devices → Add** and repeat pairing. For a saved
    Device ID, saving a new address updates the entry and keeps its folder assignments.
-5. Under **Folders → Add**, select the **Source** device, enter the exact **Folder ID** shown in Syncthing,
-   choose a mounted FAT SD card, and enter a directory name, such as `Books`.
+5. Under **Folders → Add**, select the **Source** device, then tap **Browse**
+   to choose a folder it offers, or enter the exact **Folder ID** shown in Syncthing.
+   Choose a mounted FAT SD card and enter a directory name, such as `Books`.
    The app creates that directory at the top of the card. Each folder has its own
    destination and can reuse a directory already bound to that same folder.
 6. Select a folder and tap **Sync Folder**, or tap **Sync All** to process up to eight
@@ -96,14 +97,34 @@ time since you opened the app. By default the desktop dashboard shows the Palm
 as disconnected when idle. To keep one peer connected, select it and check
 **Stay connected while open**. The app remembers your choice; checking it for
 another peer switches to that peer. The idle connection uses the Palm's
-configured network, so it can bring up Bluetooth LAP or Wi-Fi. Sync remains
-manual. The idle connection pauses for sync and peer settings, resumes on
-return, and closes when you quit. The Palm can still sleep normally.
+configured network, so it can bring up Bluetooth LAP or Wi-Fi. PalmSyncthing
+automatically syncs that peer's folders with an assigned SD destination when
+you enable the option or open the app. It checks again one minute after each
+run while the app is open. Clear **Auto sync** in a folder's edit screen to
+run that folder manually. Tapping **Stop** during an automatic run pauses
+automatic sync. Tap **Resume Auto** on the Sync tab to re-enable it.
+**Sync All** is still available for syncing every peer on demand.
+The selected peer's connection can stay open after transfers and closes when
+you quit. The Palm advertises verified copies from that session so Syncthing
+can report them as up to date. If the peer requests a block, the Palm reads it
+from the bound card and checks its SHA-256 again before sending it. Local edits
+and SD-only files are never advertised as updates.
+The Folders tab shows when the selected folder last finished without skips
+or conflicts. **Details** opens a scrollable report with totals and affected
+paths, plus a count of any paths beyond the report’s capacity.
+**Remove** in the folder editor and **Forget** on the Devices tab remove
+settings while leaving the downloaded files on the card.
 On the **Sync** tab,
 the progress bar tracks the active folder's entries and the screen shows the current file and its
-transfer progress. The Palm reports completion because it does not advertise its local
-files to the peer. A remote rename
-downloads the new path and leaves the old path on the card. The client skips symlinks,
+transfer progress. The Palm's result covers the entire download. Desktop
+completion also depends on what the Palm can serve, so it may still show
+**Syncing** for skipped files and conflicts. The Palm streams long block lists
+from the SD index in bounded chunks. It verifies a requested block through an
+exclusive SD handle and sends it over that same handle in 4 KiB chunks. The
+Palm defers periodic sync while serving blocks and for 30 seconds after the
+last block sent. The remote index checkpoint stays on the bound card, and
+the Palm requests updates as long as the peer still has the same index. A
+remote rename downloads the new path and leaves the old path on the card. The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
 
 LAN discovery listens for Syncthing's IPv4 broadcasts on UDP port 21027.
@@ -154,10 +175,23 @@ It draws once, verifies the same Device ID across an app relaunch, and syncs
 both folders on one connection without drawing again. It checks all files on
 a disposable FAT image. For the same check on the TX, pass
 `--device tx --stylus --reuse-stylus-seed` to `tools/emulator_test.py`.
-Add `--presence` to verify that stock Syncthing reports the Palm connected
-while idle and disconnected on quit. The test reads the disposable peer's
-GUI API, checks that the same connection stays open during an idle period, and
-verifies that the option survives relaunch.
+Add `--presence` to verify automatic downloads on enable and relaunch, and
+after a desktop file changes while the Palm stays open. The test also checks
+the SD bytes, verifies that the remote index advances without a full reset,
+and uses Syncthing's GUI API to verify completion, reconnect, and quit.
+Add `--browse` to select both offered folders on the Palm and confirm that
+removing a folder or forgetting its peer leaves the SD files in place.
+Add `--serve-test` to have stock Syncthing restore a deleted file from the
+Palm and compare the restored bytes on the same retained TLS connection.
+Use `--upgrade-from /path/to/previous/PalmSyncthing.prc` to sync with a prior
+build, upgrade it in place, and verify the saved identity and both folders.
+Use `--controls-test` with `--presence` to exercise **Stop**,
+**Resume Auto**, and syncing a manual-only folder. Use `--conflict-test`
+with the same option to check that a local file is preserved and the report
+names it alongside a skipped symlink.
+`--power-test` and `--card-test` exercise power cycling and card ejection.
+CloudpilotEmu can reboot the TX during these tests, so they cannot establish
+that a physical TX resumes a live Bluetooth LAP or Wi-Fi session.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
 and provide the regular app and PalmTLS PRCs. Use a CloudpilotEmu build that

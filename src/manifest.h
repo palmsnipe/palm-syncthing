@@ -12,6 +12,8 @@ typedef struct {
     UInt32 older;
     UInt8 version[32];
     Boolean usable;
+    UInt16 checksum;
+    uint64_t advertised;
 } ManifestEntry;
 
 typedef struct {
@@ -28,6 +30,7 @@ typedef struct {
     UInt32 firstSize;
     UInt32 finalSize;
     Boolean blocksValid;
+    UInt8 checkpointSlot;
     Sha256 version;
 } Manifest;
 
@@ -35,11 +38,16 @@ typedef enum {
     manifestFile, manifestSkip, manifestCollision, manifestDone, manifestIo
 } ManifestResult;
 
-void manifest_init(Manifest *manifest, FileRef file);
+Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
+                      uint64_t *sequence, UInt32 *entries);
+Boolean manifest_checkpoint(Manifest *manifest, uint64_t indexId, uint64_t sequence);
+void manifest_discard_checkpoint(Manifest *manifest);
 Boolean manifest_begin_file(Manifest *manifest);
 Boolean manifest_add_block(Manifest *manifest, const BepBlock *block);
 Boolean manifest_end_file(Manifest *manifest, const BepFile *file);
 ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry);
 Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block);
+Boolean manifest_advertise(Manifest *manifest, uint64_t indexId);
+Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry);
 
 #endif

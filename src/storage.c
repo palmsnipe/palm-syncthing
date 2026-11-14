@@ -645,7 +645,7 @@ StorageResult storage_spool_open(PalmStorage *store, FileRef *spool)
     storage_spool_close(store);
     Char path[INTERNAL_PATH_SIZE];
     full_path(store, path, SPOOL);
-    error = VFSFileOpen(store->volume, path, vfsModeReadWrite | vfsModeCreate | vfsModeTruncate,
+    error = VFSFileOpen(store->volume, path, vfsModeReadWrite | vfsModeCreate,
                         &store->spool);
     if (error == errNone) *spool = store->spool;
     else store->spool = vfsInvalidFileRef;
@@ -657,9 +657,6 @@ void storage_spool_close(PalmStorage *store)
     if (store->spool) {
         (void)VFSFileClose(store->spool);
         store->spool = vfsInvalidFileRef;
-        Char path[INTERNAL_PATH_SIZE];
-        full_path(store, path, SPOOL);
-        (void)remove_owned(store->volume, path);
     }
 }
 
@@ -670,6 +667,42 @@ StorageResult storage_make_directory(PalmStorage *store, const Char *path)
     if (!storage_path_valid(path)) return storageUnsafePath;
     full_path(store, full, path);
     return check_directories(store, full, true, true);
+}
+
+FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32 offset,
+                                    UInt32 size, const UInt8 hash[32])
+{
+    if (!store->volume || !size || offset > FILE_SIZE_MAX ||
+        size > FILE_SIZE_MAX - offset || !storage_path_valid(path)) return vfsInvalidFileRef;
+    Char full[FULL_PATH_SIZE];
+    full_path(store, full, path);
+    UInt32 attributes;
+    Boolean exists;
+    if (check_directories(store, full, false, false) != storageOk ||
+        exact_existing(store->volume, full, &attributes, &exists) != storageOk ||
+        !exists || (attributes & vfsFileAttrDirectory)) return vfsInvalidFileRef;
+    FileRef file;
+    if (VFSFileOpen(store->volume, full, vfsModeRead | vfsModeExclusive, &file) != errNone)
+        return vfsInvalidFileRef;
+    if (VFSFileSeek(file, vfsOriginBeginning, (Int32)offset) == errNone) {
+        Sha256 state;
+        UInt8 buffer[4096], actual[STORAGE_DIGEST_SIZE];
+        UInt32 left = size;
+        sha256_init(&state);
+        while (left) {
+            UInt32 length = left > sizeof(buffer) ? sizeof(buffer) : left;
+            if (read_exact(file, buffer, length) != errNone) break;
+            palm_sha256_update(&store->nativeHash, &state, buffer, length);
+            left -= length;
+        }
+        sha256_final(&state, actual);
+        /* Keep the same exclusive read handle between verification and sending. */
+        if (!left && digest_equal(actual, hash) &&
+            VFSFileSeek(file, vfsOriginBeginning, (Int32)offset) == errNone)
+            return file;
+    }
+    VFSFileClose(file);
+    return vfsInvalidFileRef;
 }
 
 static Err ensure_absent(UInt16 volume, const Char *path)

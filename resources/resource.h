@@ -31,7 +31,11 @@
 #define ImportPeerButton 1074
 #define IdentityQrForm 1080
 #define IdentityQrDoneButton 1081
-#define ReportAlert 1100
+#define ReportForm 1100
+#define ReportField 1102
+#define ReportDoneButton 1103
+#define ReportUpButton 1104
+#define ReportDownButton 1105
 #define SetupAlert 1101
 #define AppName 1000
 #define AppVersion 1000
@@ -54,4 +58,14 @@
 #define SourceTrigger 1143
 #define SourceList 1144
 #define StayConnectedCheckbox 1145
+#define FolderAutoCheckbox 1146
+#define ResumeAutoButton 1147
+#define RemoveFolderButton 1148
+#define ForgetPeerButton 1149
+#define RemoveFolderAlert 1150
+#define ForgetPeerAlert 1151
+#define BrowseOffersButton 1152
+#define OffersForm 1153
+#define OffersList 1154
+#define OffersBackButton 1155
 #endif

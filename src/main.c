@@ -3,6 +3,7 @@
 #include <PceNativeCall.h>
 #include <UIColor.h>
 #include <VFSMgr.h>
+#include <stddef.h>
 #include "device_id.h"
 #include "discovery.h"
 #include "job.h"
@@ -23,7 +24,8 @@
 #define PRESENCE_PREF_VERSION 1
 #define LEGACY_PREF_VERSION 2
 #define SINGLE_PEER_PREF_VERSION 3
-#define PREF_VERSION 4
+#define MULTI_PEER_PREF_VERSION 4
+#define PREF_VERSION 5
 #define MAX_PEERS 6
 #define NO_PEER 255
 #define MAX_CARDS 4
@@ -32,6 +34,7 @@
 #define PEER_FILE_HEADER "PalmSyncthing Peer 1"
 #define PEER_FILE_MAX 128
 #define MAX_DISCOVERED_PEERS 6
+#define AUTO_SYNC_INTERVAL 60UL
 
 typedef struct {
     Char address[22];
@@ -68,9 +71,15 @@ typedef struct {
 } SinglePeerPrefs;
 
 typedef struct {
+    UInt32 lastSuccess;
+    Boolean manualOnly;
+} FolderOptions;
+
+typedef struct {
     UInt16 count, peerCount;
     PairedPeer peers[MAX_PEERS];
     FolderPrefs folders[SYNC_MAX_FOLDERS];
+    FolderOptions folderOptions[SYNC_MAX_FOLDERS];
 } AppPrefs;
 
 typedef struct {
@@ -81,10 +90,19 @@ typedef struct {
     SyncJob *job;
     SyncSettings presenceSettings;
     SyncJob *presence;
+    UInt16 indexGeneration;
     UInt16 presencePeer; /* Saved slot plus one; zero disables presence. */
     Boolean presenceWait, presenceConnected;
     UInt32 presenceSince;
     Char presenceError[152];
+    SyncJob *offersJob;
+    SyncSettings offersSettings;
+    Char offers[SYNC_MAX_OFFERS][SYNC_FOLDER_MAX + 1];
+    Char *offerChoices[SYNC_MAX_OFFERS];
+    Char offeredFolder[SYNC_FOLDER_MAX + 1];
+    Boolean autoSync, autoSyncPaused, autoSyncWait;
+    Boolean wokeUp;
+    UInt32 autoSyncSince;
     SyncRandom pairingRandom;
     PalmTlsStylusSample *stylusSamples;
     MemHandle stylusArmlet;
@@ -104,7 +122,8 @@ typedef struct {
     Char *discoveryChoices[MAX_DISCOVERED_PEERS];
     SyncFolder queue[SYNC_MAX_FOLDERS];
     Char status[152];
-    Char report[224];
+    Char report[SYNC_REPORT_SIZE];
+    Char *shownReport;
     Char peerNames[MAX_PEERS][64];
     UInt32 peerLastConnected[MAX_PEERS];
     Boolean notedPeerConnection;
@@ -116,14 +135,14 @@ typedef struct {
     Char lastFile[STORAGE_PATH_MAX + 1];
     Boolean completed, redraw;
     UInt16 tab, activeFolder, endFolder;
-    UInt16 batchDone, batchFailed;
+    UInt16 batchDone, batchFailed, batchPartial;
     Boolean batch, stopped, foldersFinished;
     Int16 selectedFolder, editingFolder;
     UInt16 chosenCard;
     Char folderRows[SYNC_MAX_FOLDERS][32];
     Char *folderChoices[SYNC_MAX_FOLDERS];
     Char folderStatus[SYNC_MAX_FOLDERS][152];
-    Char folderReport[SYNC_MAX_FOLDERS][224];
+    Char folderReport[SYNC_MAX_FOLDERS][SYNC_REPORT_SIZE];
     UInt32 paintTick;
     Char cardLabels[MAX_CARDS][24];
     Char *cardChoices[MAX_CARDS];
@@ -207,6 +226,12 @@ static void LoadPrefs(App *app)
     if (version == PREF_VERSION && size == sizeof(app->prefs) &&
         app->prefs.count <= SYNC_MAX_FOLDERS && app->prefs.peerCount <= MAX_PEERS)
         return;
+    if (version == MULTI_PEER_PREF_VERSION && size == offsetof(AppPrefs, folderOptions) &&
+        app->prefs.count <= SYNC_MAX_FOLDERS && app->prefs.peerCount <= MAX_PEERS) {
+        MemSet(app->prefs.folderOptions, sizeof(app->prefs.folderOptions), 0);
+        SavePrefs(app);
+        return;
+    }
 
     MemSet(&app->prefs, sizeof(app->prefs), 0);
     if (version == SINGLE_PEER_PREF_VERSION) {
@@ -286,7 +311,7 @@ static void PresenceFailed(App *app)
 {
     ClosePresence(app);
     app->presenceWait = true;
-    app->presenceSince = TimGetTicks();
+    app->presenceSince = TimGetSeconds();
 }
 
 static void StepPresence(App *app, Boolean mayOpen)
@@ -294,8 +319,9 @@ static void StepPresence(App *app, Boolean mayOpen)
     if (!app->presencePeer || app->job) return;
     if (!app->presence) {
         if (!mayOpen || FrmGetActiveFormID() != MainForm) return;
-        if (app->presenceWait &&
-            TimGetTicks() - app->presenceSince < 30UL * SysTicksPerSecond()) return;
+        UInt32 now = TimGetSeconds();
+        if (app->presenceWait && now >= app->presenceSince &&
+            now - app->presenceSince < 30UL) return;
         UInt16 index = app->presencePeer - 1;
         const Char *error = app->identity.certificateLength ?
             LoadPeer(app, index, &app->presenceSettings) : "Create My Device ID in Settings.";
@@ -539,6 +565,12 @@ static Boolean SaveFolder(App *app)
     }
     app->folderStatus[app->selectedFolder][0] = 0;
     app->folderReport[app->selectedFolder][0] = 0;
+    FolderOptions *options = &app->prefs.folderOptions[app->selectedFolder];
+    options->manualOnly = !CtlGetValue(Object(FolderAutoCheckbox));
+    if (!original || app->chosenCard != vfsInvalidVolRef)
+        options->lastSuccess = 0;
+    if (app->presencePeer == (UInt16)(app->chosenPeer + 1))
+        app->autoSyncWait = false;
     SavePrefs(app);
     return true;
 }
@@ -662,13 +694,46 @@ static void DrawFolders(const App *app)
         StrPrintF(path, "/%s", folder->saved.destination);
     }
     TextLine(path, 5, 113, 150, boldFont);
+    const FolderOptions *options = &app->prefs.folderOptions[app->selectedFolder];
     const Char *status = app->folderStatus[app->selectedFolder];
     if (app->job && app->activeFolder == (UInt16)app->selectedFolder) status = app->status;
     if (!*status) status = folder->saved.bound ? "Ready to sync" : "Choose an SD card";
     const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
-                      5, 126, 150);
+                      5, 122, 150);
+    if (options->lastSuccess) {
+        DateTimeType stamp;
+        Char date[dateStringLength], time[timeStringLength], label[64];
+        TimSecondsToDateTime(options->lastSuccess, &stamp);
+        DateToAscii(stamp.month, stamp.day, stamp.year,
+                    (DateFormatType)PrefGetPreference(prefDateFormat), date);
+        TimeToAscii(stamp.hour, stamp.minute, (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
+        StrPrintF(label, "Last OK: %s %s", date, time);
+        TextLine(label, 5, 132, 150, stdFont);
+    }
+}
+
+static void DrawAutoSyncSchedule(const App *app)
+{
+    if (!app->presencePeer || app->job || app->autoSyncPaused) return;
+    for (UInt16 i = 0; i < app->prefs.count; ++i) {
+        if ((UInt16)(app->prefs.folders[i].peer + 1) != app->presencePeer ||
+            !app->prefs.folders[i].saved.bound || app->prefs.folderOptions[i].manualOnly)
+            continue;
+        if (!app->presenceConnected) {
+            TextLine("Auto sync waiting for peer", 5, 130, 150, stdFont);
+        } else if (app->autoSyncWait) {
+            DateTimeType when;
+            Char time[timeStringLength], label[45];
+            TimSecondsToDateTime(app->autoSyncSince + AUTO_SYNC_INTERVAL, &when);
+            TimeToAscii(when.hour, when.minute,
+                        (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
+            StrPrintF(label, "Next auto check: %s", time);
+            TextLine(label, 5, 130, 150, stdFont);
+        }
+        return;
+    }
 }
 
 static void DrawDashboard(App *app)
@@ -687,7 +752,7 @@ static void DrawDashboard(App *app)
     app->redraw = false;
 
     RectangleType content = app->tab == FoldersTab ?
-        (RectangleType){{3, 112}, {154, 27}} : (RectangleType){{3, 33}, {154, 106}};
+        (RectangleType){{3, 112}, {154, 30}} : (RectangleType){{3, 33}, {154, 109}};
     if (app->tab == FoldersTab && !app->prefs.count)
         content = (RectangleType){{3, 53}, {154, 86}};
     Boolean locked = WinScreenLock(winLockCopy) != NULL;
@@ -715,10 +780,11 @@ static void DrawDashboard(App *app)
     }
     Char text[72];
     if (app->batch) {
-        StrPrintF(text, "Folder %u of %u", app->activeFolder + 1, app->endFolder);
+        UInt16 position = app->nextFolder < app->endFolder ? app->nextFolder + 1 : app->endFolder;
+        StrPrintF(text, "Folder %u of %u", position, app->endFolder);
         TextLine(text, 5, 42, 82, boldFont);
     } else {
-        TextLine("Sync progress", 5, 42, 82, boldFont);
+        TextLine(app->autoSync ? "Auto sync" : "Sync progress", 5, 42, 82, boldFont);
     }
     if (app->prefs.count)
         TextLine(app->prefs.folders[app->activeFolder].saved.id, 87, 42, 68, stdFont);
@@ -777,6 +843,7 @@ static void DrawDashboard(App *app)
             TextLine(newline + 1, 5, 108, 150, stdFont);
         }
     }
+    DrawAutoSyncSchedule(app);
 done:
     WinPopDrawState();
     if (locked) WinScreenUnlock();
@@ -807,10 +874,12 @@ static void UpdateControls(App *app)
     ShowObject(form, PairedList, false);
     ShowObject(form, AddPeerButton, false);
     ShowObject(form, EditPeerButton, false);
+    ShowObject(form, ForgetPeerButton, false);
     ShowObject(form, AddFolderButton, false);
     ShowObject(form, EditFolderButton, false);
     ShowObject(form, FolderDetailsButton, false);
     ShowObject(form, StayConnectedCheckbox, false);
+    ShowObject(form, ResumeAutoButton, false);
     RectangleType content = {{3, 33}, {154, 124}};
     WinEraseRectangle(&content, 0);
     if (folders) {
@@ -841,24 +910,31 @@ static void UpdateControls(App *app)
         ShowObject(form, PairedList, app->prefs.peerCount != 0);
         ShowObject(form, AddPeerButton, idle);
         ShowObject(form, EditPeerButton, idle && app->selectedPeer >= 0);
+        ShowObject(form, ForgetPeerButton, idle && app->selectedPeer >= 0);
         CtlSetValue(Object(StayConnectedCheckbox), SelectedPresence(app));
         ShowObject(form, StayConnectedCheckbox, idle && app->selectedPeer >= 0);
     } else if (dashboard) {
         ShowObject(form, SyncButton, idle);
-        ShowObject(form, DetailsButton, idle && app->report[0]);
+        ShowObject(form, DetailsButton, idle && app->report[0] && !app->autoSyncPaused);
+        ShowObject(form, ResumeAutoButton, idle && app->autoSyncPaused);
     }
     ShowObject(form, StopButton, !idle);
     if (locked) WinScreenUnlock();
 }
 
-static void RecordFolderResult(App *app)
+static void RecordFolderResult(App *app, Boolean partial)
 {
     Copy(app->folderStatus[app->activeFolder], app->status,
          sizeof(app->folderStatus[app->activeFolder]));
     Copy(app->folderReport[app->activeFolder], app->report,
          sizeof(app->folderReport[app->activeFolder]));
-    if (app->completed) ++app->batchDone;
-    else ++app->batchFailed;
+    if (!app->completed) ++app->batchFailed;
+    else if (partial) ++app->batchPartial;
+    else {
+        ++app->batchDone;
+        app->prefs.folderOptions[app->activeFolder].lastSuccess = TimGetSeconds();
+        SavePrefs(app);
+    }
 }
 
 static void FinishBatch(App *app)
@@ -868,11 +944,17 @@ static void FinishBatch(App *app)
     if (app->stopped) {
         StrPrintF(status, "Sync stopped.\n%u of %u folders finished", app->batchDone, app->endFolder);
     } else if (app->foldersFinished) {
-        StrPrintF(status, "Sync All finished.\n%u finished, %u failed", app->batchDone, app->batchFailed);
+        if (app->batchPartial)
+            StrPrintF(status, "%s finished.\n%u OK, %u partial, %u failed",
+                app->autoSync ? "Auto sync" : "Sync All", app->batchDone,
+                app->batchPartial, app->batchFailed);
+        else
+            StrPrintF(status, "%s finished.\n%u finished, %u failed",
+                app->autoSync ? "Auto sync" : "Sync All", app->batchDone, app->batchFailed);
     } else {
         StrPrintF(status, "Sync All interrupted.\n%u finished, %u failed", app->batchDone, app->batchFailed);
     }
-    app->completed = app->foldersFinished && !app->batchFailed && !app->stopped;
+    app->completed = app->foldersFinished && !app->batchFailed && !app->batchPartial && !app->stopped;
     app->report[0] = 0;
     SetStatus(app, status);
     app->batch = false;
@@ -907,6 +989,8 @@ static void StartPeerGroup(App *app)
                 app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
         }
         if (app->job) {
+            if (app->presencePeer == app->activePeer + 1 && app->groupEnd == app->endFolder)
+                sync_keep_open(app->job, ++app->indexGeneration);
             app->notedPeerConnection = false;
             SetStatus(app, "Connecting...");
             return;
@@ -916,14 +1000,14 @@ static void StartPeerGroup(App *app)
         SetStatus(app, message);
         while (app->nextFolder < app->groupEnd) {
             app->activeFolder = app->order[app->nextFolder++];
-            RecordFolderResult(app);
+            RecordFolderResult(app, false);
         }
     }
     app->foldersFinished = true;
     FinishBatch(app);
 }
 
-static void BeginSync(App *app, Int16 folder)
+static void BeginSync(App *app, Int16 folder, Boolean automatic)
 {
     if (app->job) return;
     app->completed = false;
@@ -936,10 +1020,17 @@ static void BeginSync(App *app, Int16 folder)
     }
     ClosePresence(app);
     RetryPresence(app);
-    app->batch = folder < 0 && app->prefs.count > 1;
     app->stopped = app->foldersFinished = false;
     app->batchDone = app->batchFailed = app->nextFolder = app->endFolder = 0;
-    if (folder >= 0) {
+    app->batchPartial = 0;
+    app->autoSync = automatic;
+    if (automatic) {
+        UInt16 source = app->presencePeer - 1;
+        for (UInt16 i = 0; i < app->prefs.count; ++i)
+            if (app->prefs.folders[i].peer == source && app->prefs.folders[i].saved.bound &&
+                !app->prefs.folderOptions[i].manualOnly)
+                app->order[app->endFolder++] = i;
+    } else if (folder >= 0) {
         app->order[app->endFolder++] = folder;
     } else {
         for (UInt16 peer = 0; peer <= app->prefs.peerCount; ++peer)
@@ -949,7 +1040,79 @@ static void BeginSync(App *app, Int16 folder)
                     app->order[app->endFolder++] = i;
             }
     }
+    app->batch = app->endFolder > 1;
     StartPeerGroup(app);
+    if (!app->job) app->autoSync = false;
+}
+
+static void StepAutoSync(App *app)
+{
+    if (app->job || !app->presencePeer || app->autoSyncPaused ||
+        !app->presenceConnected || sync_serving(app->presence) || FrmGetActiveFormID() != MainForm ||
+        WinGetActiveWindow() != FrmGetWindowHandle(FrmGetActiveForm())) return;
+    UInt32 now = TimGetSeconds();
+    if (app->autoSyncWait && now >= app->autoSyncSince &&
+        now - app->autoSyncSince < AUTO_SYNC_INTERVAL) return;
+    UInt16 source = app->presencePeer - 1;
+    for (UInt16 i = 0; i < app->prefs.count; ++i) {
+        if (app->prefs.folders[i].peer != source || !app->prefs.folders[i].saved.bound ||
+            app->prefs.folderOptions[i].manualOnly)
+            continue;
+        app->autoSyncWait = true;
+        app->autoSyncSince = now;
+        UInt16 card;
+        if (!storage_list_cards(&card, 1)) return;
+        BeginSync(app, noListSelection, true);
+        UpdateControls(app);
+        return;
+    }
+}
+
+static void RemoveFolder(App *app, UInt16 index)
+{
+    ClosePresence(app);
+    UInt16 count = --app->prefs.count - index;
+    MemMove(&app->prefs.folders[index], &app->prefs.folders[index + 1],
+            count * sizeof(FolderPrefs));
+    MemMove(&app->prefs.folderOptions[index], &app->prefs.folderOptions[index + 1],
+            count * sizeof(FolderOptions));
+    MemMove(&app->folderStatus[index], &app->folderStatus[index + 1],
+            count * sizeof(app->folderStatus[0]));
+    MemMove(&app->folderReport[index], &app->folderReport[index + 1],
+            count * sizeof(app->folderReport[0]));
+    app->selectedFolder = app->prefs.count ? 0 : noListSelection;
+    app->activeFolder = 0;
+}
+
+static void ForgetPeer(App *app, UInt16 index)
+{
+    ClosePresence(app);
+    RetryPresence(app);
+    if (app->presencePeer == index + 1) {
+        app->presencePeer = 0;
+        app->autoSyncPaused = false;
+    } else if (app->presencePeer > index + 1) {
+        --app->presencePeer;
+    }
+    PrefSetAppPreferences(APP_CREATOR, PRESENCE_PREF, PRESENCE_PREF_VERSION,
+        &app->presencePeer, sizeof(app->presencePeer), true);
+    for (UInt16 i = app->prefs.count; i > 0;) {
+        FolderPrefs *folder = &app->prefs.folders[--i];
+        if (folder->peer == index) RemoveFolder(app, i);
+        else if (folder->peer != NO_PEER && folder->peer > index) --folder->peer;
+    }
+    UInt16 count = --app->prefs.peerCount - index;
+    MemMove(&app->prefs.peers[index], &app->prefs.peers[index + 1],
+            count * sizeof(PairedPeer));
+    MemMove(&app->peerNames[index], &app->peerNames[index + 1],
+            count * sizeof(app->peerNames[0]));
+    MemMove(&app->peerLastConnected[index], &app->peerLastConnected[index + 1],
+            count * sizeof(app->peerLastConnected[0]));
+    app->peerNames[app->prefs.peerCount][0] = 0;
+    app->peerLastConnected[app->prefs.peerCount] = 0;
+    app->selectedPeer = app->prefs.peerCount ? 0 : noListSelection;
+    SavePrefs(app);
+    app->redraw = true;
 }
 
 static Boolean MainEvent(App *app, EventPtr event)
@@ -978,6 +1141,7 @@ static Boolean MainEvent(App *app, EventPtr event)
         if (event->data.lstSelect.listID == PairedList) {
             app->selectedPeer = event->data.lstSelect.selection;
             ShowObject(FrmGetActiveForm(), EditPeerButton, !app->job && app->selectedPeer >= 0);
+            ShowObject(FrmGetActiveForm(), ForgetPeerButton, !app->job && app->selectedPeer >= 0);
             CtlSetValue(Object(StayConnectedCheckbox), SelectedPresence(app));
             ShowObject(FrmGetActiveForm(), StayConnectedCheckbox,
                 !app->job && app->selectedPeer >= 0);
@@ -992,12 +1156,24 @@ static Boolean MainEvent(App *app, EventPtr event)
         return true;
     case ctlSelectEvent:
         switch (event->data.ctlSelect.controlID) {
+        case ResumeAutoButton:
+            app->autoSyncPaused = app->autoSyncWait = false;
+            SetStatus(app, "Automatic sync enabled.");
+            UpdateControls(app);
+            return true;
+        case ForgetPeerButton:
+            if (!app->job && app->selectedPeer >= 0 && FrmAlert(ForgetPeerAlert) == 0) {
+                ForgetPeer(app, app->selectedPeer);
+                UpdateControls(app);
+            }
+            return true;
         case StayConnectedCheckbox:
             if (!app->job && app->selectedPeer >= 0) {
                 ClosePresence(app);
                 RetryPresence(app);
                 app->presencePeer = CtlGetValue(Object(StayConnectedCheckbox)) ?
                     app->selectedPeer + 1 : 0;
+                app->autoSyncPaused = app->autoSyncWait = false;
                 PrefSetAppPreferences(APP_CREATOR, PRESENCE_PREF, PRESENCE_PREF_VERSION,
                     &app->presencePeer, sizeof(app->presencePeer), true);
             }
@@ -1015,7 +1191,7 @@ static Boolean MainEvent(App *app, EventPtr event)
             if (event->data.ctlSelect.controlID == SyncFolderButton && app->selectedFolder < 0)
                 return true;
             BeginSync(app, event->data.ctlSelect.controlID == SyncFolderButton ?
-                app->selectedFolder : noListSelection);
+                app->selectedFolder : noListSelection, false);
             app->tab = SyncTab;
             FrmSetControlGroupSelection(FrmGetActiveForm(), 1, SyncTab);
             UpdateControls(app);
@@ -1030,6 +1206,7 @@ static Boolean MainEvent(App *app, EventPtr event)
             FrmGotoForm(SettingsForm);
             return true;
         case AddFolderButton:
+            ClosePresence(app);
             if (app->prefs.count >= SYNC_MAX_FOLDERS) {
                 ShowNotice("This Palm can configure up to eight folders.");
                 return true;
@@ -1041,6 +1218,7 @@ static Boolean MainEvent(App *app, EventPtr event)
             return true;
         case EditFolderButton:
             if (app->selectedFolder < 0) return true;
+            ClosePresence(app);
             app->editingFolder = app->selectedFolder;
             app->chosenPeer = app->prefs.folders[app->editingFolder].peer;
             app->chosenCard = vfsInvalidVolRef;
@@ -1049,17 +1227,22 @@ static Boolean MainEvent(App *app, EventPtr event)
         case StopButton:
             if (app->job) {
                 app->stopped = true;
+                if (app->autoSync) {
+                    app->autoSyncPaused = true;
+                    SetStatus(app, "Automatic sync paused.");
+                }
                 sync_stop(app->job);
             }
             return true;
-        case FolderDetailsButton: {
+        case FolderDetailsButton:
             if (app->selectedFolder < 0) return true;
-            const Char *report = app->folderReport[app->selectedFolder];
-            FrmCustomAlert(ReportAlert, *report ? report : app->folderStatus[app->selectedFolder], "", "");
+            app->shownReport = app->folderReport[app->selectedFolder];
+            if (!*app->shownReport) app->shownReport = app->folderStatus[app->selectedFolder];
+            FrmPopupForm(ReportForm);
             return true;
-        }
         case DetailsButton:
-            if (app->report[0]) FrmCustomAlert(ReportAlert, app->report, "", "");
+            app->shownReport = app->report;
+            FrmPopupForm(ReportForm);
             return true;
         }
         break;
@@ -1075,9 +1258,11 @@ static void ShowIdentityQr(App *app)
     Char id[DEVICE_ID_TEXT_SIZE];
     UInt8 scratch[qrcodegen_BUFFER_LEN_FOR_VERSION(DEVICE_QR_VERSION)];
     device_id_format(app->identity.fingerprint, id);
-    if (!qrcodegen_encodeText(id, scratch, app->deviceQr, qrcodegen_Ecc_MEDIUM,
-                              qrcodegen_VERSION_MIN, DEVICE_QR_VERSION,
-                              qrcodegen_Mask_AUTO, false)) {
+    UInt8 segmentData[DEVICE_ID_TEXT_SIZE];
+    struct qrcodegen_Segment segment = qrcodegen_makeAlphanumeric(id, segmentData);
+    if (!qrcodegen_encodeSegmentsAdvanced(&segment, 1, qrcodegen_Ecc_MEDIUM,
+            qrcodegen_VERSION_MIN, DEVICE_QR_VERSION, qrcodegen_Mask_AUTO, false,
+            scratch, app->deviceQr)) {
         ShowNotice("Could not generate the Device ID QR code.");
         return;
     }
@@ -1539,6 +1724,10 @@ static Boolean FolderEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
     case frmOpenEvent:
+        CtlSetValue(Object(FolderAutoCheckbox), app->editingFolder < 0 ||
+            !app->prefs.folderOptions[app->editingFolder].manualOnly);
+        ShowObject(FrmGetActiveForm(), RemoveFolderButton, app->editingFolder >= 0);
+        ShowObject(FrmGetActiveForm(), BrowseOffersButton, app->editingFolder < 0);
         if (app->editingFolder >= 0) {
             FieldType *field = Object(FolderField);
             FieldAttrType attributes;
@@ -1554,6 +1743,10 @@ static Boolean FolderEvent(App *app, EventPtr event)
         FrmDrawForm(FrmGetActiveForm());
         return true;
     case frmUpdateEvent:
+        if (app->offeredFolder[0]) {
+            SetField(FolderField, app->offeredFolder);
+            app->offeredFolder[0] = 0;
+        }
         ShowCards(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
@@ -1575,6 +1768,20 @@ static Boolean FolderEvent(App *app, EventPtr event)
         return true;
     }
     case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == BrowseOffersButton) {
+            if (app->chosenPeer < 0) ShowNotice("Choose a source device first.");
+            else if (EnsureIdentity(app)) FrmPopupForm(OffersForm);
+            return true;
+        }
+        if (event->data.ctlSelect.controlID == RemoveFolderButton &&
+            app->editingFolder >= 0) {
+            if (FrmAlert(RemoveFolderAlert) == 0) {
+                RemoveFolder(app, app->editingFolder);
+                SavePrefs(app);
+                FrmGotoForm(MainForm);
+            }
+            return true;
+        }
         if (event->data.ctlSelect.controlID == FolderCancelButton ||
             (event->data.ctlSelect.controlID == FolderSaveButton && SaveFolder(app))) {
             FrmGotoForm(MainForm);
@@ -1583,6 +1790,81 @@ static Boolean FolderEvent(App *app, EventPtr event)
         break;
     default:
         break;
+    }
+    return false;
+}
+
+static void StepOffers(App *app)
+{
+    if (!app->offersJob) return;
+    Boolean running = sync_step(app->offersJob);
+    if (running && !sync_peer_connected(app->offersJob)) return;
+    UInt16 count = running ? sync_offered_folders(app->offersJob, app->offers) : 0;
+    Char status[152];
+    if (!running) sync_status(app->offersJob, status);
+    sync_free(app->offersJob);
+    app->offersJob = NULL;
+    FrmDrawForm(FrmGetActiveForm());
+    if (!count) {
+        TextLine(running ? "No supported folders offered." : status, 5, 39, 150, stdFont);
+        return;
+    }
+    for (UInt16 i = 0; i < count; ++i) app->offerChoices[i] = app->offers[i];
+    LstSetListChoices(Object(OffersList), app->offerChoices, count);
+    ShowObject(FrmGetActiveForm(), OffersList, true);
+}
+
+static Boolean OffersEvent(App *app, EventPtr event)
+{
+    switch (event->eType) {
+    case frmOpenEvent: {
+        FrmDrawForm(FrmGetActiveForm());
+        ClosePresence(app);
+        const Char *error = LoadPeer(app, app->chosenPeer, &app->offersSettings);
+        if (!error)
+            app->offersJob = sync_presence_start(&app->offersSettings, &app->identity, &error);
+        TextLine(error ? error : "Looking for shared folders...", 5, 39, 150, stdFont);
+        return true;
+    }
+    case lstSelectEvent:
+        if (event->data.lstSelect.listID != OffersList || event->data.lstSelect.selection < 0)
+            return false;
+        StrCopy(app->offeredFolder, app->offers[event->data.lstSelect.selection]);
+        break;
+    case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID != OffersBackButton) return false;
+        if (app->offersJob) sync_free(app->offersJob);
+        app->offersJob = NULL;
+        break;
+    default:
+        return false;
+    }
+    FrmReturnToForm(FolderForm);
+    FrmUpdateForm(FolderForm, frmRedrawUpdateCode);
+    return true;
+}
+
+static Boolean ReportEvent(App *app, const EventType *event)
+{
+    FieldType *field = Object(ReportField);
+    if (event->eType == frmOpenEvent) {
+        FldSetTextPtr(field, app->shownReport);
+        FldRecalculateField(field, false);
+        FrmDrawForm(FrmGetActiveForm());
+        return true;
+    }
+    if (event->eType != ctlSelectEvent) return false;
+    switch (event->data.ctlSelect.controlID) {
+    case ReportDoneButton:
+        FldSetTextPtr(field, NULL);
+        FrmReturnToForm(MainForm);
+        return true;
+    case ReportUpButton:
+        FldScrollField(field, 8, winUp);
+        return true;
+    case ReportDownButton:
+        FldScrollField(field, 8, winDown);
+        return true;
     }
     return false;
 }
@@ -1598,6 +1880,8 @@ static Boolean FormEvent(EventPtr event)
     case DiscoveryForm: return DiscoveryEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
+    case OffersForm: return OffersEvent(app, event);
+    case ReportForm: return ReportEvent(app, event);
     default: return MainEvent(app, event);
     }
 }
@@ -1608,13 +1892,24 @@ static Err CardNotify(SysNotifyParamType *event)
     if (event->notifyType == sysNotifyVolumeUnmountedEvent) {
         UInt16 volume = (UInt16)(UInt32)event->notifyDetailsP;
         if (app->job) sync_card_removed(app->job, volume);
+        if (app->presence) sync_card_removed(app->presence, volume);
+        app->autoSyncWait = false;
         if (app->chosenCard == volume) app->chosenCard = vfsInvalidVolRef;
+    } else if (event->notifyType == sysNotifyVolumeMountedEvent && !app->job) {
+        app->autoSyncWait = false;
     }
     EventType update;
     MemSet(&update, sizeof(update), 0);
     update.eType = frmUpdateEvent;
     update.data.frmUpdate.formID = FrmGetActiveFormID();
     EvtAddEventToQueue(&update);
+    return errNone;
+}
+
+static Err WakeNotify(SysNotifyParamType *event)
+{
+    App *app = event->userDataP;
+    app->wokeUp = true;
     return errNone;
 }
 
@@ -1631,12 +1926,20 @@ static void EventLoop(App *app)
             (app->presence || FrmGetActiveFormID() == MainForm))
             timeout = app->presence ? sync_event_timeout(app->presence) : SysTicksPerSecond() / 2;
         if (app->discoveryListening) timeout = 5;
+        if (app->offersJob) timeout = sync_event_timeout(app->offersJob);
         if (app->stylusDown && app->stylusPoll) timeout = 1;
         EvtGetEvent(&event, timeout);
 #ifdef PALMSYNCTHING_BENCHMARK
         if (app->job) sync_benchmark_event_wait(app->job, TimGetTicks() - waitStarted);
 #endif
         if (event.eType == appStopEvent) break;
+        if (app->wokeUp) {
+            app->wokeUp = false;
+            if (app->job) sync_stop(app->job);
+            ClosePresence(app);
+            RetryPresence(app);
+            app->autoSyncWait = false;
+        }
         if (CaptureStylus(app, &event)) continue;
         if (!SysHandleEvent(&event) && !MenuHandleEvent(0, &event, &error)) {
             if (event.eType == frmLoadEvent) {
@@ -1651,6 +1954,8 @@ static void EventLoop(App *app)
         }
         if (app->discoveryListening && FrmGetActiveFormID() == DiscoveryForm)
             StepDiscovery(app);
+        if (app->offersJob && FrmGetActiveFormID() == OffersForm)
+            StepOffers(app);
         if (app->job) {
             Char status[152];
             EvtResetAutoOffTimer();
@@ -1672,7 +1977,8 @@ static void EventLoop(App *app)
                 Copy(app->lastFile, progress.lastDownloaded, sizeof(app->lastFile));
                 app->completed = progress.completed;
                 if (!sync_report(app->job, app->report)) app->report[0] = 0;
-                RecordFolderResult(app);
+                RecordFolderResult(app, progress.partial);
+                if (progress.partial) app->completed = false;
                 ++app->nextFolder;
                 if (running) {
                     sync_next_folder(app->job);
@@ -1681,6 +1987,16 @@ static void EventLoop(App *app)
                         app->completed = false;
                         app->lastFile[0] = 0;
                         SetStatus(app, "Opening shared folder...");
+                    } else if (app->presencePeer == app->activePeer + 1 &&
+                               app->nextFolder == app->endFolder) {
+                        app->presence = app->job;
+                        app->presenceConnected = true;
+                        app->job = NULL;
+                        app->foldersFinished = true;
+                        FinishBatch(app);
+                        if (app->autoSyncWait) app->autoSyncSince = TimGetSeconds();
+                        app->autoSync = false;
+                        if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                     }
                 }
                 app->redraw = true;
@@ -1703,12 +2019,18 @@ static void EventLoop(App *app)
                     app->foldersFinished = !app->stopped;
                     if (!app->batch) SetStatus(app, app->folderStatus[app->activeFolder]);
                     FinishBatch(app);
+                    if (app->autoSync && app->stopped)
+                        SetStatus(app, "Automatic sync paused.");
+                    if (app->autoSyncWait)
+                        app->autoSyncSince = TimGetSeconds();
+                    app->autoSync = false;
                 }
                 if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                 app->redraw = true;
             }
         }
         StepPresence(app, event.eType == nilEvent || event.eType == frmOpenEvent);
+        if (event.eType == nilEvent) StepAutoSync(app);
         if (app->redraw || (app->job &&
             TimGetTicks() - app->paintTick >= SysTicksPerSecond() / 6))
             DrawDashboard(app);
@@ -1750,20 +2072,24 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
 
     UInt16 cardNo;
     LocalID db;
-    Boolean unmount = false, mount = false;
+    Boolean unmount = false, mount = false, wake = false;
     if (SysCurAppDatabase(&cardNo, &db) == errNone) {
         unmount = SysNotifyRegister(cardNo, db, sysNotifyVolumeUnmountedEvent,
             CardNotify, sysNotifyNormalPriority, app) == errNone;
         mount = SysNotifyRegister(cardNo, db, sysNotifyVolumeMountedEvent,
             CardNotify, sysNotifyNormalPriority, app) == errNone;
+        wake = SysNotifyRegister(cardNo, db, sysNotifyLateWakeupEvent,
+            WakeNotify, sysNotifyNormalPriority, app) == errNone;
     }
     if (FtrSet(APP_CREATOR, APP_STATE, (UInt32)app) == errNone) {
-        SetStatus(app, app->prefs.count ? "Tap Sync All when ready." :
+        SetStatus(app, app->prefs.count ? (app->presencePeer ? "Auto sync is enabled." :
+            "Tap Sync All when ready.") :
             app->prefs.peerCount ? "Add a folder in the Folders tab." :
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
         if (app->job) sync_free(app->job);
+        if (app->offersJob) sync_free(app->offersJob);
         ClosePresence(app);
         StopDiscovery(app);
         ClearStylusSamples(app);
@@ -1773,6 +2099,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     }
     if (mount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeMountedEvent, sysNotifyNormalPriority);
     if (unmount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeUnmountedEvent, sysNotifyNormalPriority);
+    if (wake) SysNotifyUnregister(cardNo, db, sysNotifyLateWakeupEvent, sysNotifyNormalPriority);
     MemSet(&app->identity, sizeof(app->identity), 0);
     MemPtrFree(app);
     return errNone;

@@ -40,7 +40,7 @@ SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 ABI_FLAGS := -Wno-multichar -m68000 -mno-align-int -mpcrel -fpic \
 	-fshort-enums -mshort
 CFLAGS := $(ABI_FLAGS) -std=gnu17 -Os -Wall -Wextra -Wno-unused-parameter \
-	-Wno-old-style-declaration -MMD -MP -ffunction-sections -fdata-sections \
+	-Wno-old-style-declaration -fno-merge-constants -MMD -MP -ffunction-sections -fdata-sections \
 	-I$(ROOT)/resources -I$(PALM_TLS_ROOT)/library/include $(SDK_INCLUDES)
 ifeq ($(EMULATOR_TEST),1)
 CFLAGS += -DPALMSYNCTHING_EMULATOR_TEST
@@ -65,7 +65,7 @@ check-palm-tls:
 	@test "$$(git -C "$(PALM_TLS_ROOT)" rev-parse HEAD 2>/dev/null)" = "$(PALM_TLS_REV)" || { \
 		echo "Use PalmTLS revision $(PALM_TLS_REV) in PALM_TLS_ROOT ($(PALM_TLS_ROOT))."; exit 1; }
 
-$(BUILD_DIR)/%.o: src/%.c resources/resource.h | $(BUILD_DIR) check-palm-tls
+$(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@
 

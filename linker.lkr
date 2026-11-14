@@ -1,6 +1,6 @@
 MEMORY
 {
-    main  : ORIGIN = 0x10000000, LENGTH = 65000
+    main  : ORIGIN = 0x10000000, LENGTH = 65500
     trash : ORIGIN = 0x40000000, LENGTH = 64K
 }
 
@@ -17,21 +17,25 @@ SECTIONS
         /* Keep shared constants and runtime calls within PC-relative reach. */
         *startup.o(.text .text.*)
         *peer_address.o(.text .text.*)
+        *main.o(.rodata .rodata.*)
         *main.o(.text .text.*)
         *discovery.o(.text .text.*)
-        *sha256.o(.text .text.*)
-        *sha256_palm.o(.text .text.*)
         *device_id.o(.text .text.*)
-        *job.o(.text .text.*)
+        *job.o(.text.sync_free .text.sync_card_removed)
+        *storage.o(.text.storage_list_cards .text.storage_card_label .text.storage_destination_valid .text.storage_error_text .text.storage_bind)
+        *libgcc.a:_umodsi3.o(.text)
+        *job.o(.text.sync_keep_open .text.sync_start .text.sync_progress)
+        *sha256.o(.text .text.*)
+        *qrcodegen.o(.rodata .rodata.* .data.rel.ro .data.rel.ro.* .text .text.*)
+        *sha256_palm.o(.text .text.*)
         *libgcc.a:*(.text .text.*)
         *libc.a:*(.text .text.*)
-        *storage.o(.text.storage_list_cards .text.storage_card_label)
+        *storage.o(.text.storage_close .text.storage_open)
+        *job.o(.text .text.*)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *manifest.o(.text .text.*)
-        *qrcodegen.o(.text.qrcodegen_encodeText .text.qrcodegen_getSize .text.qrcodegen_getModule)
         *storage.o(.text .text.*)
-        *(EXCLUDE_FILE (*qrcodegen.o) .text EXCLUDE_FILE (*qrcodegen.o) .text.*)
-        *qrcodegen.o(.text .text.*)
+        *(.text .text.*)
     } > main
     .trash : { *(.init) *(.init.*) *(.fini) *(.fini.*) *(*.macsbug) } > trash
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.data .data.*) *(.bss*) *(COMMON) }

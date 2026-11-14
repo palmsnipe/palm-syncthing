@@ -1,10 +1,17 @@
 #include "manifest.h"
 #include <stdint.h>
+#include <stddef.h>
 
-/* Offsets are transient and bounded to the signed VFS seek range. Zero is
- * reserved as the null link between entries in a hash bucket. */
-#define START_OFFSET 4UL
+/* Offsets stay within the signed VFS seek range. A checkpoint excludes
+ * bytes appended by an interrupted run. */
+#define START_OFFSET ((UInt32)(2 * sizeof(ManifestCheckpoint)))
 #define MAX_OFFSET 0x7fffffffUL
+
+typedef struct {
+    UInt32 format, end;
+    uint64_t indexId, sequence;
+    UInt32 checksum;
+} ManifestCheckpoint;
 
 static Boolean SeekAt(FileRef file, UInt32 offset)
 {
@@ -60,12 +67,98 @@ static Boolean SamePath(const Char *a, const Char *b)
     return *a == *b;
 }
 
-void manifest_init(Manifest *manifest, FileRef file)
+static Boolean ReadEntry(FileRef file, UInt32 offset, ManifestEntry *entry)
+{
+    return ReadAt(file, offset, entry, sizeof(*entry)) &&
+        entry->checksum == Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0) &&
+        !entry->file.name[BEP_PATH_MAX];
+}
+
+static UInt32 HeaderChecksum(const ManifestCheckpoint *checkpoint)
+{
+    return Crc16CalcBlock(checkpoint, sizeof(*checkpoint) - sizeof(checkpoint->checksum), 0);
+}
+
+static Boolean ValidCheckpoint(const ManifestCheckpoint *checkpoint, UInt32 size,
+                               uint64_t indexId, uint64_t maxSequence)
+{
+    return checkpoint->format == 'PSI4' && checkpoint->checksum == HeaderChecksum(checkpoint) &&
+        checkpoint->indexId == indexId && checkpoint->sequence &&
+        checkpoint->sequence <= maxSequence && checkpoint->end >= START_OFFSET &&
+        checkpoint->end <= size && checkpoint->end <= MAX_OFFSET;
+}
+
+Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
+                      uint64_t *sequence, UInt32 *entries)
 {
     MemSet(manifest, sizeof(*manifest), 0);
     manifest->file = file;
     manifest->end = START_OFFSET;
     manifest->next = START_OFFSET;
+    ManifestCheckpoint checkpoint[2];
+    UInt32 size;
+    if (VFSFileSize(file, &size) != errNone) return false;
+    *sequence = 0;
+    *entries = 0;
+    if (indexId && size >= START_OFFSET && ReadAt(file, 0, checkpoint, sizeof(checkpoint))) {
+        Boolean first = ValidCheckpoint(&checkpoint[0], size, indexId, maxSequence);
+        Boolean second = ValidCheckpoint(&checkpoint[1], size, indexId, maxSequence);
+        const ManifestCheckpoint *saved = !second ||
+            (first && checkpoint[0].sequence >= checkpoint[1].sequence) ? &checkpoint[0] : &checkpoint[1];
+        manifest->checkpointSlot = saved == &checkpoint[0] ? 1 : 0;
+        if (!first && !second) goto reset;
+        ManifestEntry entry;
+        UInt32 offset = START_OFFSET;
+        uint64_t previous = 0;
+        while (offset < saved->end) {
+            if (saved->end - offset < sizeof(entry) ||
+                !ReadEntry(file, offset, &entry) || entry.file.sequence <= previous ||
+                entry.file.sequence > saved->sequence ||
+                entry.blocks > (saved->end - offset - sizeof(entry)) / sizeof(BepBlock))
+                break;
+            if (entry.file.name_valid) {
+                UInt16 bucket = Bucket(entry.file.name);
+                if (entry.older != manifest->buckets[bucket]) break;
+                manifest->buckets[bucket] = offset;
+            }
+            previous = entry.file.sequence;
+            offset += sizeof(entry) + entry.blocks * sizeof(BepBlock);
+            ++*entries;
+        }
+        if (offset == saved->end && previous == saved->sequence) {
+            manifest->end = offset;
+            *sequence = saved->sequence;
+            return size == offset || VFSFileResize(file, offset) == errNone;
+        }
+        MemSet(manifest->buckets, sizeof(manifest->buckets), 0);
+        *entries = 0;
+    }
+reset:
+    if (VFSFileResize(file, 0) != errNone) return false;
+    manifest->checkpointSlot = 0;
+    MemSet(checkpoint, sizeof(checkpoint), 0);
+    return WriteAt(manifest, 0, checkpoint, sizeof(checkpoint));
+}
+
+Boolean manifest_checkpoint(Manifest *manifest, uint64_t indexId, uint64_t sequence)
+{
+    ManifestCheckpoint checkpoint;
+    MemSet(&checkpoint, sizeof(checkpoint), 0);
+    checkpoint.format = 'PSI4';
+    checkpoint.end = manifest->end;
+    checkpoint.indexId = indexId;
+    checkpoint.sequence = sequence;
+    checkpoint.checksum = HeaderChecksum(&checkpoint);
+    if (!WriteAt(manifest, manifest->checkpointSlot * sizeof(checkpoint), &checkpoint,
+            sizeof(checkpoint))) return false;
+    manifest->checkpointSlot ^= 1;
+    return true;
+}
+
+void manifest_discard_checkpoint(Manifest *manifest)
+{
+    (void)manifest_checkpoint(manifest, 0, 0);
+    (void)manifest_checkpoint(manifest, 0, 0);
 }
 
 Boolean manifest_begin_file(Manifest *manifest)
@@ -80,11 +173,7 @@ Boolean manifest_begin_file(Manifest *manifest)
     manifest->finalSize = 0;
     sha256_init(&manifest->version);
 
-    /* Seeking past EOF is not supported by VFS. Reserve the null offset on
-     * the first append, then reserve the fixed header before streaming. */
-    if (manifest->begin == START_OFFSET &&
-        !WriteAt(manifest, 0, &empty, START_OFFSET))
-        return false;
+    /* Reserve the fixed entry header before streaming blocks. */
     if (!WriteAt(manifest, manifest->end, &empty, sizeof(empty))) return false;
     manifest->end += sizeof(empty);
     return true;
@@ -126,6 +215,7 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
     sha256_final(&manifest->version, entry.version);
     UInt16 bucket = Bucket(file->name);
     if (file->name_valid) entry.older = manifest->buckets[bucket];
+    entry.checksum = Crc16CalcBlock(&entry, offsetof(ManifestEntry, checksum), 0);
     if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
     if (file->name_valid) manifest->buckets[bucket] = manifest->begin;
     return true;
@@ -137,7 +227,7 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
     manifest->current = manifest->next;
     if (manifest->current >= manifest->end ||
         manifest->end - manifest->current < sizeof(*entry) ||
-        !ReadAt(manifest->file, manifest->current, entry, sizeof(*entry)) ||
+        !ReadEntry(manifest->file, manifest->current, entry) ||
         entry->blocks > (manifest->end - manifest->current - sizeof(*entry)) / sizeof(BepBlock))
         return manifestIo;
 
@@ -147,7 +237,7 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
     ManifestEntry probe;
     UInt32 link = manifest->buckets[Bucket(entry->file.name)];
     while (link) {
-        if (link >= manifest->end || !ReadAt(manifest->file, link, &probe, sizeof(probe)) ||
+        if (link >= manifest->end || !ReadEntry(manifest->file, link, &probe) ||
             (probe.older && probe.older >= link))
             return manifestIo;
         if (link != manifest->current && SamePath(entry->file.name, probe.file.name)) {
@@ -166,4 +256,37 @@ Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
 {
     return ReadAt(manifest->file, manifest->current + sizeof(ManifestEntry) +
         index * sizeof(*block), block, sizeof(*block));
+}
+
+Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry)
+{
+    UInt32 offset = manifest->buckets[Bucket(path)];
+    Boolean found = false;
+    while (offset) {
+        ManifestEntry candidate;
+        if (offset >= manifest->end || manifest->end - offset < sizeof(candidate) ||
+            !ReadEntry(manifest->file, offset, &candidate) ||
+            candidate.older >= offset ||
+            candidate.blocks > (manifest->end - offset - sizeof(candidate)) / sizeof(BepBlock))
+            return false;
+        if (SamePath(candidate.file.name, path)) {
+            if (StrCompare(candidate.file.name, path) == 0) {
+                if (!found) {
+                    found = true;
+                    manifest->current = offset;
+                    *entry = candidate;
+                }
+            } else if (!candidate.file.deleted && !candidate.file.invalid) {
+                return false;
+            }
+        }
+        offset = candidate.older;
+    }
+    return found;
+}
+
+Boolean manifest_advertise(Manifest *manifest, uint64_t indexId)
+{
+    return WriteAt(manifest, manifest->current + offsetof(ManifestEntry, advertised),
+        &indexId, sizeof(indexId));
 }

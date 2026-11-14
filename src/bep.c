@@ -15,7 +15,7 @@ enum { S_HELLO, S_HEADER, S_CLUSTER, S_FOLDER, S_DEVICE, S_INDEX,
        S_FILE, S_BLOCK, S_RESPONSE, S_REQUEST, S_PING, S_CLOSE, S_PROGRESS };
 enum { KEY, VALUE, LENGTH, BYTES };
 enum { SKIP, HELLO_NAME, FOLDER_ID, DEVICE_ID, INDEX_FOLDER, FILE_NAME, BLOCK_HASH,
-       RESPONSE_DATA, CLOSE_REASON };
+       RESPONSE_DATA, CLOSE_REASON, REQUEST_FOLDER, REQUEST_NAME, REQUEST_HASH, FILE_VERSION };
 
 static BepStatus fail(BepParser *p, BepStatus status)
 {
@@ -262,6 +262,9 @@ static BepStatus read_number(BepParser *p, uint64_t value)
         switch (field) {
         case 2: p->message.index.file.type = (uint32_t)value; break;
         case 3: p->message.index.file.size = value; break;
+        case 5: p->message.index.file.modified_s = value; break;
+        case 11: p->message.index.file.modified_ns = (uint32_t)value; break;
+        case 12: p->message.index.file.modified_by = value; break;
         case 6: p->message.index.file.deleted = value != 0; break;
         case 7: p->message.index.file.invalid = value != 0; break;
         case 10: p->message.index.file.sequence = value; break;
@@ -286,10 +289,15 @@ static BepStatus read_number(BepParser *p, uint64_t value)
             p->message.response.code = (uint32_t)value;
         break;
     case S_REQUEST:
-        if (field == 1) {
-            if (value > INT32_MAX)
-                return fail(p, BEP_BAD_MESSAGE);
-            p->message.request.id = (uint32_t)value;
+        if ((field == 4 && value > INT64_MAX) ||
+            ((field == 1 || field == 5 || field == 9) && value > INT32_MAX))
+            return fail(p, BEP_BAD_MESSAGE);
+        switch (field) {
+        case 1: p->message.request.id = (uint32_t)value; break;
+        case 4: p->message.request.offset = value; break;
+        case 5: p->message.request.size = (uint32_t)value; break;
+        case 7: p->message.request.from_temporary = value != 0; break;
+        case 9: p->message.request.block_no = (uint32_t)value; break;
         }
         break;
     }
@@ -379,7 +387,10 @@ static BepStatus read_length(BepParser *p, uint64_t value)
             kind = string_kind(p->message.index.file.name,
                                &p->message.index.file.name_valid, length,
                                BEP_PATH_MAX, FILE_NAME);
-        else if (p->field == 16) {
+        else if (p->field == 9) {
+            p->message.index.file.version_len = length <= BEP_VERSION_MAX ? (uint8_t)length : 0;
+            if (p->message.index.file.version_len) kind = FILE_VERSION;
+        } else if (p->field == 16) {
             memset(&p->message.index.block, 0, sizeof(BepBlock));
             return push(p, S_BLOCK, length);
         } else if (p->field == 19) {
@@ -400,6 +411,18 @@ static BepStatus read_length(BepParser *p, uint64_t value)
             p->response_seen = 1;
             p->message.response.data_size = length;
             kind = RESPONSE_DATA;
+        }
+        break;
+    case S_REQUEST:
+        if (p->field == 2)
+            kind = string_kind(p->message.request.folder, &p->message.request.folder_valid,
+                               length, BEP_FOLDER_MAX, REQUEST_FOLDER);
+        else if (p->field == 3)
+            kind = string_kind(p->message.request.name, &p->message.request.name_valid,
+                               length, BEP_PATH_MAX, REQUEST_NAME);
+        else if (p->field == 6) {
+            p->message.request.hash_valid = length == BEP_HASH_SIZE;
+            if (p->message.request.hash_valid) kind = REQUEST_HASH;
         }
         break;
     case S_CLOSE:
@@ -442,9 +465,8 @@ static uint8_t expected_wire(uint8_t kind, uint32_t field)
         if (field <= 4) return 0;
         break;
     case S_FILE:
-        if (field == 1 || field == 16 || field == 19) return 2;
-        if (field == 2 || field == 3 || field == 6 || field == 7 ||
-            field == 10 || field == 13) return 0;
+        if (field == 1 || field == 9 || field == 16 || field == 19) return 2;
+        if ((field >= 2 && field <= 8) || (field >= 10 && field <= 13)) return 0;
         break;
     case S_BLOCK:
         if (field <= 2) return 0;
@@ -455,7 +477,8 @@ static uint8_t expected_wire(uint8_t kind, uint32_t field)
         if (field == 2) return 2;
         break;
     case S_REQUEST:
-        if (field == 1) return 0;
+        if (field == 2 || field == 3 || field == 6) return 2;
+        if (field == 1 || field == 4 || field == 5 || field == 7 || field == 9) return 0;
         break;
     case S_CLOSE:
         if (field == 1) return 2;
@@ -551,6 +574,9 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
         copy_string(p->message.index.file.name, &p->message.index.file.name_valid,
                     offset, input, length);
         break;
+    case FILE_VERSION:
+        memcpy(p->message.index.file.version + offset, input, length);
+        break;
     case BLOCK_HASH:
         memcpy(p->message.index.block.hash + offset, input, length);
         break;
@@ -558,6 +584,17 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
         return emit(p, BEP_RESPONSE_DATA, input, length);
     case CLOSE_REASON:
         copy_string(p->message.close.reason, 0, offset, input, length);
+        break;
+    case REQUEST_FOLDER:
+        copy_string(p->message.request.folder, &p->message.request.folder_valid,
+                    offset, input, length);
+        break;
+    case REQUEST_NAME:
+        copy_string(p->message.request.name, &p->message.request.name_valid,
+                    offset, input, length);
+        break;
+    case REQUEST_HASH:
+        memcpy(p->message.request.hash + offset, input, length);
         break;
     }
     return BEP_OK;
@@ -656,7 +693,7 @@ static void put_number(Writer *w, uint16_t field, uint64_t value)
     put_varint(w, value);
 }
 
-static void put_length(Writer *w, uint16_t field, uint16_t length)
+static void put_length(Writer *w, uint16_t field, uint32_t length)
 {
     put_varint(w, ((uint64_t)field << 3) | 2);
     put_varint(w, length);
@@ -686,19 +723,22 @@ static Writer begin_frame(void *output, uint16_t capacity, uint8_t type)
     return w;
 }
 
+static uint16_t end_frame_with_tail(Writer *w, uint32_t tail)
+{
+    if (w->failed) return 0;
+    uint8_t *length = w->output + 2 + w->output[1];
+    uint32_t body = w->used - (length - w->output) - 4 + tail;
+    if (body > BEP_FRAME_MAX) return 0;
+    length[0] = (uint8_t)(body >> 24);
+    length[1] = (uint8_t)(body >> 16);
+    length[2] = (uint8_t)(body >> 8);
+    length[3] = (uint8_t)body;
+    return w->used;
+}
+
 static uint16_t end_frame(Writer *w)
 {
-    uint16_t header_size;
-    uint16_t body_size;
-    uint8_t *length;
-    if (w->failed)
-        return 0;
-    header_size = (uint16_t)(6 + w->output[1]);
-    body_size = w->used - header_size;
-    length = w->output + header_size - 4;
-    length[2] = (uint8_t)(body_size >> 8);
-    length[3] = (uint8_t)body_size;
-    return w->used;
+    return end_frame_with_tail(w, 0);
 }
 
 uint16_t bep_encode_hello(void *output, uint16_t capacity, const char *device,
@@ -726,29 +766,52 @@ uint16_t bep_encode_hello(void *output, uint16_t capacity, const char *device,
     return w.used;
 }
 
-uint16_t bep_encode_cluster(void *output, uint16_t capacity, const char *folder,
-                            const uint8_t local_id[BEP_ID_SIZE],
-                            const uint8_t peer_id[BEP_ID_SIZE])
+uint16_t bep_encode_cluster_folders(void *output, uint16_t capacity, const BepClusterEntry *folders,
+                            uint16_t count, const uint8_t *local_id, const uint8_t *peer_id)
 {
     Writer w = begin_frame(output, capacity, MSG_CLUSTER);
-    if (!folder) return end_frame(&w);
-    uint16_t length = checked_length(folder, BEP_FOLDER_MAX);
-    if (!length || !local_id || !peer_id) return 0;
-
-    /* Both devices are advertised with COMPRESSION_NEVER, zero index ID
-     * and zero sequence so the peer sends its full index. */
-    enum { DEVICE_LENGTH = 2 + BEP_ID_SIZE + 2 };
-    const uint16_t folder_body = 2 + length + 2 + 2 * (3 + DEVICE_LENGTH);
-    put_length(&w, 1, folder_body);
-    put_data(&w, 1, folder, length);
-    put_number(&w, 3, 2); /* FOLDER_TYPE_RECEIVE_ONLY */
-    put_length(&w, 16, DEVICE_LENGTH);
-    put_data(&w, 1, local_id, BEP_ID_SIZE);
-    put_number(&w, 4, 1);
-    put_length(&w, 16, DEVICE_LENGTH);
-    put_data(&w, 1, peer_id, BEP_ID_SIZE);
-    put_number(&w, 4, 1);
+    for (uint16_t i = 0; i < count; ++i) {
+        const BepClusterEntry *folder = &folders[i];
+        uint16_t length = checked_length(folder->id, BEP_FOLDER_MAX);
+        if (!length) return 0;
+        enum { DEVICE_LENGTH = 2 + BEP_ID_SIZE + 2 };
+        uint8_t local[22], peer[22];
+        Writer l = {local, sizeof(local), 0, 0}, r = {peer, sizeof(peer), 0, 0};
+        if (folder->local_id) {
+            put_number(&l, 6, folder->local_sequence);
+            put_number(&l, 8, folder->local_id);
+        }
+        if (folder->peer_id && folder->peer_sequence) {
+            put_number(&r, 6, folder->peer_sequence);
+            put_number(&r, 8, folder->peer_id);
+        }
+        put_length(&w, 1, 2 + length + 2 + 2 * (3 + DEVICE_LENGTH) + l.used + r.used);
+        put_data(&w, 1, folder->id, length);
+        put_number(&w, 3, 2); /* FOLDER_TYPE_RECEIVE_ONLY */
+        put_length(&w, 16, DEVICE_LENGTH + l.used);
+        put_data(&w, 1, local_id, BEP_ID_SIZE);
+        put_number(&w, 4, 1);
+        put(&w, local, l.used);
+        put_length(&w, 16, DEVICE_LENGTH + r.used);
+        put_data(&w, 1, peer_id, BEP_ID_SIZE);
+        put_number(&w, 4, 1);
+        put(&w, peer, r.used);
+    }
     return end_frame(&w);
+}
+
+uint16_t bep_encode_cluster_delta(void *output, uint16_t capacity, const char *folder,
+                            const uint8_t local_id[BEP_ID_SIZE], const uint8_t peer_id[BEP_ID_SIZE],
+                            uint64_t index_id, uint64_t sequence)
+{
+    BepClusterEntry entry = {folder, 0, 0, index_id, sequence};
+    return bep_encode_cluster_folders(output, capacity, &entry, folder != 0, local_id, peer_id);
+}
+
+uint16_t bep_encode_cluster(void *output, uint16_t capacity, const char *folder,
+                           const uint8_t local_id[BEP_ID_SIZE], const uint8_t peer_id[BEP_ID_SIZE])
+{
+    return bep_encode_cluster_delta(output, capacity, folder, local_id, peer_id, 0, 0);
 }
 
 uint16_t bep_encode_empty_index(void *output, uint16_t capacity, const char *folder)
@@ -760,6 +823,48 @@ uint16_t bep_encode_empty_index(void *output, uint16_t capacity, const char *fol
     w = begin_frame(output, capacity, MSG_INDEX);
     put_data(&w, 1, folder, length);
     return end_frame(&w);
+}
+
+uint16_t bep_encode_index_block(void *output, uint16_t capacity, const BepBlock *block)
+{
+    uint8_t payload[BEP_INDEX_BLOCK_BYTES - 3];
+    Writer encoded = {payload, sizeof(payload), 0, 0};
+    put_number(&encoded, 1, block->offset);
+    put_number(&encoded, 2, block->size);
+    put_data(&encoded, 3, block->hash, BEP_HASH_SIZE);
+    Writer out = {output, capacity, 0, 0};
+    put_data(&out, 16, payload, encoded.used);
+    return encoded.failed || out.failed ? 0 : out.used;
+}
+
+uint16_t bep_encode_installed(void *output, uint16_t capacity, const char *folder,
+                              const BepFile *file, uint32_t block_bytes, uint32_t sequence)
+{
+    uint8_t metadata[384];
+    Writer meta = {metadata, sizeof(metadata), 0, 0};
+    uint16_t nameLen = checked_length(file->name, BEP_PATH_MAX);
+    uint16_t folderLen = checked_length(folder, BEP_FOLDER_MAX);
+    if (!folderLen || !nameLen || !sequence || !file->version_len ||
+        block_bytes > BEP_FRAME_MAX) return 0;
+    put_data(&meta, 1, file->name, nameLen);
+    put_number(&meta, 2, file->type);
+    put_number(&meta, 3, file->size);
+    put_number(&meta, 4, 0666);
+    put_number(&meta, 5, file->modified_s);
+    put_number(&meta, 8, 1);
+    put_data(&meta, 9, file->version, file->version_len);
+    put_number(&meta, 10, sequence);
+    put_number(&meta, 11, file->modified_ns);
+    put_number(&meta, 12, file->modified_by);
+    put_number(&meta, 13, file->block_size);
+    if (meta.failed) return 0;
+    Writer w = begin_frame(output, capacity, MSG_INDEX_UPDATE);
+    put_data(&w, 1, folder, folderLen);
+    put_number(&w, 3, sequence);
+    put_number(&w, 4, sequence - 1);
+    put_length(&w, 2, (uint32_t)meta.used + block_bytes);
+    put(&w, metadata, meta.used);
+    return end_frame_with_tail(&w, block_bytes);
 }
 
 uint16_t bep_encode_request(void *output, uint16_t capacity, uint32_t id,
@@ -782,6 +887,16 @@ uint16_t bep_encode_request(void *output, uint16_t capacity, uint32_t id,
     put_data(&w, 6, block->hash, BEP_HASH_SIZE);
     put_number(&w, 9, block_number);
     return end_frame(&w);
+}
+
+uint16_t bep_encode_response_header(void *output, uint16_t capacity, uint32_t id, uint32_t size)
+{
+    if (!size || size > BEP_BLOCK_MAX) return 0;
+    Writer w = begin_frame(output, capacity, MSG_RESPONSE);
+    put_number(&w, 1, id);
+    put_varint(&w, 18);
+    put_varint(&w, size);
+    return end_frame_with_tail(&w, size);
 }
 
 uint16_t bep_encode_error(void *output, uint16_t capacity,

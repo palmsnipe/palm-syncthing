@@ -19,6 +19,7 @@ BEGIN
     LIST "" ID FolderList AT (5 53 150 57) VISIBLEITEMS 5 NONUSABLE
     BUTTON "Add" ID AddPeerButton AT (5 36 35 14) NONUSABLE
     BUTTON "Edit" ID EditPeerButton AT (45 36 35 14) NONUSABLE
+    BUTTON "Forget" ID ForgetPeerButton AT (86 36 46 14) NONUSABLE
     LIST "" ID PairedList AT (5 53 132 72) VISIBLEITEMS 6 NONUSABLE
     CHECKBOX "Stay connected while open" ID StayConnectedCheckbox AT (5 142 150 14) NONUSABLE
     BUTTON "Sync All" ID SyncButton AT (5 142 58 14)
@@ -26,6 +27,7 @@ BEGIN
     BUTTON "Sync All" ID SyncAllButton AT (85 142 66 14) NONUSABLE
     BUTTON "Stop" ID StopButton AT (69 142 39 14) NONUSABLE
     BUTTON "Details" ID DetailsButton AT (69 142 46 14) NONUSABLE
+    BUTTON "Resume Auto" ID ResumeAutoButton AT (69 142 81 14) NONUSABLE
 END
 
 MENU ID MainMenu
@@ -97,6 +99,7 @@ FORM ID FolderForm AT (0 0 160 160)
 BEGIN
     TITLE "Shared Folder"
     LABEL "Folder ID" ID 1021 AT (5 19)
+    BUTTON "Browse" ID BrowseOffersButton AT (99 16 56 14)
     FIELD ID FolderField AT (5 32 150 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 64
     LABEL "SD destination directory" ID 1022 AT (5 54)
     LABEL "/" ID 1023 AT (5 69)
@@ -111,14 +114,41 @@ BEGIN
     POPUPLIST ID SourceTrigger SourceList
     BUTTON "Save" ID FolderSaveButton AT (5 142 42 14)
     BUTTON "Cancel" ID FolderCancelButton AT (53 142 48 14)
+    BUTTON "Remove" ID RemoveFolderButton AT (105 142 43 14) NONUSABLE
+    CHECKBOX "Auto sync" ID FolderAutoCheckbox AT (5 127 82 13)
     GRAFFITISTATEINDICATOR AT (146 144)
 END
 
-ALERT ID ReportAlert
+FORM ID OffersForm AT (0 0 160 160)
+BEGIN
+    TITLE "Shared folders"
+    LIST "" ID OffersList AT (5 34 150 88) VISIBLEITEMS 8 NONUSABLE
+    BUTTON "Back" ID OffersBackButton AT (5 142 45 14)
+END
+
+ALERT ID RemoveFolderAlert
+CONFIRMATION
+BEGIN
+    TITLE "Remove folder"
+    MESSAGE "Remove this folder from PalmSyncthing? Files stay on the SD card."
+    BUTTONS "Remove" "Cancel"
+END
+
+ALERT ID ForgetPeerAlert
+CONFIRMATION
+BEGIN
+    TITLE "Forget device"
+    MESSAGE "Forget this device and remove its folder settings? Files stay on the SD card."
+    BUTTONS "Forget" "Cancel"
+END
+
+FORM ID ReportForm AT (0 0 160 160)
 BEGIN
     TITLE "Sync report"
-    MESSAGE "^1"
-    BUTTONS "OK"
+    FIELD ID ReportField AT (5 16 150 123) NONEDITABLE MULTIPLELINES MAXCHARS 447
+    BUTTON "Done" ID ReportDoneButton AT (5 142 42 14)
+    BUTTON "Up" ID ReportUpButton AT (84 142 29 14)
+    BUTTON "Down" ID ReportDownButton AT (115 142 40 14)
 END
 
 ALERT ID SetupAlert

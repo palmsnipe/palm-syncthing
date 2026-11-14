@@ -115,6 +115,15 @@ static void test_cluster(void)
     assert(share->max_sequence == 300 && share->index_id == 123);
     assert(share->encrypted && !share->paused);
 
+    hello(&p, &e, 2);
+    n = bep_encode_cluster_delta(wire, sizeof(wire), "share", local, peer,
+                                 UINT64_MAX, INT64_MAX);
+    assert(n);
+    one_byte_at_a_time(&p, wire, n);
+    assert(e.clusters == 1 && e.shared_count == 1);
+    assert(e.shared[0].folder.max_sequence == INT64_MAX);
+    assert(e.shared[0].folder.index_id == UINT64_MAX);
+
     n = bep_encode_cluster(wire, sizeof(wire), NULL, local, peer);
     assert(n == 6 && bep_parser_feed(&p, wire, n) == BEP_OK);
     assert(e.clusters == 2 && e.shared_count == 1);
@@ -174,8 +183,10 @@ static void test_frames(void)
     assert(e.file_begin == 2 && e.index_end == 2);
     assert(e.file_begin_index.folder_valid && strcmp(e.file_begin_index.folder, "share") == 0);
 
-    memcpy(wire, response, sizeof(response));
-    n = sizeof(response);
+    n = bep_encode_response_header(wire, sizeof(wire), 9, 3);
+    assert(n + 3 == sizeof(response));
+    memcpy(wire + n, "abc", 3);
+    n += 3;
     n += bep_encode_ping(wire + n, (uint16_t)(sizeof(wire) - n));
     assert(n == sizeof(response) + 8);
     assert(bep_parser_feed(&p, wire, n) == BEP_OK);
@@ -189,6 +200,11 @@ static void test_frames(void)
     assert(memcmp(wire + n - 2, "\x48\x08", 2) == 0);
     assert(bep_parser_feed(&p, wire, n) == BEP_OK);
     assert(e.requests == 1 && e.request.id == 77);
+    assert(e.request.folder_valid && strcmp(e.request.folder, "share") == 0);
+    assert(e.request.name_valid && strcmp(e.request.name, "dir/a.c") == 0);
+    assert(e.request.offset == e.block.offset && e.request.size == e.block.size);
+    assert(e.request.block_no == 8 && e.request.hash_valid &&
+           memcmp(e.request.hash, e.block.hash, BEP_HASH_SIZE) == 0);
     n = bep_encode_error(wire, sizeof(wire), 77, BEP_RESPONSE_NO_FILE);
     assert(n != 0 && bep_parser_feed(&p, wire, n) == BEP_OK);
     assert(e.response_end == 2 && e.response.code == BEP_RESPONSE_NO_FILE);
@@ -285,9 +301,45 @@ static void test_largest_block(void)
     assert(response.complete == 1 && bep_parser_finish(&p) == BEP_OK);
 }
 
+static void test_installed_index(void)
+{
+    BepParser parser;
+    Events events;
+    uint8_t wire[512];
+    BepFile file = {
+        .name = "folder/file", .size = 15, .block_size = 131072,
+        .modified_s = 1700000000, .modified_ns = 421, .modified_by = 42,
+        .version = {0x0a, 4, 8, 42, 16, 1}, .version_len = 6
+    };
+    BepBlock block = {.offset = 0, .size = 15, .hash = {5}, .hash_valid = 1};
+    uint8_t blockWire[BEP_INDEX_BLOCK_BYTES];
+    unsigned repeats = 2048;
+    uint16_t blockLen = bep_encode_index_block(blockWire, sizeof(blockWire), &block);
+    assert(blockLen && (uint32_t)blockLen * repeats > UINT16_MAX);
+    hello(&parser, &events, 1);
+    uint16_t len = bep_encode_installed(wire, sizeof(wire), "share", &file,
+                                        (uint32_t)blockLen * repeats, 4);
+    assert(len);
+    one_byte_at_a_time(&parser, wire, len);
+    assert(bep_parser_finish(&parser) == BEP_TRUNCATED);
+    for (unsigned i = 0; i < repeats; ++i)
+        one_byte_at_a_time(&parser, blockWire, blockLen);
+    assert(bep_parser_finish(&parser) == BEP_OK);
+    assert(events.index.update && events.index.last_sequence == 4 && events.index.prev_sequence == 3);
+    assert(events.file_end == 1 && events.blocks == repeats && events.file.sequence == 4);
+    assert(events.file.modified_s == file.modified_s && events.file.modified_ns == file.modified_ns &&
+           events.file.modified_by == file.modified_by);
+    assert(events.file.version_len == file.version_len &&
+           memcmp(events.file.version, file.version, file.version_len) == 0);
+    assert(memcmp(events.block.hash, block.hash, sizeof(block.hash)) == 0);
+    assert(!bep_encode_installed(wire, sizeof(wire), "share", &file, BEP_FRAME_MAX, 4));
+    assert(!bep_encode_installed(wire, 8, "share", &file, blockLen, 4));
+}
+
 int main(void)
 {
     test_cluster();
+    test_installed_index();
     test_frames();
     test_malformed();
     test_largest_block();

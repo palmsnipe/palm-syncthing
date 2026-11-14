@@ -118,6 +118,19 @@ static UInt16 exercise(void)
     CHECK(begin(store, file, "new", 13) == storageConflict, 23);
     CHECK(contents(cards[0], full, "edited"), 24);
 
+    Sha256 hash;
+    UInt8 expectedBlock[STORAGE_DIGEST_SIZE], response[3];
+    sha256_init(&hash);
+    sha256_update(&hash, "dit", 3);
+    sha256_final(&hash, expectedBlock);
+    FileRef verified = storage_open_verified_block(store, file, 1, sizeof(response), expectedBlock);
+    CHECK(verified && read_exact(verified, response, sizeof(response)) == errNone &&
+          MemCmp(response, "dit", sizeof(response)) == 0, 40);
+    VFSFileClose(verified);
+    CHECK(!storage_open_verified_block(store, file, 0, sizeof(response), expectedBlock), 41);
+    CHECK(!storage_open_verified_block(store, "mixed parent/Long File Name.txt",
+          1, sizeof(response), expectedBlock), 42);
+
     /* Feed fragmented writes to the staging digest as TLS would. Offset the
      * input so the ARMlet also sees a block at an odd memory address. */
     Char data[260];

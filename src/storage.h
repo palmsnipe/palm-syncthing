@@ -72,6 +72,9 @@ void storage_spool_close(PalmStorage *store);
 
 Boolean storage_path_valid(const Char *relative);
 StorageResult storage_make_directory(PalmStorage *store, const Char *path);
+/* Verify a block and return an exclusive read handle positioned at its offset. */
+FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32 offset,
+                                    UInt32 size, const UInt8 hash[32]);
 /* The remote version represents the ordered block hashes. The caller checks
  * block integrity before calling storage_file_finish. */
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,

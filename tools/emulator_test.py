@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 import platform
 import plistlib
+import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -145,12 +147,17 @@ def import_settings(emulator, output):
     time.sleep(1)
 
 
-def add_folders(emulator):
+def add_folders(emulator, browse=False):
     tap(emulator, 79, 24)  # Folders
     for folder_id, (destination, _) in FOLDERS.items():
         tap(emulator, 22, 43)  # Add
-        tap(emulator, 28, 39)
-        type_text(emulator, folder_id)
+        if browse:
+            tap(emulator, 124, 23)  # Browse offered folders
+            time.sleep(3)
+            tap(emulator, 30, 39 if folder_id == "test-a" else 50)
+        else:
+            tap(emulator, 28, 39)
+            type_text(emulator, folder_id)
         tap(emulator, 40, 74)
         type_text(emulator, destination)
         tap(emulator, 62, 99)  # SD card popup
@@ -158,23 +165,25 @@ def add_folders(emulator):
         tap(emulator, 24, 149)  # Save
 
 
-def sync_all(emulator, server_log, timeout):
-    offset = server_log.stat().st_size
-
+def wait_for_sync(server_log, offset, timeout):
     def messages():
         with server_log.open("rb") as log:
             log.seek(offset)
             return log.read().decode("utf-8", errors="replace").splitlines()
 
-    tap(emulator, 115, 149)  # Sync All on the Folders tab
     until(lambda: any("Lost device connection" in line and
                       "closed by remote: Sync complete" in line for line in messages()),
           timeout, "Sync All did not finish")
     lines = messages()
-    # A foreground idle connection can resume just after the sync closes.
-    end = next(i for i, line in enumerate(lines) if
-               "Lost device connection" in line and "closed by remote: Sync complete" in line)
-    lines = lines[:end]
+    end = next(i for i, line in enumerate(lines) if "Lost device connection" in line
+               and "closed by remote: Sync complete" in line)
+    return lines[:end]
+
+
+def sync_all(emulator, server_log, timeout):
+    offset = server_log.stat().st_size
+    tap(emulator, 115, 149)  # Sync All on the Folders tab
+    lines = wait_for_sync(server_log, offset, timeout)
     connections = [line for line in lines if "Established secure connection" in line]
     if len(connections) != 1:
         raise RuntimeError(f"Expected one TLS connection for Sync All, found {len(connections)}")
@@ -183,8 +192,8 @@ def sync_all(emulator, server_log, timeout):
         raise RuntimeError("Syncthing did not identify the connection as PalmSyncthing")
 
 
-def verify_files(mount):
-    for destination, files in FOLDERS.values():
+def verify_files(mount, expected):
+    for destination, files in expected.values():
         folder = mount / destination
         actual = {}
         for path in folder.rglob("*"):
@@ -198,8 +207,31 @@ def verify_files(mount):
             raise RuntimeError(f"{destination}: missing {missing}, extra {extra}, "
                                f"different bytes {different}")
 
+def index_checkpoint(mount, destination):
+    raw = (mount / destination / "PSYNC.IDX").read_bytes()
+    record = struct.Struct(">4sIQQI")
+    checkpoints = []
+    for offset in (0, record.size):
+        magic, end, index_id, sequence, _ = record.unpack_from(raw, offset)
+        if magic == b"PSI4" and 2 * record.size <= end <= len(raw):
+            checkpoints.append((sequence, index_id, end))
+    if not checkpoints:
+        raise RuntimeError(f"{destination}: no persisted index checkpoint")
+    return max(checkpoints), len(checkpoints)
 
-def test_presence(emulator, output, palm_id, gui_port, api_key, server_log, timeout):
+
+def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expected, server_log):
+    output, timeout = args.output, args.timeout
+    def api(path, method="GET", data=None):
+        operation = Request(f"http://127.0.0.1:{gui_port}/rest/{path}",
+                            headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+                            method=method, data=data)
+        with urlopen(operation, timeout=10) as response:
+            return response.read()
+
+    def api_post(path):
+        api(path, "POST", b"")
+
     request = Request(f"http://127.0.0.1:{gui_port}/rest/system/connections",
                       headers={"X-API-Key": api_key})
 
@@ -224,19 +256,214 @@ def test_presence(emulator, output, palm_id, gui_port, api_key, server_log, time
             log.write(json.dumps({"check": label, "connected": device["connected"]}) + "\n")
         return device
 
+    def check_completion(label, timeout):
+        def complete():
+            for folder in expected:
+                request = Request(
+                    f"http://127.0.0.1:{gui_port}/rest/db/completion?device={palm_id}&folder={folder}",
+                    headers={"X-API-Key": api_key})
+                try:
+                    with urlopen(request, timeout=2) as response:
+                        status = json.load(response)
+                except (URLError, TimeoutError):
+                    return None
+                if (status.get("completion") != 100 or status.get("needItems") != 0
+                        or status.get("remoteState") != "valid"):
+                    return None
+            return True
+        until(complete, timeout, label)
+        with (output / "presence-results.jsonl").open("a") as log:
+            log.write(json.dumps({"check": label, "completion": 100}) + "\n")
+
     time.sleep(2)
     check_state(False, "off by default")
     tap(emulator, 131, 24)  # Devices
     tap(emulator, 12, 149)  # Stay connected while open
-    initial = check_state(True, "connected without syncing")
+    check_completion("initial sync is up to date on the desktop", timeout)
+    initial = check_state(True, "automatic initial sync complete")
+    image = work / "initial.img"
+    emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
+    with mount_card(image, work / "mount", readonly=True):
+        verify_files(work / "mount", expected)
+        first, _ = index_checkpoint(work / "mount", expected["test-a"][0])
     time.sleep(1)
     screenshot(emulator, output, "presence-connected")
+    if args.conflict_test:
+        expected["test-a"][1]["local-conflict.txt"] = b"Palm-only bytes"
+        (shares["test-a"] / "local-conflict.txt").write_bytes(b"Desktop version")
+        (shares["test-a"] / "skip-link").symlink_to("same.txt")
+        api_post("db/scan?folder=test-a")
+        modified = work / "local-conflict.img"
+        shutil.copyfile(image, modified)
+        with mount_card(modified, work / "mount"):
+            file = work / "mount" / expected["test-a"][0] / "local-conflict.txt"
+            file.write_bytes(b"Palm-only bytes")
+            (file.parent / ("._" + file.name)).unlink(missing_ok=True)
+        # The card test covers physical removal. This fixture swaps the image
+        # after the retained session is closed, then tests the conflict UI.
+        tap(emulator, 12, 149)
+        check_state(False, "disconnected before editing the SD fixture")
+        emulator.send("unmount", "no sd card mounted", timeout=1)
+        emulator.send(f"mount {cli_path(modified)}", "sd card already mounted", timeout=1)
+        until(lambda: emulator.send("automation-status", "automation ready", 1),
+              35, "Palm OS did not settle after reinserting the card")
+        if args.initial_tap:
+            time.sleep(2)
+            emulator.require(f"tap {args.initial_tap[0]} {args.initial_tap[1]}", "tap queued")
+            time.sleep(1)
+        launch_app(emulator, "PalmSyncthing")
+        tap(emulator, 132, 24)  # Devices
+        device = connection()
+        if device and device["connected"]:
+            tap(emulator, 12, 149)  # Disable presence if it was restored by the emulator
+        check_state(False, "ready for manual conflict check")
+        tap(emulator, 80, 24)
+        sync_all(emulator, server_log, timeout)
+        tap(emulator, 80, 24)
+        tap(emulator, 38, 58)
+        tap(emulator, 108, 43)
+        screenshot(emulator, output, "conflict-and-skip-report")
+        tap(emulator, 132, 149)  # Down
+        screenshot(emulator, output, "conflict-and-skip-scrolled")
+        tap(emulator, 25, 149)  # Done
+        return
+    if args.controls_test:
+        tap(emulator, 80, 24)  # Folders
+        tap(emulator, 38, 72)  # Second shared folder
+        tap(emulator, 62, 43)  # Edit
+        tap(emulator, 18, 132)  # Auto sync off for the second folder
+        screenshot(emulator, output, "manual-only-folder")
+        tap(emulator, 24, 149)  # Save
+        for folder in expected:
+            data = random.Random(folder).randbytes(262144)
+            expected[folder][1]["pending.bin"] = data
+            (shares[folder] / "pending.bin").write_bytes(data)
+            api_post(f"db/scan?folder={folder}")
+        tap(emulator, 27, 24)  # Sync
+        # A new connection begins with an empty advertised index, before downloading.
+        def folder_completion(folder):
+            return json.loads(api(f"db/completion?device={palm_id}&folder={folder}"))
+
+        def started_sync():
+            device = connection()
+            return device and device["connected"] and device["address"] != initial["address"] and (
+                folder_completion("test-a").get("remoteState") == "valid")
+
+        def complete(folder):
+            state = folder_completion(folder)
+            return state.get("remoteState") == "valid" and state.get("needItems") == 0
+
+        until(started_sync, 100, "The next automatic run did not start")
+        tap(emulator, 88, 149)  # Stop
+        screenshot(emulator, output, "auto-sync-paused")
+        time.sleep(3)
+        tap(emulator, 109, 149)  # Resume Auto
+        until(lambda: complete("test-a"), timeout, "Automatic sync did not resume")
+        partial = work / "manual-only.img"
+        emulator.require(f"save-sd {cli_path(partial)}", "wrote SD image to")
+        with mount_card(partial, work / "mount", readonly=True):
+            if (work / "mount" / expected["test-b"][0] / "pending.bin").exists():
+                raise RuntimeError("Automatic sync downloaded into the manual-only folder")
+        tap(emulator, 80, 24)  # Folders
+        tap(emulator, 36, 72)  # Second folder
+        tap(emulator, 36, 149)  # Sync Folder
+        until(lambda: complete("test-b"), timeout, "Sync Folder did not download into the manual-only folder")
+        check_state(True, "manual-only folder synced on demand after Stop and Resume Auto")
+        return
+    if args.serve_test:
+        # A receive-only desktop keeps the global version when its local copy is
+        # deleted. Revert must fetch it from the Palm, its only connected peer.
+        api("config/folders/test-b", "PATCH", b'{"type":"receiveonly"}')
+        target = shares["test-b"] / "nested/data.bin"
+        target.unlink()
+        api_post("db/scan?folder=test-b&sub=nested/data.bin")
+        changed = json.loads(api("db/localchanged?folder=test-b"))["files"]
+        if not any(file["name"] == "nested/data.bin" and file["deleted"] for file in changed):
+            raise RuntimeError("Desktop did not record the local deletion")
+        log_start = server_log.stat().st_size
+        api_post("db/revert?folder=test-b")
+        data = expected["test-b"][1]["nested/data.bin"]
+        until(lambda: target.is_file() and target.read_bytes() == data, timeout,
+              "Syncthing could not restore the deleted desktop file from the Palm")
+        def downloaded_from_peer():
+            with server_log.open() as log:
+                log.seek(log_start)
+                return re.search(r"Synced file .*file.name=nested/data.bin .*blocks.local=0 blocks.download=([0-9]+)",
+                                 log.read())
+        transfer = until(downloaded_from_peer, 5, "Syncthing did not log a download from the Palm")
+        if int(transfer[1]) <= 28:
+            raise RuntimeError("The restored file did not exercise a long BEP block list")
+        now = check_state(True, "stock Syncthing restored the file from verified Palm SD blocks")
+        if now["address"] != initial["address"]:
+            raise RuntimeError("The request was not served over the retained connection")
+        return
+    if args.power_test:
+        emulator.require("press-power", "power button queued")
+        until(lambda: emulator.send("display-status", "display off", 1), 20, "Palm did not sleep")
+        # The previous key is still held briefly after the panel goes dark.
+        time.sleep(1)
+        emulator.require("press-power", "power button queued")
+        until(lambda: emulator.send("display-status", "display on", 1), 35, "Palm did not wake")
+        screenshot(emulator, output, "after-wake")
+        if args.initial_tap:
+            # TX ROMs that restart on wake return to the startup preferences form.
+            until(lambda: emulator.send("automation-status", "automation ready", 1),
+                  35, "Palm OS did not settle after wake")
+            time.sleep(2)
+            device = connection()
+            if not device or not device["connected"]:
+                emulator.require(f"tap {args.initial_tap[0]} {args.initial_tap[1]}", "tap queued")
+                time.sleep(1)
+                launch_app(emulator, "PalmSyncthing")
+                check_completion("up to date after wake-triggered restart", timeout)
+                return
+        check_state(True, "connected after wake")
+        check_completion("up to date after wake", timeout)
+        return
+    if args.card_test:
+        emulator.send("unmount", "no sd card mounted", timeout=1)
+        until(lambda: (device := connection()) and
+              (not device["connected"] or device["address"] != initial["address"]),
+              20, "Palm kept serving the removed card's index")
+        screenshot(emulator, output, "card-ejected")
+        with (output / "presence-results.jsonl").open("a") as log:
+            log.write(json.dumps({"check": "advertised session closed on SD ejection"}) + "\n")
+        emulator.send(f"mount {cli_path(image)}", "sd card already mounted", timeout=1)
+        until(lambda: emulator.send("automation-status", "automation ready", 1),
+              30, "Palm OS did not settle after reinserting the card")
+        if args.initial_tap:
+            time.sleep(2)
+            emulator.require(f"tap {args.initial_tap[0]} {args.initial_tap[1]}", "tap queued")
+            time.sleep(1)
+        launch_app(emulator, "PalmSyncthing")
+        check_completion("up to date after reinserting SD card", timeout)
+        initial = check_state(True, "connected after reinserting SD card")
+        screenshot(emulator, output, "card-reinserted")
     # Keep the frontmost app idle longer than its nominal keepalive interval.
     time.sleep(35)
     idle = check_state(True, "connected after idle")
     if idle["address"] != initial["address"]:
         raise RuntimeError("The idle connection was replaced during the wait")
     screenshot(emulator, output, "presence-idle")
+    new_bytes = b"Downloaded automatically while the Palm stayed open.\n"
+    (shares["test-a"] / "automatic.txt").write_bytes(new_bytes)
+    expected["test-a"][1]["automatic.txt"] = new_bytes
+    api_post("db/scan?folder=test-a")
+    def desktop_scanned():
+        request = Request(f"http://127.0.0.1:{gui_port}/rest/db/status?folder=test-a",
+                          headers={"X-API-Key": api_key})
+        with urlopen(request, timeout=2) as response:
+            return json.load(response)["globalFiles"] == len(expected["test-a"][1])
+    until(desktop_scanned, 20, "Desktop did not index the new file")
+    check_completion("automatic update is up to date on the desktop", 100)
+    check_state(True, "automatic update complete while app stayed open")
+    image = work / "automatic-update.img"
+    emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
+    with mount_card(image, work / "mount", readonly=True):
+        verify_files(work / "mount", expected)
+        updated, slots = index_checkpoint(work / "mount", expected["test-a"][0])
+        if slots != 2 or updated[0] <= first[0] or updated[1] != first[1] or updated[2] <= first[2]:
+            raise RuntimeError("The automatic update did not advance the existing SD index")
     tap(emulator, 12, 149)  # Disable the option
     check_state(False, "disconnected when disabled")
     tap(emulator, 12, 149)
@@ -244,18 +471,40 @@ def test_presence(emulator, output, palm_id, gui_port, api_key, server_log, time
     launch_app(emulator, "Launcher")
     check_state(False, "disconnected after quitting")
     launch_app(emulator, "PalmSyncthing")
-    check_state(True, "reconnected after reopening")
+    check_completion("up to date after reopening", timeout)
+    check_state(True, "automatically synced after reopening")
     open_settings(emulator)
     check_state(False, "disconnected in peer settings")
+    time.sleep(1)  # The disconnect can be visible before the form is ready.
     tap(emulator, 24, 149)  # Done
     before_sync = check_state(True, "reconnected after settings")
     tap(emulator, 80, 24)  # Folders
-    sync_all(emulator, server_log, timeout)
-    resumed = check_state(True, "idle connection resumed after sync")
-    if resumed["address"] == before_sync["address"]:
-        raise RuntimeError("The test did not observe a new idle session after sync")
+    tap(emulator, 115, 149)  # Sync All
+    until(lambda: (device := connection()) and device["connected"] and
+          device["address"] != before_sync["address"], timeout, "Manual sync did not connect")
+    check_completion("up to date after manual Sync All", timeout)
+    check_state(True, "idle connection resumed after sync")
+    api_post(f"system/pause?device={palm_id}")
+    check_state(False, "desktop dropped connection")
+    api_post(f"system/resume?device={palm_id}")
+    check_state(True, "recovered after desktop disconnected")
     launch_app(emulator, "Launcher")
     check_state(False, "disconnected after quitting following sync")
+    if args.browse:
+        launch_app(emulator, "PalmSyncthing")
+        time.sleep(1)
+        tap(emulator, 132, 24)  # Devices
+        tap(emulator, 12, 149)  # Disable auto sync before editing
+        check_state(False, "idle connection disabled for folder management")
+        tap(emulator, 80, 24)  # Folders
+        tap(emulator, 62, 43)  # Edit
+        tap(emulator, 126, 149)  # Remove
+        tap(emulator, 25, 148)  # Confirm
+        screenshot(emulator, output, "folder-removed")
+        tap(emulator, 132, 24)  # Devices
+        tap(emulator, 109, 43)  # Forget
+        tap(emulator, 25, 148)  # Confirm
+        screenshot(emulator, output, "device-forgotten")
 
 
 def make_card(args, work, home, port):
@@ -285,7 +534,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     if not startup_card:
         emulator.send("unmount", "no sd card mounted", timeout=1)
     launch_app(emulator, "Launcher")
-    for prc in (args.library, args.prc):
+    for prc in (args.library, args.upgrade_from or args.prc):
         command = f"install {cli_path(prc)}"
         until(lambda: emulator.send(command, "installation successful", 2),
               30, f"Could not install {prc.name}")
@@ -296,8 +545,14 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     palm_id = get_palm_id(emulator, output)
 
     home, mount = work / "syncthing", work / "mount"
-    configure_syncthing(args.syncthing, home, palm_id, port, make_shares(work),
-                        desktop_identity)
+    shares = make_shares(work)
+    expected = {folder: (dest, files.copy()) for folder, (dest, files) in FOLDERS.items()}
+    if args.serve_test:
+        # Exceed the old 28-block limit and the Palm's outbound index buffer.
+        data = random.Random(0).randbytes(48 * 131072 + 257)
+        expected["test-b"][1]["nested/data.bin"] = data
+        (shares["test-b"] / "nested/data.bin").write_bytes(data)
+    configure_syncthing(args.syncthing, home, palm_id, port, shares, desktop_identity)
     if args.presence:
         path = home / "config.xml"
         config = ET.parse(path)
@@ -336,7 +591,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     if args.discovery:
         open_settings(emulator)
         tap(emulator, 110, 38)  # Find LAN peers
-    else:
+    elif not args.browse:
         add_folders(emulator)
         screenshot(emulator, output, "folders")
     with server_log.open("w") as log:
@@ -357,14 +612,32 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
                 tap(emulator, 24, 149)  # Done
                 add_folders(emulator)
                 screenshot(emulator, output, "folders")
+            elif args.browse:
+                add_folders(emulator, browse=True)
+                screenshot(emulator, output, "offered-folders-configured")
+            if args.upgrade_from:
+                sync_all(emulator, server_log, args.timeout)
+                before = work / "before-upgrade.img"
+                emulator.require(f"save-sd {cli_path(before)}", "wrote SD image to")
+                with mount_card(before, mount, readonly=True):
+                    verify_files(mount, expected)
+                launch_app(emulator, "Launcher")
+                emulator.require(f"install {cli_path(args.prc)}", "installation successful")
+                launch_app(emulator, "PalmSyncthing")
+                if get_palm_id(emulator, output) != palm_id:
+                    raise RuntimeError("The Palm Device ID changed after upgrade")
+                tap(emulator, 80, 24)  # Folders
+                screenshot(emulator, output, "upgraded-folders")
+                (output / "upgrade-result.txt").write_text(
+                    "Verified SD bytes before upgrade and the same Device ID after upgrade.\n")
             if args.presence:
-                test_presence(emulator, output, palm_id, gui_port, api_key, server_log, args.timeout)
+                test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expected, server_log)
             else:
                 sync_all(emulator, server_log, args.timeout)
             result = work / "result.img"
             emulator.require(f"save-sd {cli_path(result)}", "wrote SD image to")
             with mount_card(result, mount, readonly=True):
-                verify_files(mount)
+                verify_files(mount, expected)
             # The peer can log BEP Close before the Palm redraws the summary.
             screenshot(emulator, output, "sync-all")
         finally:
@@ -380,6 +653,8 @@ def main():
                         help="dismiss a known startup dialog using emulator coordinates")
     parser.add_argument("--session", type=Path, required=True, help="initialized, unpaired session")
     parser.add_argument("--prc", type=Path, required=True, help="PalmSyncthing PRC")
+    parser.add_argument("--upgrade-from", type=Path,
+                        help="sync on an older PRC and upgrade in place before the final sync")
     parser.add_argument("--library", type=Path, required=True, help="ARM PalmTLS TLS 1.3 PRC")
     parser.add_argument("--stylus", action="store_true",
                         help="collect stylus input using ordinary app and TLS builds")
@@ -387,18 +662,43 @@ def main():
                         help="require sync after relaunch without a second drawing")
     parser.add_argument("--presence", action="store_true",
                         help="verify foreground idle connection state via Syncthing's GUI API")
+    parser.add_argument("--power-test", action="store_true",
+                        help="exercise emulator power-off/wake with --presence")
+    parser.add_argument("--serve-test", action="store_true",
+                        help="restore a deleted desktop file from the Palm with --presence")
+    parser.add_argument("--conflict-test", action="store_true",
+                        help="exercise a named SD conflict and a skipped symlink with --presence")
+    parser.add_argument("--controls-test", action="store_true",
+                        help="exercise Stop, Resume Auto, and a manual-only folder with --presence")
+    parser.add_argument("--card-test", action="store_true",
+                        help="exercise SD ejection and reinsertion with --presence")
+    parser.add_argument("--browse", action="store_true",
+                        help="select offered folders on the Palm after SD peer import")
     parser.add_argument("--discovery", action="store_true",
                         help="select a peer announced by stock Syncthing instead of importing SD settings")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
-    parser.add_argument("--timeout", type=int, default=60, help="Sync All timeout in seconds")
+    parser.add_argument("--timeout", type=int, help="sync timeout in seconds (600 for --serve-test, otherwise 60)")
     args = parser.parse_args()
     if platform.system() != "Darwin" or not shutil.which("swift"):
         parser.error("this runner uses macOS hdiutil and the Swift command line tools")
     if args.reuse_stylus_seed and not args.stylus:
         parser.error("--reuse-stylus-seed requires --stylus")
+    scenarios = sum((args.serve_test, args.power_test, args.card_test, args.controls_test, args.conflict_test))
+    if scenarios and not args.presence:
+        parser.error("the selected scenarios require --presence")
+    if scenarios > 1:
+        parser.error("run the selected scenarios separately")
+    if args.upgrade_from:
+        args.upgrade_from = args.upgrade_from.resolve()
+        if not args.upgrade_from.is_file() or args.browse or args.discovery:
+            parser.error("--upgrade-from requires a previous PRC and SD peer setup without --browse")
     if args.presence and args.discovery:
         parser.error("--presence uses the SD peer setup")
-    if args.timeout < 1:
+    if args.browse and args.discovery:
+        parser.error("--browse uses the SD peer setup")
+    if args.timeout is None:
+        args.timeout = 600 if args.serve_test else 60
+    elif args.timeout < 1:
         parser.error("timeout must be positive")
     for key in ("emulator", "syncthing", "session", "prc", "library"):
         value = getattr(args, key)
@@ -445,8 +745,14 @@ def main():
                 emulator.close()
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
     reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
-    print(f"PASS: {setup} and verified both folders byte-for-byte over one TLS connection"
-          f"{reseed}.")
+    if args.serve_test:
+        print(f"PASS: {setup}, verified both SD folders, and restored the desktop file from the Palm{reseed}.")
+    elif args.conflict_test:
+        print(f"PASS: {setup}, preserved the local file and skipped the symlink.")
+    elif args.presence:
+        print(f"PASS: {setup}, verified desktop completion and both SD folders{reseed}.")
+    else:
+        print(f"PASS: {setup} and verified both folders byte-for-byte over one TLS connection{reseed}.")
 
 
 if __name__ == "__main__":
