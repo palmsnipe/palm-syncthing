@@ -698,6 +698,9 @@ static void PeerLabels(App *app, Boolean full)
         else
             Copy(app->peerLabels[i], name[0] ? name : id,
                 sizeof(app->peerLabels[i]));
+        if (!full)
+            app->peerLabels[i][FntWidthToOffset(app->peerLabels[i],
+                StrLen(app->peerLabels[i]), 88, NULL, NULL)] = 0;
         app->peerChoices[i] = app->peerLabels[i];
     }
 }
@@ -757,7 +760,7 @@ static void DrawFolders(const App *app)
     } else {
         StrPrintF(path, "/%s", folder->saved.destination);
     }
-    TextLine(path, 5, 113, 150, boldFont);
+    TextLine(path, 5, 111, 150, boldFont);
     const FolderOptions *options = &app->prefs.folderOptions[app->selectedFolder];
     const Char *status = app->folderStatus[app->selectedFolder];
     if (app->job && app->activeFolder == (UInt16)app->selectedFolder) status = app->status;
@@ -765,7 +768,7 @@ static void DrawFolders(const App *app)
     const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
-                      5, 122, 150);
+                      5, 121, 150);
     if (options->lastSuccess) {
         DateTimeType stamp;
         Char date[dateStringLength], time[timeStringLength], label[64];
@@ -774,7 +777,7 @@ static void DrawFolders(const App *app)
                     (DateFormatType)PrefGetPreference(prefDateFormat), date);
         TimeToAscii(stamp.hour, stamp.minute, (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
         StrPrintF(label, "Last OK: %s %s", date, time);
-        TextLine(label, 5, 132, 150, stdFont);
+        TextLine(label, 5, 131, 150, stdFont);
     }
 }
 
@@ -786,7 +789,7 @@ static void DrawAutoSyncSchedule(const App *app)
             !app->prefs.folders[i].saved.bound || app->prefs.folderOptions[i].manualOnly)
             continue;
         if (!app->presenceConnected) {
-            TextLine("Auto sync waiting for peer", 5, 130, 150, stdFont);
+            TextLine("Auto sync waiting for peer", 5, 128, 150, stdFont);
         } else if (app->autoSyncWait) {
             DateTimeType when;
             Char time[timeStringLength], label[45];
@@ -794,7 +797,7 @@ static void DrawAutoSyncSchedule(const App *app)
             TimeToAscii(when.hour, when.minute,
                         (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
             StrPrintF(label, "Next auto check: %s", time);
-            TextLine(label, 5, 130, 150, stdFont);
+            TextLine(label, 5, 128, 150, stdFont);
         }
         return;
     }
@@ -816,10 +819,12 @@ static void DrawDashboard(App *app)
     app->redraw = false;
 
     RectangleType content = app->tab == FoldersTab ?
-        (RectangleType){{3, 112}, {154, 30}} : (RectangleType){{3, 33}, {154, 109}};
+        (RectangleType){{3, 110}, {154, 30}} : (RectangleType){{3, 33}, {154, 107}};
     if (app->tab == FoldersTab && !app->prefs.count)
         content = (RectangleType){{3, 53}, {154, 86}};
     Boolean locked = WinScreenLock(winLockCopy) != NULL;
+    RectangleType clip;
+    WinGetClip(&clip);
     WinPushDrawState();
     WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
     WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
@@ -835,6 +840,9 @@ static void DrawDashboard(App *app)
         DrawDevices(app, &progress);
         goto done;
     }
+    /* Keep dashboard text and progress inside the area above the buttons. */
+    WinClipRectangle(&content);
+    WinSetClip(&content);
     WinEraseRectangle(&content, 0);
 
     if (app->tab == FoldersTab) {
@@ -874,9 +882,8 @@ static void DrawDashboard(App *app)
 
     const Char *status = app->status;
     const Char *newline = StrChr(status, '\n');
-    const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
-    WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
+    WinDrawTruncChars(status, newline ? (Int16)(newline - status) : (Int16)StrLen(status),
                       5, 92, 150);
 
     if (progress.file && *progress.file) {
@@ -900,15 +907,15 @@ static void DrawDashboard(App *app)
             progress.lastDownloaded : app->lastFile;
         if (*recent) {
             if (newline)
-                TextLine(newline + 1, 5, 108, 150, stdFont);
-            TextLine("Last:", 5, 123, 28, stdFont);
-            TextLine(recent, 29, 123, 126, stdFont);
+                TextLine(newline + 1, 5, 106, 150, stdFont);
+            TextLine(recent, 5, 117, 150, stdFont);
         } else if (newline && status != newline + 1) {
             TextLine(newline + 1, 5, 108, 150, stdFont);
         }
     }
     DrawAutoSyncSchedule(app);
 done:
+    WinSetClip(&clip);
     WinPopDrawState();
     if (locked) WinScreenUnlock();
 }
@@ -1489,7 +1496,7 @@ static const RectangleType stylusPad = {{5, 42}, {150, 70}};
 
 static void DrawStylusCount(const App *app)
 {
-    RectangleType status = {{4, 115}, {152, 24}};
+    RectangleType status = {{4, 115}, {152, 25}};
     Boolean enough = app->stylusPoints >= PALM_TLS_STYLUS_POINTS;
     WinEraseRectangle(&status, 0);
     WinPushDrawState();
@@ -1497,7 +1504,7 @@ static void DrawStylusCount(const App *app)
     WinPopDrawState();
     const Char *hint = enough ? (app->stylusDown ? "Lift the stylus." : "Ready to use seed.") :
         "Keep drawing.";
-    WinDrawChars(hint, StrLen(hint), 5, 127);
+    TextLine(hint, 5, 127, 150, stdFont);
     CtlSetEnabled(Object(StylusAcceptButton), enough && !app->stylusDown);
 }
 
@@ -1638,10 +1645,10 @@ static void DrawDiscoveryStatus(const App *app)
     WinEraseRectangle(&area, 0);
     const Char *status = app->discoveryStatus;
     if (!status) status = "Listening for up to 60 seconds.";
-    WinDrawChars(status, StrLen(status), 5, 113);
+    TextLine(status, 5, 113, 150, stdFont);
     if (app->discoveryStatus && !app->discoveryCount) {
         const Char *hint = "Check the LAN and peer settings.";
-        WinDrawChars(hint, StrLen(hint), 5, 125);
+        TextLine(hint, 5, 125, 150, stdFont);
     }
 }
 

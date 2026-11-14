@@ -144,12 +144,12 @@ BEGIN
     POPUPLIST ID SourceTrigger SourceList
     BUTTON "Save" ID FolderSaveButton AT (5 142 42 14)
     BUTTON "Cancel" ID FolderCancelButton AT (53 142 48 14)
-    BUTTON "Remove" ID RemoveFolderButton AT (105 142 43 14) NONUSABLE
+    BUTTON "Remove" ID RemoveFolderButton AT (104 142 40 14) NONUSABLE
     CHECKBOX "Auto sync" ID FolderAutoCheckbox AT (5 127 82 13)
     POPUPTRIGGER "Versions off" ID VersionModeTrigger AT (88 127 67 13) LEFTANCHOR
     LIST "Versions off" "Trash Can" "Simple" "Staggered" ID VersionModeList AT (78 84 77 48) VISIBLEITEMS 4 NONUSABLE
     POPUPLIST ID VersionModeTrigger VersionModeList
-    GRAFFITISTATEINDICATOR AT (146 144)
+    GRAFFITISTATEINDICATOR AT (147 145)
 END
 
 ALERT ID EnableSendAlert
@@ -186,7 +186,7 @@ END
 FORM ID ReportForm AT (0 0 160 160)
 BEGIN
     TITLE "Sync report"
-    FIELD ID ReportField AT (5 16 150 123) NONEDITABLE MULTIPLELINES MAXCHARS 447
+    FIELD ID ReportField AT (5 16 150 120) NONEDITABLE MULTIPLELINES MAXCHARS 447
     BUTTON "Done" ID ReportDoneButton AT (5 142 42 14)
     BUTTON "Up" ID ReportUpButton AT (84 142 29 14)
     BUTTON "Down" ID ReportDownButton AT (115 142 40 14)
