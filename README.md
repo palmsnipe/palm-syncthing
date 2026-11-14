@@ -24,8 +24,8 @@ available in the local PalmTLS repository.
 make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
 ```
 
-The installable app is `build/PalmSyncthing.prc`. Install the ARM PalmTLS PRC with TLS 1.3
-and pinned-client support as a separate library.
+The installable app is `build/PalmSyncthing.prc`. Install
+`PalmTLSArm-TLS13.prc` from the pinned PalmTLS 0.1.6 revision as a separate library.
 
 The normal builds offer opt-in experimental pairing on the Tungsten E2,
 Palm TX, and Zire 72. The Palm needs an IPv4 route to the Syncthing peer.
