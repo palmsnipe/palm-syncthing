@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, suppress
 import json
+import os
 from pathlib import Path
 import platform
 import plistlib
@@ -668,6 +669,11 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
     second = b"Desktop update to the other share.\n"
     (shares["test-b"] / "automatic.txt").write_bytes(second)
     expected["test-b"][1]["automatic.txt"] = second
+    if args.compression == "metadata":
+        for i in range(12):
+            name = f"automatic-metadata-{i:02}.txt"
+            (shares["test-a"] / name).write_bytes(b"")
+            expected["test-a"][1][name] = b""
     original = expected["test-a"][1]["same.txt"]
     if args.live_scan_test:
         replacement = b"New desktop revision used for version restore.\n"
@@ -688,8 +694,15 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
     same_session(check_state(True, "after desktop update"), initial, "after desktop update")
     with server_log.open() as log:
         log.seek(log_start)
-        if "Established secure connection" in log.read():
+        messages = log.read()
+        if "Established secure connection" in messages:
             raise RuntimeError("Desktop logged another TLS handshake during the update")
+        if args.compression == "metadata":
+            if not re.search(r"message \(\d+ uncompressed\)", messages):
+                raise RuntimeError("Syncthing did not send compressed metadata during live sync")
+            with (output / "presence-results.jsonl").open("a") as results:
+                results.write(json.dumps({"check": "desktop sent compressed metadata for live update",
+                                          "compression": "metadata"}) + "\n")
     image = work / "automatic-update.img"
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
     with mount_card(image, work / "mount", readonly=True):
@@ -839,6 +852,11 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         expected["test-b"][1]["nested/data.bin"] = data
         (shares["test-b"] / "nested/data.bin").write_bytes(data)
     configure_syncthing(args.syncthing, home, palm_id, port, shares, desktop_identity)
+    if args.compression == "metadata":
+        config_path = home / "config.xml"
+        config = ET.parse(config_path)
+        config.getroot().find(f"device[@id='{palm_id}']").set("compression", "metadata")
+        config.write(config_path, encoding="utf-8")
     if args.presence or args.versioning or args.send_receive:
         path = home / "config.xml"
         config = ET.parse(path)
@@ -882,10 +900,13 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     elif not args.browse:
         add_folders(emulator)
         screenshot(emulator, output, "folders")
+    env = None
+    if args.compression == "metadata":
+        env = {**os.environ, "STTRACE": "protocol"}
     with server_log.open("w") as log:
         server = subprocess.Popen([args.syncthing, "serve", f"--home={home}",
                                    "--no-browser", "--no-restart", "--no-upgrade"],
-                                  stdout=log, stderr=log)
+                                  stdout=log, stderr=log, env=env)
         try:
             until(lambda: server_log.read_text().count("Completed initial scan") >= len(FOLDERS),
                   30, "Syncthing did not scan all test folders")
@@ -954,6 +975,8 @@ def main():
                         help="collect stylus input using ordinary app and TLS builds")
     parser.add_argument("--reuse-stylus-seed", action="store_true",
                         help="require sync after relaunch without a second drawing")
+    parser.add_argument("--compression", choices=("never", "metadata"), default="never",
+                        help="set the desktop's compression mode for the Palm")
     parser.add_argument("--presence", action="store_true",
                         help="verify foreground idle connection state via Syncthing's GUI API")
     parser.add_argument("--live-scan-test", action="store_true",

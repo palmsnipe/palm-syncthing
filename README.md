@@ -63,8 +63,10 @@ Collect a seed as described above before syncing with the normal build.
 
 1. On the Palm, open **Options → Settings → ID QR**. Scan the code with
    a QR reader and paste its text into **Add Remote Device** in Syncthing.
-   Tap **Back** to see the Device ID as text. In Syncthing's advanced settings
-   for the Palm, set **Compression** to **Never**.
+   Tap **Back** to see the Device ID as text. PalmSyncthing accepts incoming
+   LZ4 messages with Syncthing's default **Metadata Only** setting. If the Palm
+   reports low memory, set **Compression** to **Never** for the Palm in the
+   desktop peer's advanced device settings.
 2. Share one or more regular, unencrypted folders with that device.
 3. With **Local Discovery** enabled in Syncthing, put both devices on the same
    IPv4 LAN and tap **Find LAN peers** in the Palm's Settings. Announcements may
@@ -219,7 +221,9 @@ Add `--presence` to verify automatic downloads on enable and relaunch, and
 after a desktop file changes while the Palm stays open. The test also checks
 the SD bytes, verifies that the remote index advances without a full reset,
 and uses Syncthing's GUI API to verify the same connection before, during,
-and after a desktop index update. It also checks manual sync on the live
+and after a desktop index update. Add `--compression metadata` to verify
+that stock Syncthing sends compressed metadata and the Palm applies it on
+the same connection. The test also checks manual sync on the live
 connection, reconnect, and quit. Add `--live-scan-test` to restore a file as
 a new Palm copy and verify that its bytes reach stock Syncthing on the same
 connection at the five-minute scan. For example, pass

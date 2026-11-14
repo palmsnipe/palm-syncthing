@@ -10,7 +10,9 @@ enum {
 };
 
 enum { HELLO_MAGIC_PREFIX, HELLO_LENGTH, HEADER_LENGTH, MESSAGE_LENGTH,
-       PROTOBUF, CLOSED };
+       LZ4_SIZE, PROTOBUF, CLOSED };
+enum { LZ4_NONE, LZ4_TOKEN, LZ4_LITERAL_EXT, LZ4_LITERALS,
+       LZ4_OFFSET_LOW, LZ4_OFFSET_HIGH, LZ4_MATCH_EXT };
 enum { S_HELLO, S_HEADER, S_CLUSTER, S_FOLDER, S_DEVICE, S_INDEX,
        S_FILE, S_BLOCK, S_RESPONSE, S_REQUEST, S_PING, S_CLOSE, S_PROGRESS };
 enum { KEY, VALUE, LENGTH, BYTES };
@@ -80,7 +82,7 @@ static BepStatus end_scope(BepParser *p)
         prefix(p, HEADER_LENGTH);
         return emit(p, BEP_HELLO, &p->message.hello, sizeof(BepHello));
     case S_HEADER:
-        if (p->compression != 0)
+        if (p->compression > 1)
             return fail(p, BEP_COMPRESSED);
         if (p->type > MSG_CLOSE)
             return fail(p, BEP_BAD_MESSAGE);
@@ -146,6 +148,9 @@ static BepStatus drain_scopes(BepParser *p)
     while (p->depth && scope(p)->remaining == 0) {
         if (p->step != KEY || p->shift != 0)
             return fail(p, BEP_BAD_MESSAGE);
+        /* Do not commit a frame until its LZ4 block ends cleanly. */
+        if (p->depth == 1 && p->lz4_step != LZ4_NONE)
+            break;
         if (end_scope(p) != BEP_OK)
             break;
     }
@@ -179,10 +184,16 @@ static BepStatus begin_message(BepParser *p, uint32_t length)
     return push(p, kind, length);
 }
 
+static int message_size_valid(const BepParser *p, uint32_t size)
+{
+    return size <= BEP_FRAME_MAX &&
+           (p->type != MSG_RESPONSE || size <= BEP_BLOCK_MAX + 256);
+}
+
 static BepStatus read_prefix(BepParser *p, uint8_t byte)
 {
     uint8_t width = p->state == HELLO_MAGIC_PREFIX ||
-                    p->state == MESSAGE_LENGTH ? 4 : 2;
+                    (p->state == MESSAGE_LENGTH || p->state == LZ4_SIZE) ? 4 : 2;
     if (p->state == CLOSED)
         return fail(p, BEP_BAD_MESSAGE);
     p->prefix = (p->prefix << 8) | byte;
@@ -207,10 +218,30 @@ static BepStatus read_prefix(BepParser *p, uint8_t byte)
         p->compression = 0;
         return push(p, S_HEADER, p->prefix);
     case MESSAGE_LENGTH:
-        if (p->prefix > BEP_FRAME_MAX ||
-            (p->type == MSG_RESPONSE && p->prefix > BEP_BLOCK_MAX + 256))
+        if (!message_size_valid(p, p->prefix))
             return fail(p, BEP_BAD_MESSAGE);
-        return begin_message(p, p->prefix);
+        if (!p->compression)
+            return begin_message(p, p->prefix);
+        if (p->prefix < 5)
+            return fail(p, BEP_BAD_MESSAGE);
+        p->lz4_input = p->prefix - 4;
+        prefix(p, LZ4_SIZE);
+        return BEP_OK;
+    case LZ4_SIZE:
+        if (!message_size_valid(p, p->prefix))
+            return fail(p, BEP_BAD_MESSAGE);
+        uint16_t chunks = p->prefix <= UINT16_MAX ?
+            (uint16_t)((p->prefix + BEP_LZ4_CHUNK - 1) / BEP_LZ4_CHUNK) : BEP_LZ4_CHUNKS;
+        for (uint16_t slot = 0; slot < chunks; ++slot) {
+            if (!p->history[slot] && p->alloc_history)
+                p->history[slot] = p->alloc_history(p->context, slot);
+            if (!p->history[slot])
+                return fail(p, BEP_NO_MEMORY);
+        }
+        p->lz4_size = p->prefix;
+        p->lz4_written = 0;
+        p->lz4_step = LZ4_TOKEN;
+        return begin_message(p, p->lz4_size);
     default:
         return fail(p, BEP_BAD_MESSAGE);
     }
@@ -603,11 +634,12 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
 void bep_parser_init(BepParser *p,
                      const uint8_t local_id[BEP_ID_SIZE],
                      const uint8_t peer_id[BEP_ID_SIZE], BepSink sink,
-                     void *context)
+                     void *context, BepAllocHistory alloc_history)
 {
     memset(p, 0, sizeof(*p));
     p->sink = sink;
     p->context = context;
+    p->alloc_history = alloc_history;
     if (!local_id || !peer_id || memcmp(local_id, peer_id, BEP_ID_SIZE) == 0) {
         fail(p, BEP_BAD_MESSAGE);
         return;
@@ -617,6 +649,136 @@ void bep_parser_init(BepParser *p,
     prefix(p, HELLO_MAGIC_PREFIX);
 }
 
+/* Only consume protobuf input here. The caller handles frame prefixes. */
+static uint16_t read_protobuf(BepParser *p, const uint8_t *input, uint16_t length)
+{
+    uint16_t consumed = 1;
+    if (p->step == BYTES) {
+        consumed = length;
+        if (p->bytes_left < consumed)
+            consumed = (uint16_t)p->bytes_left;
+        consume(p, consumed);
+        read_bytes(p, input, consumed);
+    } else {
+        consume(p, 1);
+        read_varint_byte(p, *input);
+    }
+    if (p->status == BEP_OK)
+        drain_scopes(p);
+    return consumed;
+}
+
+static uint8_t *history_byte(const BepParser *p, uint16_t at)
+{
+    return p->history[at / BEP_LZ4_CHUNK] + (at % BEP_LZ4_CHUNK);
+}
+
+static uint16_t history_contiguous(uint16_t at)
+{
+    return (uint16_t)(BEP_LZ4_CHUNK - (at % BEP_LZ4_CHUNK));
+}
+
+static void read_decoded(BepParser *p, uint16_t at, uint16_t length)
+{
+    while (length && p->status == BEP_OK) {
+        uint16_t chunk = history_contiguous(at);
+        if (chunk > length)
+            chunk = length;
+        uint16_t consumed = read_protobuf(p, history_byte(p, at), chunk);
+        at += consumed;
+        length -= consumed;
+    }
+}
+
+static void lz4_match(BepParser *p, uint16_t length)
+{
+    /* Leave room for the final literal run. Copy forward for overlapping matches. */
+    uint32_t remaining = p->lz4_size - p->lz4_written;
+    if (remaining < 5 || length > remaining - 5) {
+        fail(p, BEP_BAD_MESSAGE);
+        return;
+    }
+    uint16_t at = (uint16_t)p->lz4_written;
+    uint16_t from = (uint16_t)(p->lz4_written - p->lz4_offset);
+    for (uint16_t i = 0; i < length; ++i)
+        *history_byte(p, (uint16_t)(at + i)) = *history_byte(p, from++);
+    p->lz4_written += length;
+    read_decoded(p, at, length);
+}
+
+static uint16_t lz4_read(BepParser *p, const uint8_t *input, uint16_t length)
+{
+    uint8_t byte = *input;
+    uint16_t consumed = 1;
+    switch (p->lz4_step) {
+    case LZ4_TOKEN:
+        p->lz4_token = byte;
+        p->lz4_length = byte >> 4;
+        p->lz4_step = p->lz4_length == 15 ? LZ4_LITERAL_EXT :
+                      p->lz4_length ? LZ4_LITERALS : LZ4_OFFSET_LOW;
+        break;
+    case LZ4_LITERAL_EXT:
+        if (p->lz4_length + byte > p->lz4_size - p->lz4_written)
+            goto malformed;
+        p->lz4_length += byte;
+        if (byte != 255)
+            p->lz4_step = LZ4_LITERALS;
+        break;
+    case LZ4_MATCH_EXT:
+        /* Expand as each extension byte arrives to bound the work per feed. */
+        lz4_match(p, byte);
+        if (byte != 255)
+            p->lz4_step = LZ4_TOKEN;
+        break;
+    case LZ4_LITERALS: {
+        consumed = length;
+        uint16_t at = (uint16_t)p->lz4_written;
+        uint16_t space = history_contiguous(at);
+        if (p->lz4_length > p->lz4_size - p->lz4_written)
+            goto malformed;
+        if (consumed > p->lz4_length)
+            consumed = (uint16_t)p->lz4_length;
+        if (consumed > p->lz4_input)
+            consumed = (uint16_t)p->lz4_input;
+        if (consumed > space)
+            consumed = space;
+        memcpy(history_byte(p, at), input, consumed);
+        p->lz4_written += consumed;
+        p->lz4_length -= consumed;
+        if (!p->lz4_length)
+            p->lz4_step = LZ4_OFFSET_LOW;
+        read_decoded(p, at, consumed);
+        break;
+    }
+    case LZ4_OFFSET_LOW:
+        p->lz4_offset = byte;
+        p->lz4_step = LZ4_OFFSET_HIGH;
+        break;
+    case LZ4_OFFSET_HIGH: {
+        p->lz4_offset |= (uint16_t)byte << 8;
+        if (!p->lz4_offset || p->lz4_offset > p->lz4_written ||
+            p->lz4_size - p->lz4_written < 12)
+            goto malformed;
+        uint16_t match = (p->lz4_token & 15) + 4;
+        lz4_match(p, match);
+        p->lz4_step = match == 19 ? LZ4_MATCH_EXT : LZ4_TOKEN;
+        break;
+    }
+    }
+    p->lz4_input -= consumed;
+    if (!p->lz4_input && p->status == BEP_OK) {
+        if (p->lz4_step != LZ4_OFFSET_LOW || p->lz4_written != p->lz4_size)
+            goto malformed;
+        p->lz4_step = LZ4_NONE;
+        drain_scopes(p);
+    }
+    return consumed;
+
+malformed:
+    fail(p, BEP_BAD_MESSAGE);
+    return consumed ? consumed : 1;
+}
+
 BepStatus bep_parser_feed(BepParser *p, const void *bytes, uint16_t length)
 {
     const uint8_t *input = bytes;
@@ -624,20 +786,15 @@ BepStatus bep_parser_feed(BepParser *p, const void *bytes, uint16_t length)
         return fail(p, BEP_BAD_MESSAGE);
     while (length && p->status == BEP_OK) {
         uint16_t consumed = 1;
-        if (p->state != PROTOBUF) {
-            read_prefix(p, *input);
-        } else if (p->step == BYTES) {
-            consumed = length;
-            if (p->bytes_left < consumed)
-                consumed = (uint16_t)p->bytes_left;
-            consume(p, consumed);
-            read_bytes(p, input, consumed);
+        if (p->lz4_step != LZ4_NONE) {
+            consumed = lz4_read(p, input, length);
+        } else if (p->state == PROTOBUF) {
+            consumed = read_protobuf(p, input, length);
         } else {
-            consume(p, 1);
-            read_varint_byte(p, *input);
+            read_prefix(p, *input);
+            if (p->status == BEP_OK)
+                drain_scopes(p);
         }
-        if (p->status == BEP_OK)
-            drain_scopes(p);
         input += consumed;
         length -= consumed;
     }

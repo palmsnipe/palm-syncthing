@@ -717,12 +717,22 @@ index_error:
     return !Fail(job, "Could not write the SD index.", job->incoming->error);
 }
 
+static UInt8 *AllocateHistory(void *context, UInt16 slot)
+{
+    SyncJob *job = context;
+    UInt32 freeBytes, largest;
+    if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) != errNone ||
+        freeBytes < BEP_LZ4_CHUNK + RX_HEAP_RESERVE || largest < BEP_LZ4_CHUNK)
+        return NULL;
+    return MemPtrNew(BEP_LZ4_CHUNK);
+}
+
 static Boolean BeginBep(SyncJob *job)
 {
 #ifdef PALMSYNCTHING_BENCHMARK
     job->tlsDone = TimGetTicks();
 #endif
-    Protocol(job, parser_init)(&job->parser, job->identity->fingerprint, job->settings->peer, Receive, job);
+    Protocol(job, parser_init)(&job->parser, job->identity->fingerprint, job->settings->peer, Receive, job, AllocateHistory);
     UInt32 now = TimGetSeconds();
     int64_t unixTime = now >= PALM_UNIX_EPOCH ? now - PALM_UNIX_EPOCH : 0;
     unixTime -= ((Int16)PrefGetPreference(prefTimeZone) +
@@ -882,7 +892,9 @@ static Boolean ReadTls(SyncJob *job)
     if (status == BEP_OK) return true;
     if (job->error) return false;
     if (status == BEP_COMPRESSED)
-        return Fail(job, "Set device compression to Never in Syncthing.", 0);
+        return Fail(job, "Peer uses unsupported compression.", 0);
+    if (status == BEP_NO_MEMORY)
+        return Fail(job, "Low memory. Set peer compression to Never.", 0);
     return Fail(job, "Malformed Syncthing message.", status);
 }
 
@@ -1881,6 +1893,8 @@ void sync_free(SyncJob *job)
     storage_close(&job->transfer.storage);
     storage_close(&job->indexStorage);
     if (job->recordRx) MemPtrFree(job->recordRx);
+    for (UInt16 i = 0; i < BEP_LZ4_CHUNKS; ++i)
+        if (job->parser.history[i]) MemPtrFree(job->parser.history[i]);
     if (job->responseFile) VFSFileClose(job->responseFile);
     MemPtrFree(job);
 }

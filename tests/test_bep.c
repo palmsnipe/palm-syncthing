@@ -61,6 +61,13 @@ static int collect(void *context, BepEvent event, const void *data, uint16_t len
     return 0;
 }
 
+static uint8_t history[BEP_LZ4_CHUNKS][BEP_LZ4_CHUNK];
+static uint8_t *allocate_history(void *context, uint16_t slot)
+{
+    (void)context;
+    return history[slot];
+}
+
 static void hello(BepParser *p, Events *e, uint16_t chunk)
 {
     uint8_t wire[BEP_TX_CAPACITY];
@@ -70,7 +77,7 @@ static void hello(BepParser *p, Events *e, uint16_t chunk)
     assert(memcmp(wire, "\x2e\xa7\xd9\x0b\x00\x1e", 6) == 0);
     assert(memcmp(wire + n - 4, "\x20\x01\x28\x7b", 4) == 0);
     memset(e, 0, sizeof(*e));
-    bep_parser_init(p, local, peer, collect, e);
+    bep_parser_init(p, local, peer, collect, e, allocate_history);
     while (offset < n) {
         uint16_t piece = (uint16_t)(n - offset);
         if (piece > chunk)
@@ -219,13 +226,76 @@ static void test_frames(void)
     assert(bep_parser_feed(&p, wire, 1) == BEP_BAD_MESSAGE);
 }
 
+static void put_be32(uint8_t *out, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        out[i] = (uint8_t)(value >> (24 - 8 * i));
+}
+
+static void test_lz4(void)
+{
+    BepParser p;
+    Events e;
+    /* Compressed Response: id=7, data="abcabcabcab". The final token's
+     * low nibble is deliberately nonzero and must be ignored. */
+    uint8_t response[] = {
+        0, 4, 8, 4, 16, 1, 0, 0, 0, 21, 0, 0, 0, 15,
+        0xff, 0, 8, 7, 18, 11, 'a', 'b', 'c', 'a', 'b', 'c', 'a', 'b', 'c', 'a', 'b'
+    };
+    uint8_t index[] = {
+        0, 4, 8, 1, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x5f, 0x7a, 0xf0, 0xa2, 0x04, 'x', 1, 0
+    };
+    uint8_t wire[512];
+    memcpy(wire, index, sizeof(index));
+    unsigned used = sizeof(index);
+    /* Unknown length-delimited field of 70,000 bytes, mostly an overlapping
+     * match with offset 1. The decoded stream wraps the 64 KiB history. */
+    unsigned extra = 69999 - 19;
+    while (extra >= 255) {
+        wire[used++] = 255;
+        extra -= 255;
+    }
+    wire[used++] = (uint8_t)extra;
+    const uint8_t tail[] = {0x50, 10, 3, 'a', 'b', 'c'};
+    memcpy(wire + used, tail, sizeof(tail));
+    used += sizeof(tail);
+    put_be32(wire + 6, used - 10);
+    put_be32(wire + 10, 70009);
+    hello(&p, &e, 32);
+    one_byte_at_a_time(&p, wire, (uint16_t)(used - 1));
+    assert(bep_parser_finish(&p) == BEP_TRUNCATED && !e.index_end);
+    assert(bep_encode_ping(wire + used, (uint16_t)(sizeof(wire) - used)) == 8);
+    assert(bep_parser_feed(&p, wire + used - 1, 9) == BEP_OK);
+    assert(e.index_end == 1 && strcmp(e.index.folder, "abc") == 0 && e.pings == 1);
+
+    /* Refuse invalid offsets and output lengths without completing the frame. */
+    for (unsigned i = 0; i < 3; ++i) {
+        hello(&p, &e, 32);
+        wire[20] = i == 0 ? 0 : (i == 1 ? 6 : 1);
+        put_be32(wire + 10, i == 2 ? 70010 : 70009);
+        assert(bep_parser_feed(&p, wire, (uint16_t)used) == BEP_BAD_MESSAGE);
+        assert(!e.index_end);
+    }
+
+    hello(&p, &e, 32);
+    one_byte_at_a_time(&p, response, sizeof(response));
+    assert(e.response_end == 1 && e.response.id == 7 && e.data_length == 11);
+    assert(memcmp(e.data, "abcabcabcab", 11) == 0);
+
+    hello(&p, &e, 32);
+    p.alloc_history = NULL;
+    assert(bep_parser_feed(&p, response, sizeof(response)) == BEP_NO_MEMORY);
+    assert(!e.response_begin);
+}
+
 static void test_malformed(void)
 {
     BepParser p;
     Events e;
     uint8_t wire[BEP_TX_CAPACITY];
     uint16_t n;
-    const uint8_t compressed[] = {0, 2, 0x10, 1};
+    const uint8_t compressed[] = {0, 2, 0x10, 2};
     const uint8_t bad_length[] = {0, 2, 8, 1, 0, 0, 0, 2, 0x12, 0x01};
     const uint8_t split_key[] = {0, 2, 8, 1, 0, 0, 0, 5, 0x12, 1, 0x80, 0x08, 0};
     const uint8_t repeated_data[] = {0, 2, 8, 4, 0, 0, 0, 4, 0x12, 0, 0x12, 0};
@@ -366,6 +436,7 @@ int main(void)
     test_versions();
     test_frames();
     test_malformed();
+    test_lz4();
     test_largest_block();
     puts("BEP tests passed");
     return 0;

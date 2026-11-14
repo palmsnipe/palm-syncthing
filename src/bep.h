@@ -15,13 +15,16 @@
 #define BEP_BLOCK_MAX UINT32_C(16777216)
 #define BEP_FRAME_MAX UINT32_C(500000000)
 #define BEP_TX_CAPACITY 512
+#define BEP_LZ4_CHUNK UINT32_C(16384)
+#define BEP_LZ4_CHUNKS 4
 
 typedef enum {
     BEP_OK = 0,
     BEP_BAD_MESSAGE,
     BEP_COMPRESSED,
     BEP_STOPPED,
-    BEP_TRUNCATED
+    BEP_TRUNCATED,
+    BEP_NO_MEMORY
 } BepStatus;
 
 typedef enum {
@@ -125,10 +128,14 @@ int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64
 
 /* Data is borrowed for the duration of the callback. FILE_BEGIN carries the
  * current BepIndex. Other BEGIN events and PING have no payload. RESPONSE_DATA
- * is a subspan of the input. Wait for the matching END event to validate the
- * enclosing frame before committing file changes. */
+ * points into the input or the decompression history. Wait for the matching
+ * END event to validate the enclosing frame before committing file changes. */
 typedef int (*BepSink)(void *context, BepEvent event, const void *data,
                        uint16_t length);
+
+/* Return BEP_LZ4_CHUNK bytes for the requested history slot. Each slot is
+ * allocated at most once per parser and released by the caller. */
+typedef uint8_t *(*BepAllocHistory)(void *context, uint16_t slot);
 
 /* Allocate with application state. Fields below are private to the codec. */
 typedef struct {
@@ -140,6 +147,11 @@ typedef struct {
     BepSink sink;
     void *context;
     BepStatus status;
+    BepAllocHistory alloc_history;
+    uint8_t *history[BEP_LZ4_CHUNKS];
+    uint32_t lz4_input, lz4_size, lz4_written, lz4_length;
+    uint16_t lz4_offset;
+    uint8_t lz4_step, lz4_token;
     uint32_t prefix;
     uint32_t type;
     uint32_t compression;
@@ -173,7 +185,7 @@ typedef struct {
 void bep_parser_init(BepParser *parser,
                      const uint8_t local_id[BEP_ID_SIZE],
                      const uint8_t peer_id[BEP_ID_SIZE], BepSink sink,
-                     void *context);
+                     void *context, BepAllocHistory alloc_history);
 BepStatus bep_parser_feed(BepParser *parser, const void *bytes, uint16_t length);
 BepStatus bep_parser_finish(const BepParser *parser);
 
