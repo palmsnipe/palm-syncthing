@@ -437,10 +437,15 @@ static void catalog_path(const PalmStorage *store, Char *output, const Char *pat
 static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecord *record, Boolean *found)
 {
     Char bucket[INTERNAL_PATH_SIZE];
-    UInt8 storedHash[STORAGE_DIGEST_SIZE], computedHash[STORAGE_DIGEST_SIZE];
+    UInt8 computedHash[STORAGE_DIGEST_SIZE];
     FileRef file = vfsInvalidFileRef;
     UInt32 size = 0;
-    CatalogRecord item;
+    struct {
+        CatalogRecord item;
+        UInt8 hash[STORAGE_DIGEST_SIZE];
+    } row;
+    _Static_assert(sizeof(row) == sizeof(row.item) + sizeof(row.hash),
+                   "Catalog rows must match the existing on-card format");
     Err error;
     catalog_path(store, bucket, path);
     error = VFSFileOpen(store->volume, bucket, vfsModeRead, &file);
@@ -448,24 +453,23 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecor
     if (missing(error)) return errNone;
     if (error != errNone) return error;
     error = VFSFileSize(file, &size);
-    while (error == errNone && size >= sizeof(item) + sizeof(storedHash)) {
+    while (error == errNone && size >= sizeof(row)) {
         Sha256 hash;
-        error = read_exact(file, &item, sizeof(item));
-        if (error == errNone) error = read_exact(file, storedHash, sizeof(storedHash));
+        error = read_exact(file, &row, sizeof(row));
         if (error != errNone) break;
         sha256_init(&hash);
-        sha256_update(&hash, &item, sizeof(item));
+        palm_sha256_update(&store->nativeHash, &hash, &row.item, sizeof(row.item));
         sha256_final(&hash, computedHash);
-        if (!digest_equal(storedHash, computedHash) || item.path[STORAGE_PATH_MAX] != 0 ||
-            !storage_path_valid(item.path)) {
+        if (!digest_equal(row.hash, computedHash) || row.item.path[STORAGE_PATH_MAX] != 0 ||
+            !storage_path_valid(row.item.path)) {
             error = vfsErrBadData;
             break;
         }
-        if (StrCompare(path, item.path) == 0) {
-            *record = item;
+        if (StrCompare(path, row.item.path) == 0) {
+            MemMove(record, &row.item, sizeof(*record));
             *found = true;
         }
-        size -= sizeof(item) + sizeof(storedHash);
+        size -= sizeof(row);
     }
     return finish_handle(file, error);
 }

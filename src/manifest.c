@@ -48,15 +48,17 @@ static UInt8 Fold(UInt8 value)
     return value >= 'A' && value <= 'Z' ? value + 'a' - 'A' : value;
 }
 
-static UInt16 Bucket(const Char *name)
+static UInt32 PathHash(const Char *name)
 {
     UInt32 hash = 2166136261UL;
     while (*name) {
         hash ^= Fold((UInt8)*name++);
         hash *= 16777619UL;
     }
-    return (UInt16)(hash & (MANIFEST_BUCKETS - 1));
+    return hash;
 }
+
+#define Bucket(name) (PathHash(name) & (MANIFEST_BUCKETS - 1))
 
 static Boolean SamePath(const Char *a, const Char *b)
 {
@@ -72,6 +74,30 @@ static Boolean ReadEntry(FileRef file, UInt32 offset, ManifestEntry *entry)
     return ReadAt(file, offset, entry, sizeof(*entry)) &&
         entry->checksum == Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0) &&
         !entry->file.name[BEP_PATH_MAX];
+}
+
+/* The append-only manifest keeps earlier links stable. Remember validated
+ * links so unrelated names in the same bucket don't require a VFS read.
+ * Matching hashes still require the complete entry and exact name checks. */
+static Boolean ReadLink(Manifest *manifest, UInt32 offset, UInt32 pathHash,
+                        ManifestEntry *entry, UInt32 *older, Boolean *possible)
+{
+    if (offset >= manifest->end || manifest->end - offset < sizeof(*entry)) return false;
+    ManifestLink *cached = manifest->links ?
+        &manifest->links[(offset * 2654435761UL) >> (32 - MANIFEST_CACHE_BITS)] : NULL;
+    if (cached && cached->offset == offset && cached->pathHash != pathHash) {
+        *older = cached->older;
+        *possible = false;
+        return true;
+    }
+    if (!ReadEntry(manifest->file, offset, entry) || entry->older >= offset ||
+        entry->blocks > (manifest->end - offset - sizeof(*entry)) / sizeof(BepBlock))
+        return false;
+    *older = entry->older;
+    UInt32 hash = PathHash(entry->file.name);
+    *possible = hash == pathHash;
+    if (cached) *cached = (ManifestLink){offset, *older, hash};
+    return true;
 }
 
 static UInt32 HeaderChecksum(const ManifestCheckpoint *checkpoint)
@@ -235,19 +261,26 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
     if (!entry->file.name_valid) return manifestFile;
 
     ManifestEntry probe;
-    UInt32 link = manifest->buckets[Bucket(entry->file.name)];
+    UInt32 pathHash = PathHash(entry->file.name);
+    UInt32 link = manifest->buckets[pathHash & (MANIFEST_BUCKETS - 1)];
     while (link) {
-        if (link >= manifest->end || !ReadEntry(manifest->file, link, &probe) ||
-            (probe.older && probe.older >= link))
+        UInt32 older;
+        Boolean possible;
+        if (link == manifest->current) {
+            if (entry->older >= link) return manifestIo;
+            link = entry->older;
+            continue;
+        }
+        if (!ReadLink(manifest, link, pathHash, &probe, &older, &possible))
             return manifestIo;
-        if (link != manifest->current && SamePath(entry->file.name, probe.file.name)) {
+        if (possible && SamePath(entry->file.name, probe.file.name)) {
             if (StrCompare(entry->file.name, probe.file.name) == 0) {
                 if (link > manifest->current) return manifestSkip;
             } else if (!probe.file.deleted && !probe.file.invalid) {
                 return manifestCollision;
             }
         }
-        link = probe.older;
+        link = older;
     }
     return manifestFile;
 }
@@ -272,16 +305,16 @@ Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry
 Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
                               Boolean *found)
 {
-    UInt32 offset = manifest->buckets[Bucket(path)];
+    UInt32 pathHash = PathHash(path);
+    UInt32 offset = manifest->buckets[pathHash & (MANIFEST_BUCKETS - 1)];
     *found = false;
     while (offset) {
         ManifestEntry candidate;
-        if (offset >= manifest->end || manifest->end - offset < sizeof(candidate) ||
-            !ReadEntry(manifest->file, offset, &candidate) ||
-            candidate.older >= offset ||
-            candidate.blocks > (manifest->end - offset - sizeof(candidate)) / sizeof(BepBlock))
+        UInt32 older;
+        Boolean possible;
+        if (!ReadLink(manifest, offset, pathHash, &candidate, &older, &possible))
             return false;
-        if (SamePath(candidate.file.name, path)) {
+        if (possible && SamePath(candidate.file.name, path)) {
             if (StrCompare(candidate.file.name, path) == 0) {
                 if (!*found) {
                     *found = true;
@@ -292,7 +325,7 @@ Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntr
                 return false;
             }
         }
-        offset = candidate.older;
+        offset = older;
     }
     return true;
 }

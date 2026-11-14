@@ -123,6 +123,7 @@ struct SyncJob {
     UInt32 responseSize, lastServed;
     UInt16 responseVolume, responseHeader, responseAt, responseEnd;
     Boolean triedRecordRx;
+    ManifestLink *manifestLinks;
     UInt32 lastOffer;
 };
 
@@ -1052,6 +1053,20 @@ static Boolean StartLocal(SyncJob *job)
                       &scan->sequence, &entries))
         return FolderFail(job, "Could not open the Palm file index.", 0);
     if (!job->scanLocal) return true;
+    if (transfer->entries + entries >= 64) {
+        const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
+        UInt32 freeBytes, largest;
+        EnsureRecordBuffer(job);
+        if (!job->manifestLinks &&
+            MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+            freeBytes >= size + RX_HEAP_RESERVE && largest >= size)
+            job->manifestLinks = MemPtrNew(size);
+        if (job->manifestLinks) {
+            MemSet(job->manifestLinks, size, 0);
+            transfer->manifest.links = job->manifestLinks;
+            scan->manifest.links = job->manifestLinks + MANIFEST_CACHE_SLOTS;
+        }
+    }
     result = storage_open_directory(&transfer->storage, "", &scan->directories[0]);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
     scan->depth = 1;
@@ -1710,6 +1725,10 @@ void sync_next_folder(SyncJob *job)
     }
     CloseLocal(&job->transfer.local);
     storage_close(&job->transfer.storage);
+    if (job->manifestLinks) {
+        MemPtrFree(job->manifestLinks);
+        job->manifestLinks = NULL;
+    }
     MemSet(&job->transfer, sizeof(job->transfer), 0);
     ++job->active;
 }
@@ -1963,6 +1982,7 @@ void sync_free(SyncJob *job)
     storage_close(&job->transfer.storage);
     storage_close(&job->indexStorage);
     if (job->recordRx) MemPtrFree(job->recordRx);
+    if (job->manifestLinks) MemPtrFree(job->manifestLinks);
     for (UInt16 i = 0; i < BEP_LZ4_CHUNKS; ++i)
         if (job->parser.history[i]) MemPtrFree(job->parser.history[i]);
     if (job->responseFile) VFSFileClose(job->responseFile);

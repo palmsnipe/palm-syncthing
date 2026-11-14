@@ -5,8 +5,8 @@ the share to an empty 64 MiB FAT16 card, then syncs again without changes.
 Both sides use Send & Receive, with Metadata Only compression on the
 desktop. CloudpilotEmu runs the TX at 300 MIPS over host loopback. The
 benchmark uses the PalmTLS 0.1.4 PRC with emulator-only randomness used
-in the previous benchmark and profiles the PalmSyncthing code from
-`bd356a7`.
+in the previous benchmark. The baseline profiles the PalmSyncthing code
+from `bd356a7` with the instrumentation committed in `a197952`.
 
 The two workloads have the same 8 MiB of content: 512 files of 16 KiB
 across eight directories, and eight files of 1 MiB. The runner verifies
@@ -27,6 +27,21 @@ Median Palm seconds across three download/unchanged pairs per workload.
 | ↳ Check exact paths and load recorded baselines | 13.52 s | 0.10 s |
 | Read and hash file contents across both passes | 10.23 s | 14.19 s |
 
+The lookup optimization was measured with the same fixtures and settings.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| 512 files, fresh sync | 62.25 s | 59.25 s |
+| 512 files, unchanged sync | 61.59 s | 45.87 s |
+| ↳ Compare local files with indexes and catalog | 15.53 s | 8.56 s |
+| ↳ Walk peer index and prepare files | 18.29 s | 10.83 s |
+| 8 files, fresh sync | 16.69 s | 16.69 s |
+| 8 files, unchanged sync | 17.60 s | 17.65 s |
+| ↳ Read and hash file contents across both passes | 14.19 s | 14.28 s |
+
+See the [512-file rerun](many-files-after.csv) and the
+[eight-file rerun](large-files-after.csv).
+
 The first pass through an unchanged Send & Receive folder scans the SD
 card, computes two digests per file, and compares the result with the
 Palm index, peer index, and installation catalog. The app then checks
@@ -34,12 +49,12 @@ for deletions, walks the local index for changes to offer, and walks
 the peer index. That last pass checks the exact FAT names and hashes
 existing copies again before accepting or replacing them.
 
-For folders with many small files, start by reducing metadata work. In
-particular, profile the manifest bucket chains and catalog reads within
-the comparison step. An index or cache for the current pass could reduce
-repeated SD seeks without relying on FAT timestamps. Avoiding a second
-full content read is a separate opportunity, particularly for large files;
-a replacement still needs to verify the exact file it will overwrite.
+The optimized build uses an optional 24 KiB cache for validated links in the
+local and peer indexes on larger folders. A cache hit for a different name
+can advance to the next record without an SD read. A matching hash still
+requires a full record read and name comparison. Catalog lookups read each
+record and its checksum together and verify the checksum with the native
+SHA-256 implementation when available. Both use the existing disk formats.
 
 The benchmark build suppresses outgoing file announcements and block
 serving. It measures local checks in a manual full pass, not uploading,

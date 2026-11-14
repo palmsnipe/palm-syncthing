@@ -5,6 +5,12 @@
 #include "storage.h"
 
 #define MANIFEST_BUCKETS 64
+#define MANIFEST_CACHE_BITS 10
+#define MANIFEST_CACHE_SLOTS (1U << MANIFEST_CACHE_BITS)
+
+typedef struct {
+    UInt32 offset, older, pathHash;
+} ManifestLink;
 
 typedef struct {
     BepFile file;
@@ -18,6 +24,7 @@ typedef struct {
 
 typedef struct {
     FileRef file;
+    ManifestLink *links; /* Optional zeroed cache owned by the folder pass. */
     Err error;
     UInt32 buckets[MANIFEST_BUCKETS];
     UInt32 end;
