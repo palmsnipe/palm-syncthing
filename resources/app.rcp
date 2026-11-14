@@ -11,7 +11,7 @@ HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
 FORM ID MainForm AT (0 0 160 160)
 MENUID MainMenu
 BEGIN
-    TITLE "PalmSyncthing"
+    TITLE "Syncthing"
     PUSHBUTTON "Sync" ID SyncTab AT (5 17 48 14) GROUP 1
     PUSHBUTTON "Folders" ID FoldersTab AT (56 17 48 14) GROUP 1
     PUSHBUTTON "Devices" ID DevicesTab AT (107 17 48 14) GROUP 1
@@ -214,6 +214,6 @@ BEGIN
     BITMAP "icons/launcher-small-color-2x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 144
 END
 
-APPLICATIONICONNAME ID AppName "PalmSyncthing"
+APPLICATIONICONNAME ID AppName "Syncthing"
 VERSION ID AppVersion AppVersionText
 STRING ID AppVersion AppVersionText
