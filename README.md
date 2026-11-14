@@ -90,7 +90,10 @@ The same Folder ID can be configured on different devices with separate destinat
 
 The **Devices** tab shows up to six paired peers by their Device ID prefix and address.
 Select a peer and tap **Edit** to see its full ID or update its address. The connection
-icon shows a check when connected, dots while connecting, and a cross when offline.
+icon shows a check when connected, dots while connecting, and a dash when
+there's no active connection. The selected peer shows its last connection
+time since you opened the app. PalmSyncthing only connects during a sync, so
+the desktop dashboard shows the Palm as disconnected when idle.
 On the **Sync** tab,
 the progress bar tracks the active folder's entries and the screen shows the current file and its
 transfer progress. The Palm reports completion because it does not advertise its local

@@ -961,12 +961,17 @@ void sync_status(const SyncJob *job, Char *out)
     }
 }
 
+Boolean sync_peer_connected(const SyncJob *job)
+{
+    return job->configured && !job->finish;
+}
+
 void sync_progress(const SyncJob *job, SyncProgress *progress)
 {
     const FolderTransfer *transfer = &job->transfer;
     MemSet(progress, sizeof(*progress), 0);
     progress->peerName = job->peerName;
-    progress->authenticated = job->state >= JOB_BEP && !job->finish;
+    progress->authenticated = sync_peer_connected(job);
     progress->hasTotal = transfer->indexed;
     progress->completed = transfer->done && !transfer->error && !job->error && !job->stop;
     progress->checked = transfer->processed;

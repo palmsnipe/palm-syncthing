@@ -54,6 +54,7 @@ const Char *sync_generate_identity(SyncIdentity *identity);
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const SyncFolder *folders, UInt16 count, const Char **error);
 Boolean sync_step(SyncJob *job);
+Boolean sync_peer_connected(const SyncJob *job);
 /* While running, report a finished folder before advancing to the next one. */
 Boolean sync_folder_finished(const SyncJob *job);
 void sync_next_folder(SyncJob *job);

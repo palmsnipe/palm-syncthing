@@ -97,6 +97,8 @@ typedef struct {
     Char status[152];
     Char report[224];
     Char peerNames[MAX_PEERS][64];
+    UInt32 peerLastConnected[MAX_PEERS];
+    Boolean notedPeerConnection;
     Char peerLabels[MAX_PEERS][32];
     Char *peerChoices[MAX_PEERS];
     Int16 editingPeer, chosenPeer, selectedPeer;
@@ -522,8 +524,7 @@ static void DrawConnectionState(Coord y, Boolean connected, Boolean connecting)
         WinDrawPixel(x + 3, y + 4);
         WinDrawPixel(x + 5, y + 4);
     } else {
-        WinDrawLine(x + 2, y + 2, x + 5, y + 5);
-        WinDrawLine(x + 5, y + 2, x + 2, y + 5);
+        WinDrawLine(x + 2, y + 4, x + 5, y + 4);
     }
 }
 
@@ -554,6 +555,22 @@ static void DrawDevices(const App *app, const SyncProgress *progress)
         Boolean active = app->job && app->activePeer == i;
         DrawConnectionState(54 + 11 * i, active && progress->authenticated, active);
     }
+    if (app->selectedPeer >= 0 && app->selectedPeer < (Int16)app->prefs.peerCount) {
+        UInt32 seen = app->peerLastConnected[app->selectedPeer];
+        if (seen) {
+            DateTimeType stamp;
+            Char time[timeStringLength];
+            Char label[32];
+            TimSecondsToDateTime(seen, &stamp);
+            TimeToAscii(stamp.hour, stamp.minute,
+                        (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
+            StrPrintF(label, "Last connected: %s", time);
+            TextLine(label, 5, 128, 150, stdFont);
+        } else {
+            TextLine("No connection this session", 5, 128, 150, stdFont);
+        }
+    }
+    TextLine("Connects during sync", 5, 142, 150, stdFont);
 }
 
 static void DrawFolders(const App *app)
@@ -607,13 +624,19 @@ static void DrawDashboard(App *app)
     WinPushDrawState();
     WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
     WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
-    if (app->tab == DevicesTab && app->prefs.peerCount)
-        content = (RectangleType){{139, 53}, {18, 79}};
-    WinEraseRectangle(&content, 0);
     if (app->tab == DevicesTab) {
+        if (app->prefs.peerCount) {
+            RectangleType badges = {{139, 53}, {18, 74}};
+            RectangleType notes = {{3, 127}, {154, 29}};
+            WinEraseRectangle(&badges, 0);
+            WinEraseRectangle(&notes, 0);
+        } else {
+            WinEraseRectangle(&content, 0);
+        }
         DrawDevices(app, &progress);
         goto done;
     }
+    WinEraseRectangle(&content, 0);
 
     if (app->tab == FoldersTab) {
         FntSetFont(stdFont);
@@ -717,7 +740,7 @@ static void UpdateControls(App *app)
     ShowObject(form, AddFolderButton, false);
     ShowObject(form, EditFolderButton, false);
     ShowObject(form, FolderDetailsButton, false);
-    RectangleType content = {{3, 33}, {154, 106}};
+    RectangleType content = {{3, 33}, {154, 124}};
     WinEraseRectangle(&content, 0);
     if (folders) {
         for (UInt16 i = 0; i < app->prefs.count; ++i) {
@@ -811,6 +834,7 @@ static void StartPeerGroup(App *app)
                 app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
         }
         if (app->job) {
+            app->notedPeerConnection = false;
             SetStatus(app, "Connecting...");
             return;
         }
@@ -877,6 +901,7 @@ static Boolean MainEvent(App *app, EventPtr event)
         if (event->data.lstSelect.listID == PairedList) {
             app->selectedPeer = event->data.lstSelect.selection;
             ShowObject(FrmGetActiveForm(), EditPeerButton, !app->job && app->selectedPeer >= 0);
+            app->redraw = true;
             return true;
         }
         if (event->data.lstSelect.listID != FolderList) return false;
@@ -1535,6 +1560,11 @@ static void EventLoop(App *app)
             Char status[152];
             EvtResetAutoOffTimer();
             Boolean running = sync_step(app->job);
+            if (running && !app->notedPeerConnection && sync_peer_connected(app->job)) {
+                app->notedPeerConnection = true;
+                app->peerLastConnected[app->activePeer] = TimGetSeconds();
+                app->redraw = true;
+            }
             sync_status(app->job, status);
             if (app->nextFolder < app->groupEnd && StrCompare(status, app->status) != 0)
                 SetStatus(app, status);
