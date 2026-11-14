@@ -8,7 +8,6 @@
 #define RX_RECORD_SIZE 16384
 #define RX_HEAP_RESERVE (64UL * 1024)
 #define TX_SIZE 2048
-#define DEFAULT_PORT 22000
 #define PALM_UNIX_EPOCH 2082844800UL
 
 typedef enum {
@@ -79,39 +78,6 @@ struct SyncJob {
     UInt8 *recordRx;
     Boolean triedRecordRx;
 };
-
-static Boolean ReadNumber(const Char **cursor, UInt32 max, UInt32 *value)
-{
-    const Char *p = *cursor;
-    UInt32 number = 0;
-    if (*p < '0' || *p > '9') return false;
-    do {
-        number = number * 10 + (UInt32)(*p++ - '0');
-        if (number > max) return false;
-    } while (*p >= '0' && *p <= '9');
-    *cursor = p;
-    *value = number;
-    return true;
-}
-
-Boolean sync_parse_address(const Char *input, UInt32 *address, UInt16 *port)
-{
-    UInt32 result = 0, n;
-    for (UInt16 i = 0; i < 4; ++i) {
-        if (i && *input++ != '.') return false;
-        if (!ReadNumber(&input, 255, &n)) return false;
-        result = (result << 8) | n;
-    }
-    n = DEFAULT_PORT;
-    if (*input == ':') {
-        ++input;
-        if (!ReadNumber(&input, 65535, &n)) return false;
-    }
-    if (*input || !n || !result || result >= 0xe0000000UL) return false;
-    *address = result;
-    *port = (UInt16)n;
-    return true;
-}
 
 void sync_close_random(SyncRandom *tls)
 {

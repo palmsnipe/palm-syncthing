@@ -30,7 +30,7 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o qrcodegen.o job.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o qrcodegen.o job.o peer_address.o discovery.o device_id.o bep.o storage.o sha256.o sha256_palm.o manifest.o)
 DEPS := $(OBJECTS:.o=.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
@@ -144,11 +144,15 @@ test-stylus-pairing: check-e2-session
 
 HOST_CC ?= cc
 host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
-	$(BUILD_DIR)/test_sha256_unrolled
+	$(BUILD_DIR)/test_sha256_unrolled $(BUILD_DIR)/test_discovery
 	$(BUILD_DIR)/test_bep
 	$(BUILD_DIR)/test_device_id
 	$(BUILD_DIR)/test_sha256
 	$(BUILD_DIR)/test_sha256_unrolled
+	$(BUILD_DIR)/test_discovery
+
+$(BUILD_DIR)/test_discovery: tests/test_discovery.c src/discovery.c src/discovery.h src/peer_address.c src/peer_address.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc $(filter %.c,$^) -o $@
 
 $(BUILD_DIR)/test_bep: tests/test_bep.c src/bep.c src/bep.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_bep.c src/bep.c -o $@

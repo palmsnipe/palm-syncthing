@@ -36,16 +36,34 @@ FORM ID SettingsForm AT (0 0 160 160)
 BEGIN
     TITLE "Sync Settings"
     LABEL "Address" ID 1011 AT (4 16)
-    FIELD ID AddressField AT (48 15 106 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 21
+    FIELD ID AddressField AT (48 15 93 12) EDITABLE UNDERLINED SINGLELINE MAXCHARS 21
     LABEL "Peer ID" ID 1013 AT (4 35)
-    BUTTON "Import SD" ID ImportPeerButton AT (98 31 56 14)
+    BUTTON "Find LAN peers" ID FindPeersButton AT (62 31 92 14)
     FIELD ID PeerField AT (4 47 150 34) EDITABLE UNDERLINED MULTIPLELINES MAXCHARS 80
     LABEL "My Device ID" ID 1014 AT (4 91)
     BUTTON "Collect seed" ID StylusButton AT (91 86 64 14)
     FIELD ID DeviceField AT (4 103 152 34) NONEDITABLE MULTIPLELINES MAXCHARS 63
-    BUTTON "Show ID QR" ID IdentityButton AT (50 142 78 14)
+    BUTTON "ID QR" ID IdentityButton AT (51 142 44 14)
+    BUTTON "Import SD" ID ImportPeerButton AT (101 142 54 14)
     BUTTON "Done" ID SettingsDoneButton AT (5 142 40 14)
-    GRAFFITISTATEINDICATOR AT (146 144)
+    GRAFFITISTATEINDICATOR AT (146 17)
+END
+
+FORM ID DiscoveryForm AT (0 0 160 160)
+BEGIN
+    TITLE "Find LAN peers"
+    LABEL "Tap a peer to review its ID." ID 1135 AT (5 17)
+    LIST "" ID DiscoveryList AT (5 35 150 72) VISIBLEITEMS 6
+    BUTTON "Back" ID DiscoveryBackButton AT (5 142 42 14)
+    BUTTON "Scan again" ID DiscoveryRetryButton AT (57 142 66 14)
+END
+
+ALERT ID DiscoveryConfirm
+CONFIRMATION
+BEGIN
+    TITLE "Check Device ID"
+    MESSAGE "Compare with Actions > Show ID in Syncthing:\n\n^1"
+    BUTTONS "Use peer" "Cancel"
 END
 
 FORM ID StylusForm AT (0 0 160 160)
@@ -61,7 +79,7 @@ ALERT ID StylusWarning
 CONFIRMATION
 BEGIN
     TITLE "Experimental pairing"
-    MESSAGE "Stylus randomness is unverified on physical E2 hardware. Continue for trial use?"
+    MESSAGE "Stylus randomness is unverified on physical hardware. Continue for trial use?"
     BUTTONS "Continue" "Cancel"
 END
 

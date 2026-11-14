@@ -27,26 +27,34 @@ make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
 The installable app is `build/PalmSyncthing.prc`. Install the ARM PalmTLS PRC with TLS 1.3
 and pinned-client support as a separate library.
 
-The normal builds support opt-in experimental pairing on the Tungsten E2.
+The normal builds offer opt-in experimental pairing on the Tungsten E2,
+Palm TX, and Zire 72. The Palm needs an IPv4 route to the Syncthing peer.
+On the TX, use Wi-Fi. On the Zire 72, use a network connection configured in
+Palm OS, such as Bluetooth dial-up networking through a gateway. If the
+connection routes TCP but does not forward LAN broadcasts, enter the peer's
+address and Device ID in Settings.
 In **Options → Settings → Collect seed**, accept the trial prompt and draw loops or change direction until the
 progress bar fills. Lift the stylus and tap **Use seed**. The Palm counts 256 move
 samples whose raw position and timing change during drawing. The app
 stores the Device ID and private key internally and keeps the random generator
 in RAM. Collect a fresh seed after leaving or resetting the app to sync again.
-The unpredictability of this input still needs to be measured on a physical E2.
+The unpredictability of this input still needs to be measured on physical hardware.
 
 ## Setup
 
-Collect a seed as described above before using the normal build on a Tungsten E2.
+Collect a seed as described above before syncing with the normal build.
 
-1. On the Palm, open **Options → Settings → Show ID QR**. Scan the code with
+1. On the Palm, open **Options → Settings → ID QR**. Scan the code with
    a QR reader and paste its text into **Add Remote Device** in Syncthing.
    Tap **Back** to see the Device ID as text. In Syncthing's advanced settings
    for the Palm, set **Compression** to **Never**.
 2. Share one or more regular, unencrypted folders with that device.
-3. In the Palm's Settings, enter the desktop's IPv4 address (optionally followed by
-   `:port`, default `22000`) and its Device ID, or tap **Import SD** to fill both
-   fields from a file. Review the values and tap **Done**.
+3. With **Local Discovery** enabled in Syncthing, put both devices on the same
+   IPv4 LAN and tap **Find LAN peers** in the Palm's Settings. Announcements may
+   take up to a minute to appear. Tap the peer and compare the full Device ID
+   with **Actions → Show ID** in Syncthing. Tap **Use peer**, then **Done**.
+   You can also enter the desktop's IPv4 address and Device ID by hand, or use
+   **Import SD**. The default TCP port is `22000`. Use `address:port` if needed.
 4. Under **Folders → Add**, enter the exact **Folder ID** shown in Syncthing,
    choose a mounted FAT SD card, and enter a directory name, such as `Books`.
    The app creates that directory at the top of the card. Each folder has its own
@@ -83,6 +91,11 @@ transfer progress. The Palm reports completion because it does not advertise its
 files to the peer. A remote rename
 downloads the new path and leaves the old path on the card. The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
+
+LAN discovery listens for Syncthing's IPv4 broadcasts on UDP port 21027.
+It fills in the desktop's address and Device ID. Adding the Palm's ID and
+sharing folders still happen in Syncthing. The Palm starts the sync connection
+and verifies the desktop's certificate against the saved Device ID.
 
 ## Emulator
 
@@ -125,6 +138,18 @@ To exercise stylus pairing with the ordinary app and library builds, use
 `make test-stylus-pairing E2_SESSION=/path/to/clean-e2.img SYNCTHING=/path/to/syncthing`.
 It drives the capture screen twice, verifies the same Device ID across an app
 relaunch, and checks the resulting files on a disposable FAT image.
+
+To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
+and provide the regular app and PalmTLS PRCs. Use a CloudpilotEmu build that
+forwards NetLib UDP binds in native network mode. The test listens on the host's
+UDP port 21027, so it needs that port free. It uses a temporary stock Syncthing
+instance and doesn't write a peer import file.
+
+Pass `--device tx` or `--device zire72` to the same runner with an initialized
+session for that model. The TX test attaches the card before launch. If the
+test session opens Date & Time after boot, pass `--initial-tap 35 306` to tap
+Done on the standard portrait display. The emulator's native networking
+tests IPv4 and TLS without using the handheld's physical radio.
 
 For the VFS recovery probe, run `make storage-probe` and install
 `build/storage-probe/StorageProbe.prc` on a session with a **blank disposable FAT card**.

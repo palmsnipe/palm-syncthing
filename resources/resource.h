@@ -36,10 +36,16 @@
 #define AppName 1000
 #define AppVersion 1000
 #define AppVersionText "0.2.0"
-#endif
 
 #define StylusButton 1110
 #define StylusForm 1111
 #define StylusAcceptButton 1112
 #define StylusCancelButton 1113
 #define StylusWarning 1114
+#define FindPeersButton 1130
+#define DiscoveryForm 1131
+#define DiscoveryList 1132
+#define DiscoveryBackButton 1133
+#define DiscoveryRetryButton 1134
+#define DiscoveryConfirm 1136
+#endif

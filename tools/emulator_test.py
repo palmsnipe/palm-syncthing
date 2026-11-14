@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise SD pairing import and multi-folder sync on an emulated Tungsten E2."""
+"""Exercise peer setup and multi-folder sync on an emulated Palm OS 5 device."""
 
 import argparse
 from contextlib import contextmanager, suppress
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 from benchmark import ROOT, Emulator, cli_path, configure_syncthing, stop, until
 
@@ -41,7 +42,7 @@ def mount_card(image, mount, readonly=False):
 
 
 def tap(emulator, x, y):
-    # Palm resource coordinates are 160x160; the E2 emulator accepts 320x320.
+    # These forms use 160x160 Palm coordinates on a 2x display.
     emulator.require(f"tap {2*x} {2*y}", "tap queued")
     time.sleep(0.5)
 
@@ -64,17 +65,26 @@ def open_settings(emulator):
     tap(emulator, 32, 21)
 
 
-def collect_stylus(emulator, output, label):
+def launch_app(emulator, name):
+    until(lambda: emulator.send(f"launch {name}", "launch successful", 2),
+          30, f"Could not launch {name}")
+
+
+def collect_stylus(emulator, output, label, device):
     open_settings(emulator)
     tap(emulator, 123, 93)  # Collect seed
     screenshot(emulator, output, f"{label}-warning")
     tap(emulator, 35, 146)  # Continue
     # A stroke command interpolates four events between each pair of points.
     # Allow for Palm OS coalescing move events within the gesture.
-    loop = (86, 106, 234, 106, 234, 211, 86, 211)
-    points = loop * 48 + loop[:2]
-    emulator.require("stroke " + " ".join(map(str, points)), "stroke queued")
-    time.sleep(21)
+    loop = [(86, 106), (234, 106), (234, 211), (86, 211)]
+    # The PXA270 emulator/ROM combination samples motion more reliably when
+    # each corner is held briefly. Split the drawing into manageable commands.
+    strokes, loops, dwell, duration = (1, 48, 1, 21) if device == "e2" else (3, 13, 6, 25)
+    points = [str(value) for point in loop * loops for _ in range(dwell) for value in point]
+    for _ in range(strokes):
+        emulator.require("stroke " + " ".join(points), "stroke queued")
+        time.sleep(duration)
     screenshot(emulator, output, f"{label}-captured")
     tap(emulator, 28, 149)  # Use seed
     time.sleep(2)
@@ -84,7 +94,7 @@ def collect_stylus(emulator, output, label):
 
 def get_palm_id(emulator, output):
     open_settings(emulator)
-    tap(emulator, 89, 149)  # Show ID QR
+    tap(emulator, 74, 149)  # Show ID QR
     time.sleep(1.5)
     path = screenshot(emulator, output, "device-id")
     palm_id = subprocess.check_output(
@@ -114,14 +124,21 @@ def loopback_port():
         return listener.getsockname()[1]
 
 
+def local_ipv4():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # Ask the routing table for the primary IPv4 address without sending data.
+        sock.connect(("192.0.2.1", 9))
+        return sock.getsockname()[0]
+
+
 def import_settings(emulator, output):
     open_settings(emulator)
-    tap(emulator, 124, 38)  # Import SD
+    tap(emulator, 132, 149)  # Import SD
     screenshot(emulator, output, "imported-settings")
     tap(emulator, 24, 149)  # Done
     # The subsequent transfer exercises the persisted credentials after a relaunch.
-    emulator.require("launch Launcher", "launch successful")
-    emulator.require("launch PalmSyncthing", "launch successful")
+    launch_app(emulator, "Launcher")
+    launch_app(emulator, "PalmSyncthing")
     time.sleep(1)
 
 
@@ -175,49 +192,78 @@ def verify_files(mount):
                                f"different bytes {different}")
 
 
-def run(args, work, emulator):
-    output = args.output
-    until(lambda: emulator.send("automation-status", "automation ready", 1), 30,
-          "Palm OS did not become ready")
-    time.sleep(3)
-    # Remove any card remembered by the supplied emulator session.
-    emulator.send("unmount", "no sd card mounted", timeout=1)
-    emulator.require("launch Launcher", "launch successful")
-    for prc in (args.library, args.prc):
-        emulator.require(f"install {cli_path(prc)}", "installation successful")
-    emulator.require("launch PalmSyncthing", "launch successful")
-    time.sleep(1.5)
-    if args.stylus:
-        collect_stylus(emulator, output, "first-seed")
-    palm_id = get_palm_id(emulator, output)
-
-    home, mount = work / "syncthing", work / "mount"
-    mount.mkdir()
-    port = loopback_port()
-    configure_syncthing(args.syncthing, home, palm_id, port, make_shares(work))
+def make_card(args, work, home, port):
     card = work / "card.dmg"
     subprocess.run(["hdiutil", "create", "-size", "64m", "-fs", "MS-DOS FAT16",
                     "-volname", "PALMSYNC", "-layout", "MBRSPUD", card],
                    check=True, stdout=subprocess.DEVNULL, timeout=30)
-    with mount_card(card, mount):
-        subprocess.run([sys.executable, ROOT / "tools/export_peer.py", mount, "127.0.0.1",
-                        "--port", str(port), "--home", home, "--syncthing", args.syncthing],
-                       check=True, stdout=subprocess.DEVNULL, timeout=30)
-    emulator.require(f"mount {cli_path(card)}", "CMD5")
-    time.sleep(2)
-    # Inserting the card can switch to the launcher.
-    emulator.require("launch PalmSyncthing", "launch successful")
-    time.sleep(1)
-    import_settings(emulator, output)
+    if not args.discovery:
+        with mount_card(card, work / "mount"):
+            subprocess.run([sys.executable, ROOT / "tools/export_peer.py", work / "mount",
+                            "127.0.0.1", "--port", str(port), "--home", home,
+                            "--syncthing", args.syncthing], check=True,
+                           stdout=subprocess.DEVNULL, timeout=30)
+    return card
+
+
+def run(args, work, emulator, port, startup_card, desktop_identity):
+    output = args.output
+    until(lambda: emulator.send("automation-status", "automation ready", 1), 30,
+          "Palm OS did not become ready")
+    time.sleep(3)
+    if args.initial_tap:
+        x, y = args.initial_tap
+        emulator.require(f"tap {x} {y}", "tap queued")
+        time.sleep(1)
+    # Remove any card remembered by the supplied emulator session.
+    if not startup_card:
+        emulator.send("unmount", "no sd card mounted", timeout=1)
+    launch_app(emulator, "Launcher")
+    for prc in (args.library, args.prc):
+        command = f"install {cli_path(prc)}"
+        until(lambda: emulator.send(command, "installation successful", 2),
+              30, f"Could not install {prc.name}")
+    launch_app(emulator, "PalmSyncthing")
+    time.sleep(1.5)
     if args.stylus:
+        collect_stylus(emulator, output, "first-seed", args.device)
+    palm_id = get_palm_id(emulator, output)
+
+    home, mount = work / "syncthing", work / "mount"
+    configure_syncthing(args.syncthing, home, palm_id, port, make_shares(work),
+                        desktop_identity)
+    if args.discovery:
+        path = home / "config.xml"
+        config = ET.parse(path)
+        options = config.getroot().find("options")
+        options.find("listenAddress").text = f"tcp4://{local_ipv4()}:{port}"
+        options.find("localAnnounceEnabled").text = "true"
+        config.write(path, encoding="utf-8")
+    if not startup_card:
+        card = make_card(args, work, home, port)
+        emulator.send(f"mount {cli_path(card)}", "CMD5", 3)
+        time.sleep(2)
+        # Inserting the card can switch to the launcher.
+        launch_app(emulator, "PalmSyncthing")
+        time.sleep(1)
+    if not args.discovery:
+        import_settings(emulator, output)
+    if args.stylus:
+        if startup_card and args.discovery:
+            launch_app(emulator, "Launcher")
+            launch_app(emulator, "PalmSyncthing")
+            time.sleep(1)
         if get_palm_id(emulator, output) != palm_id:
             raise RuntimeError("The Palm Device ID changed after relaunch")
         # The identity persists, but a fresh capture seeds this app launch.
-        collect_stylus(emulator, output, "second-seed")
-    add_folders(emulator)
-    screenshot(emulator, output, "folders")
-
+        collect_stylus(emulator, output, "second-seed", args.device)
     server_log = output / "syncthing.log"
+    if args.discovery:
+        open_settings(emulator)
+        tap(emulator, 110, 38)  # Find LAN peers
+    else:
+        add_folders(emulator)
+        screenshot(emulator, output, "folders")
     with server_log.open("w") as log:
         server = subprocess.Popen([args.syncthing, "serve", f"--home={home}",
                                    "--no-browser", "--no-restart", "--no-upgrade"],
@@ -225,6 +271,17 @@ def run(args, work, emulator):
         try:
             until(lambda: server_log.read_text().count("Completed initial scan") >= len(FOLDERS),
                   30, "Syncthing did not scan all test folders")
+            if args.discovery:
+                # The fresh Syncthing process announces when its listener is ready.
+                time.sleep(5)
+                screenshot(emulator, output, "discovered-peers")
+                tap(emulator, 60, 40)  # First peer
+                screenshot(emulator, output, "confirm-peer")
+                tap(emulator, 29, 146)  # Use peer
+                screenshot(emulator, output, "discovered-settings")
+                tap(emulator, 24, 149)  # Done
+                add_folders(emulator)
+                screenshot(emulator, output, "folders")
             sync_all(emulator, server_log, args.timeout)
             result = work / "result.img"
             emulator.require(f"save-sd {cli_path(result)}", "wrote SD image to")
@@ -240,11 +297,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emulator", type=Path, required=True, help="CloudpilotEmu cp-uarm binary")
     parser.add_argument("--syncthing", type=Path, required=True, help="stock Syncthing binary")
-    parser.add_argument("--session", type=Path, required=True, help="initialized, unpaired E2 session")
+    parser.add_argument("--device", choices=("e2", "tx", "zire72"), default="e2")
+    parser.add_argument("--initial-tap", nargs=2, type=int, metavar=("X", "Y"),
+                        help="dismiss a known startup dialog using emulator coordinates")
+    parser.add_argument("--session", type=Path, required=True, help="initialized, unpaired session")
     parser.add_argument("--prc", type=Path, required=True, help="PalmSyncthing PRC")
     parser.add_argument("--library", type=Path, required=True, help="ARM PalmTLS TLS 1.3 PRC")
     parser.add_argument("--stylus", action="store_true",
                         help="collect stylus input using ordinary app and TLS builds")
+    parser.add_argument("--discovery", action="store_true",
+                        help="select a peer announced by stock Syncthing instead of importing SD settings")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
     parser.add_argument("--timeout", type=int, default=60, help="Sync All timeout in seconds")
     args = parser.parse_args()
@@ -271,20 +333,32 @@ def main():
     # Resolve the workspace path through macOS's /var symlink before mounting.
     with tempfile.TemporaryDirectory(prefix="palmsyncthing-test-") as temporary:
         work = Path(temporary).resolve()
-        session = work / "e2.img"
+        session = work / "palm.img"
         shutil.copyfile(args.session, session)
+        (work / "mount").mkdir()
+        port = loopback_port()
+        startup_card = desktop_identity = None
+        if args.device == "tx":
+            # The TX emulator can warm boot when a card is inserted after launch.
+            if not args.discovery:
+                desktop_identity = work / "desktop-identity"
+                subprocess.run([args.syncthing, "generate", f"--home={desktop_identity}"],
+                               check=True, stdout=subprocess.DEVNULL, timeout=30)
+            startup_card = make_card(args, work, desktop_identity, port)
+        sd_args = ["--sd", str(startup_card)] if startup_card else []
         with (args.output / "emulator.log").open("w", buffering=1) as log:
-            emulator = Emulator([str(args.emulator), "--device", "e2", "--net-native",
-                                 "--no-sound", "--mips", "300", str(session)], log)
+            emulator = Emulator([str(args.emulator), "--device", args.device, "--net-native",
+                                 "--no-sound", "--mips", "300", *sd_args, str(session)], log)
             try:
-                run(args, work, emulator)
+                run(args, work, emulator, port, startup_card, desktop_identity)
             except Exception:
                 with suppress(Exception):
                     screenshot(emulator, args.output, "failure")
                 raise
             finally:
                 emulator.close()
-    print("PASS: Saved SD import and verified both folders byte-for-byte over one TLS connection.")
+    setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
+    print(f"PASS: {setup} and verified both folders byte-for-byte over one TLS connection.")
 
 
 if __name__ == "__main__":

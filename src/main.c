@@ -4,6 +4,7 @@
 #include <UIColor.h>
 #include <VFSMgr.h>
 #include "device_id.h"
+#include "discovery.h"
 #include "job.h"
 #include "resource.h"
 #include "vendor/qrcodegen/qrcodegen.h"
@@ -24,7 +25,7 @@
 #define PEER_FILE "/PALMSYNC.TXT"
 #define PEER_FILE_HEADER "PalmSyncthing Peer 1"
 #define PEER_FILE_MAX 128
-#define TUNGSTEN_E2_DEVICE_ID 0x5A697234UL
+#define MAX_DISCOVERED_PEERS 6
 
 typedef struct {
     Char address[22];
@@ -62,7 +63,17 @@ typedef struct {
     NativeFuncType *readStylus;
     UInt16 stylusCount, stylusPoints, stylusStrokeStart;
     Boolean stylusDown;
+    Boolean stylusPoll;
     Coord stylusX, stylusY;
+    Boolean discoveryLoaded, discoveryOpen, discoveryListening;
+    UInt16 discoveryNet;
+    NetSocketRef discoverySocket;
+    UInt32 discoveryStart;
+    const Char *discoveryStatus;
+    UInt16 discoveryCount;
+    DiscoveryPeer discovered[MAX_DISCOVERED_PEERS];
+    Char discoveryRows[MAX_DISCOVERED_PEERS][32];
+    Char *discoveryChoices[MAX_DISCOVERED_PEERS];
     SyncFolder queue[SYNC_MAX_FOLDERS];
     Char status[152];
     Char report[224];
@@ -191,8 +202,12 @@ static void ReadFields(App *app, FormType *form)
 
 static const Char *LoadPeer(App *app)
 {
-    if (!sync_parse_address(app->prefs.address, &app->settings.address, &app->settings.port))
+    uint32_t address;
+    uint16_t port;
+    if (!peer_parse_address(app->prefs.address, &address, &port))
         return "Enter an IPv4 address in Options > Settings.";
+    app->settings.address = address;
+    app->settings.port = port;
     if (!device_id_parse(app->prefs.peer, app->settings.peer) ||
         MemCmp(app->settings.peer, app->identity.fingerprint, 32) == 0)
         return "Enter the desktop Device ID in Settings.";
@@ -202,6 +217,24 @@ static const Char *LoadPeer(App *app)
 static void ShowNotice(const Char *message)
 {
     FrmCustomAlert(SetupAlert, message, "", "");
+}
+
+static Boolean FillPeer(const Char *address, const UInt8 digest[32])
+{
+    Char display[DEVICE_ID_TEXT_SIZE];
+    FormatDeviceField(digest, display);
+    MemHandle addressText = FieldText(address);
+    MemHandle peerText = FieldText(display);
+    if (!addressText || !peerText) {
+        if (addressText) MemHandleFree(addressText);
+        if (peerText) MemHandleFree(peerText);
+        ShowNotice("Not enough memory to fill peer settings.");
+        return false;
+    }
+    FrmSetFocus(FrmGetActiveForm(), noFocus);
+    SetFieldText(AddressField, addressText);
+    SetFieldText(PeerField, peerText);
+    return true;
 }
 
 static const Char *ReadPeerFile(Char text[PEER_FILE_MAX + 1])
@@ -265,10 +298,10 @@ static void ImportPeer(App *app)
         ShowNotice("Invalid PALMSYNC.TXT file.");
         return;
     }
-    UInt32 ip;
-    UInt16 port;
+    uint32_t ip;
+    uint16_t port;
     UInt8 digest[32];
-    if (StrLen(address) >= sizeof(app->prefs.address) || !sync_parse_address(address, &ip, &port)) {
+    if (StrLen(address) >= sizeof(app->prefs.address) || !peer_parse_address(address, &ip, &port)) {
         ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
         return;
     }
@@ -277,21 +310,7 @@ static void ImportPeer(App *app)
         return;
     }
 
-    Char display[DEVICE_ID_TEXT_SIZE];
-    FormatDeviceField(digest, display);
-    MemHandle addressText = FieldText(address);
-    MemHandle peerText = FieldText(display);
-    if (!addressText || !peerText) {
-        if (addressText) MemHandleFree(addressText);
-        if (peerText) MemHandleFree(peerText);
-        ShowNotice("Not enough memory to import settings.");
-        return;
-    }
-    FormType *form = FrmGetActiveForm();
-    FrmSetFocus(form, noFocus);
-    SetFieldText(AddressField, addressText);
-    SetFieldText(PeerField, peerText);
-    app->importedPeer = true;
+    if (FillPeer(address, digest)) app->importedPeer = true;
 }
 
 static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
@@ -900,13 +919,16 @@ static void ClearStylusSamples(App *app)
 
 static void StartStylus(App *app)
 {
-    UInt32 device = 0;
-    if (FtrGet(sysFtrCreator, sysFtrNumOEMDeviceID, &device) != errNone ||
-        device != TUNGSTEN_E2_DEVICE_ID) {
-        ShowNotice("Stylus seeding currently requires a Tungsten E2.");
+    UInt32 device = 0, rom = 0;
+    if (FtrGet(sysFtrCreator, sysFtrNumROMVersion, &rom) != errNone ||
+        (rom >> 24) != 5 ||
+        FtrGet(sysFtrCreator, sysFtrNumOEMDeviceID, &device) != errNone ||
+        (device != 'Zir4' && device != 'D050' && device != 'Zi72')) {
+        ShowNotice("Stylus seeding requires a Tungsten E2, Palm TX or Zire 72.");
         return;
     }
     if (FrmAlert(StylusWarning) != 0) return;
+    app->stylusPoll = device != 'Zir4';
     app->stylusArmlet = DmGetResource('armc', 2);
     if (app->stylusArmlet)
         app->readStylus = MemHandleLock(app->stylusArmlet);
@@ -940,6 +962,25 @@ static void DrawStylusCount(const App *app)
     CtlSetEnabled(Object(StylusAcceptButton), enough && !app->stylusDown);
 }
 
+static void SampleStylusMove(App *app, Coord x, Coord y, UInt32 tick)
+{
+    if (RctPtInRectangle(x, y, &stylusPad) &&
+        RctPtInRectangle(app->stylusX, app->stylusY, &stylusPad) &&
+        (x != app->stylusX || y != app->stylusY))
+        WinDrawLine(app->stylusX, app->stylusY, x, y);
+    app->stylusX = x;
+    app->stylusY = y;
+    const PalmTlsStylusSample *last = &app->stylusSamples[app->stylusCount - 1];
+    PointType raw = {0};
+    if (app->stylusPoints >= PALM_TLS_STYLUS_POINTS || tick == last->tick ||
+        PceNativeCall(app->readStylus, &raw) != errNone ||
+        (raw.x == last->rawX && raw.y == last->rawY)) return;
+    app->stylusSamples[app->stylusCount++] = (PalmTlsStylusSample){
+        .tick = tick, .rawX = raw.x, .rawY = raw.y, .phase = PALM_TLS_STYLUS_MOVE
+    };
+    if (++app->stylusPoints % 4 == 0) DrawStylusCount(app);
+}
+
 static Boolean CaptureStylus(App *app, const EventType *event)
 {
     if (FrmGetActiveFormID() != StylusForm || !app->stylusSamples) return false;
@@ -956,22 +997,17 @@ static Boolean CaptureStylus(App *app, const EventType *event)
         app->stylusStrokeStart = app->stylusCount;
         phase = PALM_TLS_STYLUS_DOWN;
         break;
-    case penMoveEvent: {
+    case penMoveEvent:
         if (!app->stylusDown) return false;
-        /* Draw even when a move repeats the last captured position or tick. */
-        if (RctPtInRectangle(event->screenX, event->screenY, &stylusPad) &&
-            RctPtInRectangle(app->stylusX, app->stylusY, &stylusPad))
-            WinDrawLine(app->stylusX, app->stylusY, event->screenX, event->screenY);
-        app->stylusX = event->screenX;
-        app->stylusY = event->screenY;
-
-        const PalmTlsStylusSample *last = &app->stylusSamples[app->stylusCount - 1];
-        if (app->stylusPoints >= PALM_TLS_STYLUS_POINTS || tick == last->tick ||
-            PceNativeCall(app->readStylus, &raw) != errNone ||
-            (raw.x == last->rawX && raw.y == last->rawY)) return true;
-        app->stylusPoints++;
-        phase = PALM_TLS_STYLUS_MOVE;
-        break;
+        SampleStylusMove(app, event->screenX, event->screenY, tick);
+        return true;
+    case nilEvent: {
+        if (!app->stylusDown || !app->stylusPoll) return false;
+        Int16 x, y;
+        Boolean down;
+        EvtGetPen(&x, &y, &down);
+        if (down) SampleStylusMove(app, x, y, tick);
+        return true;
     }
     case penUpEvent:
         if (!app->stylusDown) return false;
@@ -992,9 +1028,7 @@ static Boolean CaptureStylus(App *app, const EventType *event)
     };
     app->stylusX = event->screenX;
     app->stylusY = event->screenY;
-    if (phase == PALM_TLS_STYLUS_UP ||
-        (phase == PALM_TLS_STYLUS_MOVE && app->stylusPoints % 4 == 0))
-        DrawStylusCount(app);
+    if (phase == PALM_TLS_STYLUS_UP) DrawStylusCount(app);
     return true;
 }
 
@@ -1024,6 +1058,151 @@ static Boolean StylusEvent(App *app, const EventType *event)
     default:
         return false;
     }
+}
+
+static void StopDiscovery(App *app)
+{
+    Err error;
+    if (app->discoveryListening)
+        NetLibSocketClose(app->discoveryNet, app->discoverySocket, 0, &error);
+    if (app->discoveryOpen) NetLibClose(app->discoveryNet, false);
+    if (app->discoveryLoaded) SysLibRemove(app->discoveryNet);
+    app->discoveryListening = app->discoveryOpen = app->discoveryLoaded = false;
+}
+
+static const Char *OpenDiscovery(App *app)
+{
+    if (SysLibFind("Net.lib", &app->discoveryNet) != errNone) {
+        if (SysLibLoad(netLibType, netCreator, &app->discoveryNet) != errNone)
+            return "NetLib is unavailable.";
+        app->discoveryLoaded = true;
+    }
+    UInt16 interfaceErrors = 0;
+    Err error = NetLibOpen(app->discoveryNet, &interfaceErrors);
+    if (error != errNone && error != netErrAlreadyOpen)
+        return "Check Network preferences.";
+    app->discoveryOpen = true;
+    app->discoverySocket = NetLibSocketOpen(app->discoveryNet, netSocketAddrINET,
+        netSocketTypeDatagram, netSocketProtoIPUDP, 0, &error);
+    if (app->discoverySocket < 0) return "Could not open UDP socket.";
+    app->discoveryListening = true;
+    NetSocketAddrINType address = {netSocketAddrINET, DISCOVERY_PORT, 0};
+    if (NetLibSocketBind(app->discoveryNet, app->discoverySocket,
+        (NetSocketAddrType *)&address, sizeof(address), 0, &error) < 0)
+        return "Could not listen on UDP 21027.";
+    return NULL;
+}
+
+static void DrawDiscoveryStatus(const App *app)
+{
+    RectangleType area = {{5, 112}, {150, 25}};
+    WinEraseRectangle(&area, 0);
+    const Char *status = app->discoveryStatus;
+    if (!status) status = "Listening for up to 60 seconds.";
+    WinDrawChars(status, StrLen(status), 5, 113);
+    if (app->discoveryStatus && !app->discoveryCount) {
+        const Char *hint = "Check the LAN and peer settings.";
+        WinDrawChars(hint, StrLen(hint), 5, 125);
+    }
+}
+
+static void StartDiscovery(App *app)
+{
+    StopDiscovery(app);
+    app->discoveryCount = 0;
+    ListType *list = Object(DiscoveryList);
+    LstSetListChoices(list, app->discoveryChoices, 0);
+    LstDrawList(list);
+    app->discoveryStatus = OpenDiscovery(app);
+    if (app->discoveryStatus) StopDiscovery(app);
+    app->discoveryStart = TimGetTicks();
+    DrawDiscoveryStatus(app);
+}
+
+static void StepDiscovery(App *app)
+{
+    if (TimGetTicks() - app->discoveryStart >= 60UL * SysTicksPerSecond()) {
+        StopDiscovery(app);
+        app->discoveryStatus = app->discoveryCount ? "Scan finished." : "No peers found.";
+        DrawDiscoveryStatus(app);
+        return;
+    }
+    UInt8 packet[DISCOVERY_PACKET_MAX + 1];
+    NetSocketAddrINType sender = {netSocketAddrINET, 0, 0};
+    UInt16 senderLength = sizeof(sender);
+    Err error = errNone;
+    Int16 count = NetLibReceive(app->discoveryNet, app->discoverySocket,
+        packet, sizeof(packet), 0, &sender, &senderLength, 0, &error);
+    if (count < 0) {
+        if (error == netErrTimeout || error == netErrWouldBlock ||
+            error == netErrMessageTooBig) return;
+        StopDiscovery(app);
+        app->discoveryStatus = "Could not read announcements.";
+        DrawDiscoveryStatus(app);
+        return;
+    }
+    if (count == 0) return;
+    DiscoveryPeer peer;
+    if (senderLength < sizeof(sender) || sender.family != netSocketAddrINET ||
+        !discovery_parse(packet, count, sender.addr, &peer) ||
+        MemCmp(peer.id, app->identity.fingerprint, sizeof(peer.id)) == 0)
+        return;
+    UInt16 item = 0;
+    while (item < app->discoveryCount &&
+        MemCmp(peer.id, app->discovered[item].id, sizeof(peer.id)) != 0) ++item;
+    if (item == MAX_DISCOVERED_PEERS) return;
+    if (item == app->discoveryCount) ++app->discoveryCount;
+    else if (StrCompare(peer.address, app->discovered[item].address) == 0) return;
+    app->discovered[item] = peer;
+    Char id[DEVICE_ID_TEXT_SIZE];
+    device_id_format(peer.id, id);
+    id[7] = 0;
+    StrPrintF(app->discoveryRows[item], "%s  %s", id, peer.address);
+    app->discoveryChoices[item] = app->discoveryRows[item];
+    ListType *list = Object(DiscoveryList);
+    LstSetListChoices(list, app->discoveryChoices, app->discoveryCount);
+    LstDrawList(list);
+}
+
+static Boolean DiscoveryEvent(App *app, const EventType *event)
+{
+    switch (event->eType) {
+    case frmOpenEvent:
+        FrmDrawForm(FrmGetActiveForm());
+        StartDiscovery(app);
+        return true;
+    case frmUpdateEvent:
+        FrmDrawForm(FrmGetActiveForm());
+        DrawDiscoveryStatus(app);
+        return true;
+    case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == DiscoveryRetryButton) {
+            StartDiscovery(app);
+            return true;
+        }
+        if (event->data.ctlSelect.controlID == DiscoveryBackButton) {
+            StopDiscovery(app);
+            FrmReturnToForm(SettingsForm);
+            return true;
+        }
+        break;
+    case lstSelectEvent: {
+        Int16 item = event->data.lstSelect.selection;
+        if (item < 0 || item >= (Int16)app->discoveryCount) return true;
+        const DiscoveryPeer *peer = &app->discovered[item];
+        Char id[DEVICE_ID_TEXT_SIZE];
+        FormatDeviceField(peer->id, id);
+        if (FrmCustomAlert(DiscoveryConfirm, id, "", "") == 0) {
+            StopDiscovery(app);
+            FrmReturnToForm(SettingsForm);
+            if (FillPeer(peer->address, peer->id)) app->importedPeer = true;
+        }
+        return true;
+    }
+    default:
+        break;
+    }
+    return false;
 }
 
 static Boolean SettingsEvent(App *app, EventPtr event)
@@ -1056,6 +1235,10 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         }
         if (event->data.ctlSelect.controlID == ImportPeerButton) {
             ImportPeer(app);
+            return true;
+        }
+        if (event->data.ctlSelect.controlID == FindPeersButton) {
+            FrmPopupForm(DiscoveryForm);
             return true;
         }
         if (event->data.ctlSelect.controlID == StylusButton) {
@@ -1124,6 +1307,7 @@ static Boolean FormEvent(EventPtr event)
     switch (FrmGetActiveFormID()) {
     case SettingsForm: return SettingsEvent(app, event);
     case StylusForm: return StylusEvent(app, event);
+    case DiscoveryForm: return DiscoveryEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
     default: return MainEvent(app, event);
@@ -1154,7 +1338,10 @@ static void EventLoop(App *app)
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 waitStarted = app->job ? TimGetTicks() : 0;
 #endif
-        EvtGetEvent(&event, sync_event_timeout(app->job));
+        Int32 timeout = sync_event_timeout(app->job);
+        if (app->discoveryListening) timeout = 5;
+        if (app->stylusDown && app->stylusPoll) timeout = 1;
+        EvtGetEvent(&event, timeout);
 #ifdef PALMSYNCTHING_BENCHMARK
         if (app->job) sync_benchmark_event_wait(app->job, TimGetTicks() - waitStarted);
 #endif
@@ -1171,6 +1358,8 @@ static void EventLoop(App *app)
                 FrmDispatchEvent(&event);
             }
         }
+        if (app->discoveryListening && FrmGetActiveFormID() == DiscoveryForm)
+            StepDiscovery(app);
         if (app->job) {
             Char status[152];
             EvtResetAutoOffTimer();
@@ -1268,6 +1457,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
             SavePrefs(app);
         }
         if (app->job) sync_free(app->job);
+        StopDiscovery(app);
         ClearStylusSamples(app);
         sync_close_random(&app->pairingRandom);
         FrmCloseAllForms();
