@@ -16,11 +16,8 @@ SECTIONS
         . = ALIGN(4);
         /* Keep shared constants and runtime calls within PC-relative reach. */
         *startup.o(.text .text.*)
-        *peer_address.o(.text .text.*)
         *main.o(.rodata .rodata.*)
         *main.o(.text .text.*)
-        *discovery.o(.text .text.*)
-        *device_id.o(.text .text.*)
         *job.o(.text.sync_free .text.sync_card_removed)
         *storage.o(.text.storage_list_cards .text.storage_card_label .text.storage_destination_valid .text.storage_error_text .text.storage_bind)
         *libgcc.a:_umodsi3.o(.text)
@@ -33,6 +30,7 @@ SECTIONS
         *sha256_palm.o(.text .text.*)
         *storage.o(.text.storage_path_valid)
         *job.o(.text .text.*)
+        *storage.o(.text.storage_file_begin .text.storage_file_prefix_digest .text.prepare_temporary .text.storage_file_abort .text.storage_delete_received .text.read_marker)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *manifest.o(.text .text.*)
         *storage.o(.text .text.*)

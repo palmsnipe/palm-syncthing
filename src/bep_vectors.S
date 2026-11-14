@@ -15,3 +15,7 @@ bep_vectors:
     bra.w bep_encode_close
     bra.w bep_version_compare
     bra.w bep_version_advance
+    bra.w device_id_format
+    bra.w device_id_parse
+    bra.w peer_parse_address
+    bra.w discovery_parse

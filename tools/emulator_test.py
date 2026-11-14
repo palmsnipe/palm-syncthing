@@ -431,8 +431,19 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
 
         device = until(matches, timeout, f"{label}: expected connected={connected}")
         with (output / "presence-results.jsonl").open("a") as log:
-            log.write(json.dumps({"check": label, "connected": device["connected"]}) + "\n")
+            log.write(json.dumps({"check": label, "connected": device["connected"],
+                                  **({key: device[key] for key in ("address", "startedAt")}
+                                     if connected else {})}) + "\n")
         return device
+
+    def same_session(device, initial, label):
+        if (not device or not device["connected"] or
+                any(device[key] != initial[key] for key in ("address", "startedAt"))):
+            raise RuntimeError(f"{label}: Syncthing replaced or lost the live session")
+        return device
+
+    def folder_completion(folder):
+        return json.loads(api(f"db/completion?device={palm_id}&folder={folder}"))
 
     def check_completion(label, timeout):
         def complete():
@@ -455,10 +466,32 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
 
     time.sleep(2)
     check_state(False, "off by default")
+    if args.live_scan_test:
+        # Enable Send & Receive via its preview and archive the first remote
+        # revision. Restore as Copy will then make a real on-Palm edit while
+        # the same TLS session stays open, without swapping the SD image.
+        tap(emulator, 80, 24)
+        tap(emulator, 29, 58)
+        tap(emulator, 62, 43)
+        tap(emulator, 75, 57)
+        tap(emulator, 118, 132)
+        tap(emulator, 109, 100)  # Trash Can versioning
+        tap(emulator, 24, 149)
+        tap(emulator, 31, 149)  # Sync Folder preview
+        time.sleep(9)
+        screenshot(emulator, output, "scheduled-scan-preview")
+        tap(emulator, 32, 147)  # Enable Send & Receive
+        time.sleep(2)
+        check_state(False, "two-way preview closed")
+
     tap(emulator, 131, 24)  # Devices
+    time.sleep(1)
+    tap(emulator, 131, 24)  # Also works if the preview return consumed the first tap.
+    screenshot(emulator, output, "before-enable-live")
     tap(emulator, 12, 149)  # Stay connected while open
     check_completion("initial sync is up to date on the desktop", timeout)
     initial = check_state(True, "automatic initial sync complete")
+    first_pass = time.monotonic()
     image = work / "initial.img"
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
     with mount_card(image, work / "mount", readonly=True):
@@ -513,15 +546,12 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         screenshot(emulator, output, "manual-only-folder")
         tap(emulator, 24, 149)  # Save
         for folder in expected:
-            data = random.Random(folder).randbytes(262144)
+            data = random.Random(folder).randbytes(2 * 1024 * 1024)
             expected[folder][1]["pending.bin"] = data
             (shares[folder] / "pending.bin").write_bytes(data)
             api_post(f"db/scan?folder={folder}")
         tap(emulator, 27, 24)  # Sync
-        # A new connection begins with an empty advertised index, before downloading.
-        def folder_completion(folder):
-            return json.loads(api(f"db/completion?device={palm_id}&folder={folder}"))
-
+        # Editing the folder configuration reconnects; its next delta starts the transfer.
         def started_sync():
             device = connection()
             return device and device["connected"] and device["address"] != initial["address"] and (
@@ -542,11 +572,21 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         with mount_card(partial, work / "mount", readonly=True):
             if (work / "mount" / expected["test-b"][0] / "pending.bin").exists():
                 raise RuntimeError("Automatic sync downloaded into the manual-only folder")
+        time.sleep(2)  # Let the active automatic pass finish and show its buttons.
         tap(emulator, 80, 24)  # Folders
         tap(emulator, 36, 72)  # Second folder
         tap(emulator, 36, 149)  # Sync Folder
-        until(lambda: complete("test-b"), timeout, "Sync Folder did not download into the manual-only folder")
-        check_state(True, "manual-only folder synced on demand after Stop and Resume Auto")
+        def installed():
+            emulator.require(f"save-sd {cli_path(partial)}", "wrote SD image to")
+            with mount_card(partial, work / "mount", readonly=True):
+                target = work / "mount" / expected["test-b"][0] / "pending.bin"
+                if not target.is_file():
+                    return False
+                verify_files(work / "mount", expected)
+                return True
+
+        until(installed, timeout, "Manual-only folder did not finish syncing")
+        check_state(True, "live connection restored after manually syncing a folder")
         return
     if args.serve_test:
         # A receive-only desktop keeps the global version when its local copy is
@@ -617,24 +657,39 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         check_completion("up to date after reinserting SD card", timeout)
         initial = check_state(True, "connected after reinserting SD card")
         screenshot(emulator, output, "card-reinserted")
-    # Keep the frontmost app idle longer than its nominal keepalive interval.
+    # Keep the frontmost app idle longer than the keepalive interval.
     time.sleep(35)
-    idle = check_state(True, "connected after idle")
-    if idle["address"] != initial["address"]:
-        raise RuntimeError("The idle connection was replaced during the wait")
+    same_session(check_state(True, "connected after idle"), initial, "idle")
     screenshot(emulator, output, "presence-idle")
-    new_bytes = b"Downloaded automatically while the Palm stayed open.\n"
-    (shares["test-a"] / "automatic.txt").write_bytes(new_bytes)
-    expected["test-a"][1]["automatic.txt"] = new_bytes
+    new_bytes = random.Random(79).randbytes(2 * 1024 * 1024)
+    (shares["test-a"] / "automatic.bin").write_bytes(new_bytes)
+    expected["test-a"][1]["automatic.bin"] = new_bytes
+    # Deliver a second folder's delta while the download may still be active.
+    second = b"Desktop update to the other share.\n"
+    (shares["test-b"] / "automatic.txt").write_bytes(second)
+    expected["test-b"][1]["automatic.txt"] = second
+    original = expected["test-a"][1]["same.txt"]
+    if args.live_scan_test:
+        replacement = b"New desktop revision used for version restore.\n"
+        (shares["test-a"] / "same.txt").write_bytes(replacement)
+        expected["test-a"][1]["same.txt"] = replacement
+    before_update = check_state(True, "before desktop update")
+    same_session(before_update, initial, "before desktop index update")
+    log_start = server_log.stat().st_size
     api_post("db/scan?folder=test-a")
-    def desktop_scanned():
-        request = Request(f"http://127.0.0.1:{gui_port}/rest/db/status?folder=test-a",
-                          headers={"X-API-Key": api_key})
-        with urlopen(request, timeout=2) as response:
-            return json.load(response)["globalFiles"] == len(expected["test-a"][1])
-    until(desktop_scanned, 20, "Desktop did not index the new file")
+    def pending():
+        same_session(connection(), initial, "while processing desktop index")
+        return folder_completion("test-a")["needBytes"] >= len(new_bytes)
+
+    until(pending, 15, "Syncthing did not show the desktop update pending")
+    same_session(check_state(True, "during desktop update"), initial, "during desktop update")
+    api_post("db/scan?folder=test-b")
     check_completion("automatic update is up to date on the desktop", 100)
-    check_state(True, "automatic update complete while app stayed open")
+    same_session(check_state(True, "after desktop update"), initial, "after desktop update")
+    with server_log.open() as log:
+        log.seek(log_start)
+        if "Established secure connection" in log.read():
+            raise RuntimeError("Desktop logged another TLS handshake during the update")
     image = work / "automatic-update.img"
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
     with mount_card(image, work / "mount", readonly=True):
@@ -642,8 +697,59 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         updated, slots = index_checkpoint(work / "mount", expected["test-a"][0])
         if slots != 2 or updated[0] <= first[0] or updated[1] != first[1] or updated[2] <= first[2]:
             raise RuntimeError("The automatic update did not advance the existing SD index")
+    if args.live_scan_test:
+        tap(emulator, 80, 24)
+        tap(emulator, 29, 58)
+        tap(emulator, 135, 43)
+        tap(emulator, 30, 35)
+        emulator.require("type-text same.txt", "text queued")
+        time.sleep(3)
+        tap(emulator, 34, 52)
+        tap(emulator, 29, 107)
+        emulator.require("type-text from-palm.txt", "text queued")
+        time.sleep(4)
+        tap(emulator, 45, 149)
+        screenshot(emulator, output, "scheduled-scan-restored")
+        tap(emulator, 24, 147)  # Dismiss the success alert
+        tap(emulator, 114, 149)  # Back
+        expected["test-a"][1]["from-palm.txt"] = original
+        restored = work / "restore-before-scan.img"
+        emulator.require(f"save-sd {cli_path(restored)}", "wrote SD image to")
+        with mount_card(restored, work / "mount", readonly=True):
+            verify_files(work / "mount", expected)
+        received = shares["test-a"] / "from-palm.txt"
+        def uploaded():
+            same_session(connection(), initial, "waiting for the five-minute Palm scan")
+            return received.is_file() and received.read_bytes() == original
+
+        if uploaded():
+            raise RuntimeError("The Palm edit uploaded before the scheduled scan")
+        # Avoid Palm OS auto-off while waiting, without triggering any sync control.
+        started = time.monotonic()
+        while not uploaded() and time.monotonic() - started < 350:
+            tap(emulator, 81, 24)  # Folders, already selected
+            time.sleep(4)
+        if not uploaded():
+            raise TimeoutError("The five-minute Palm scan did not upload the restored file")
+        elapsed = round(time.monotonic() - first_pass, 1)
+        if not 280 <= elapsed <= 390:
+            raise RuntimeError(f"Expected the first scheduled upload near five minutes, got {elapsed}s")
+        with (output / "presence-results.jsonl").open("a") as log:
+            log.write(json.dumps({"check": "scheduled Palm upload", "elapsedSeconds": elapsed}) + "\n")
+        same_session(check_state(True, "after scheduled Palm upload"), initial, "Palm scan")
+        check_completion("up to date after the scheduled Palm scan", timeout)
+        with server_log.open() as log:
+            log.seek(log_start)
+            if "Established secure connection" in log.read():
+                raise RuntimeError("Desktop logged another TLS handshake during the Palm scan")
+        launch_app(emulator, "Launcher")
+        check_state(False, "disconnected after the scheduled scan when quitting")
+        return
+    tap(emulator, 132, 24)  # Devices
     tap(emulator, 12, 149)  # Disable the option
     check_state(False, "disconnected when disabled")
+    time.sleep(1)
+    tap(emulator, 132, 24)  # Restore the Devices tab if Palm OS redrew it.
     tap(emulator, 12, 149)
     check_state(True, "connected when re-enabled")
     launch_app(emulator, "Launcher")
@@ -655,13 +761,13 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
     check_state(False, "disconnected in peer settings")
     time.sleep(1)  # The disconnect can be visible before the form is ready.
     tap(emulator, 24, 149)  # Done
+    check_completion("both folders ready after settings", timeout)
     before_sync = check_state(True, "reconnected after settings")
     tap(emulator, 80, 24)  # Folders
     tap(emulator, 115, 149)  # Sync All
-    until(lambda: (device := connection()) and device["connected"] and
-          device["address"] != before_sync["address"], timeout, "Manual sync did not connect")
+    time.sleep(3)
     check_completion("up to date after manual Sync All", timeout)
-    check_state(True, "idle connection resumed after sync")
+    same_session(check_state(True, "after manual Sync All"), before_sync, "manual Sync All")
     api_post(f"system/pause?device={palm_id}")
     check_state(False, "desktop dropped connection")
     api_post(f"system/resume?device={palm_id}")
@@ -741,7 +847,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         gui.set("enabled", "true")
         gui.find("address").text = f"127.0.0.1:{gui_port}"
         api_key = gui.findtext("apikey")
-        if args.send_receive:
+        if args.send_receive or args.live_scan_test:
             config.getroot().find("folder[@id='test-a']").set("type", "sendreceive")
         config.write(path, encoding="utf-8")
     if args.discovery:
@@ -850,6 +956,8 @@ def main():
                         help="require sync after relaunch without a second drawing")
     parser.add_argument("--presence", action="store_true",
                         help="verify foreground idle connection state via Syncthing's GUI API")
+    parser.add_argument("--live-scan-test", action="store_true",
+                        help="exercise the real five-minute Palm scan with --presence")
     parser.add_argument("--power-test", action="store_true",
                         help="exercise emulator power-off/wake with --presence")
     parser.add_argument("--serve-test", action="store_true",
@@ -878,7 +986,8 @@ def main():
         parser.error("this runner uses macOS hdiutil and the Swift command line tools")
     if args.reuse_stylus_seed and not args.stylus:
         parser.error("--reuse-stylus-seed requires --stylus")
-    scenarios = sum((args.serve_test, args.power_test, args.card_test, args.controls_test, args.conflict_test))
+    scenarios = sum((args.serve_test, args.power_test, args.card_test, args.controls_test, args.conflict_test,
+                     args.live_scan_test))
     if scenarios and not args.presence:
         parser.error("the selected scenarios require --presence")
     if scenarios > 1:

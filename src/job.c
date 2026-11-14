@@ -18,7 +18,8 @@ typedef enum {
 
 typedef struct {
     BepClusterFolder info;
-    Boolean seen, offered, shared;
+    Boolean seen, offered, shared, pending, receivedIndex;
+    UInt32 appliedEnd, appliedEntries;
     uint64_t peerIndexId, peerSequence;
     UInt32 sequence;
 } RemoteFolder;
@@ -47,8 +48,8 @@ typedef struct {
     const Char *error;
     Int16 detail;
     UInt32 since;
-    Boolean started, done, indexed, gotIndex, collecting;
-    uint64_t lastSequence, batchSequence;
+    Boolean started, done, indexed;
+    UInt32 applyEnd, through;
     ManifestEntry entry;
     BepBlock block;
     Sha256 blockHash;
@@ -80,7 +81,7 @@ struct SyncJob {
     UInt32 session;
     uint64_t indexId;
     JobState state;
-    UInt32 since, lastRx, lastTx, responseSince;
+    UInt32 since, lastRx, lastTx, responseSince, lastPoll;
     Int32 timeout;
     const Char *error;
     UInt16 tlsStatus;
@@ -93,6 +94,12 @@ struct SyncJob {
     UInt16 count, active;
     RemoteFolder remote[SYNC_MAX_FOLDERS];
     FolderTransfer transfer;
+    PalmStorage indexStorage;
+    Manifest indexManifest;
+    Manifest *incoming;
+    UInt16 indexFolder;
+    uint64_t batchSequence;
+    Boolean readIndex, scanLocal, fullPass;
     BepParser parser;
     MemHandle protocolResource;
     const UInt8 *protocol;
@@ -360,7 +367,7 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
         PalmStorage *storage = &transfer->storage;
         Manifest *manifest = &transfer->manifest;
         Boolean ready = !transfer->removed;
-        if (i != job->active) {
+        if (i != job->active || !transfer->started) {
             FileRef file;
             uint64_t sequence;
             UInt32 entries;
@@ -377,7 +384,7 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
         Manifest localManifest;
         if (ready && folder->direction == SYNC_SEND_RECEIVE) {
             Manifest *local = &transfer->local.manifest;
-            if (i != job->active) {
+            if (!transfer->local.file || i != job->active) {
                 uint64_t sequence;
                 UInt32 entries;
                 local = &localManifest;
@@ -415,20 +422,12 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
                 (UInt32)block.offset, block.size, block.hash);
             job->responseVolume = storage->volume;
         }
-        if (i == job->active) manifest->current = previous;
+        if (manifest == &transfer->manifest) manifest->current = previous;
         storage_close(&other);
         return job->responseFile != vfsInvalidFileRef;
     }
     return false;
 #endif
-}
-
-static void IndexWriteFailed(SyncJob *job)
-{
-    Err error = job->transfer.manifest.error;
-    FolderFail(job, error == vfsErrVolumeFull ? "SD card is full." :
-        "Could not write the SD index.", (Int16)error);
-    job->transfer.collecting = false;
 }
 
 static Boolean FolderOffered(const BepClusterFolder *folder)
@@ -515,12 +514,8 @@ static int ReceiveFolder(SyncJob *job, const BepSharedFolder *shared)
         if (StrCompare(job->folders[i].id, shared->id) != 0) continue;
         RemoteFolder *remote = &job->remote[i];
         if (remote->seen) return 1;
-        if (i == job->active && job->transfer.started && remote->offered &&
-            (remote->info.index_id != shared->folder.index_id ||
-             remote->info.max_sequence != shared->folder.max_sequence)) {
-            FolderFail(job, "Share changed. Run sync again.", 0);
-            job->transfer.collecting = false;
-        }
+        if (remote->shared && remote->peerIndexId != shared->folder.index_id)
+            return !Fail(job, "The peer reset its folder index.", 0);
         MemMove(&remote->info, &shared->folder, sizeof(remote->info));
         remote->seen = true;
         break;
@@ -536,12 +531,72 @@ static int ReceiveCluster(SyncJob *job, const BepCluster *cluster)
         if (!remote->seen) MemSet(&remote->info, sizeof(remote->info), 0);
         remote->offered = remote->seen && FolderOffered(&remote->info);
         remote->seen = false;
-        if (i == job->active && job->transfer.started && !remote->offered) {
-            FolderFail(job, "Folder is no longer shared with this Palm.", 0);
-            job->transfer.collecting = false;
-        }
+        if (remote->shared && !remote->offered)
+            return !Fail(job, "Folder is no longer shared with this Palm.", 0);
     }
     job->configured = true;
+    return 0;
+}
+
+/* Stock Syncthing puts the folder ID before the entries. Open the bound
+ * manifest only for that frame; the active transfer already owns its handle. */
+static int IndexFolder(SyncJob *job, const BepIndex *index)
+{
+    if (!index->folder_seen || !index->folder_valid) return 1;
+    for (UInt16 i = 0; i < job->count; ++i) {
+        RemoteFolder *remote = &job->remote[i];
+        const SyncFolder *folder = &job->folders[i];
+        if (!remote->shared || StrCompare(index->folder, folder->id) != 0) continue;
+        job->indexFolder = i;
+        if (i == job->active && job->transfer.started) {
+            if (!job->transfer.error) job->incoming = &job->transfer.manifest;
+        } else if (job->keepOpen) {
+            FileRef file;
+            uint64_t saved;
+            UInt32 count;
+            if (storage_open(&job->indexStorage, folder->destination, folder->binding) != storageOk ||
+                storage_spool_open(&job->indexStorage, &file) != storageOk ||
+                !manifest_open(&job->indexManifest, file, remote->peerIndexId,
+                               remote->peerSequence, &saved, &count) ||
+                saved != remote->peerSequence)
+                return !Fail(job, "Could not open the SD index for an update.", 0);
+            job->incoming = &job->indexManifest;
+        }
+        break;
+    }
+    return 0;
+}
+
+static int IndexEnd(SyncJob *job, const BepIndex *index)
+{
+    job->readIndex = false;
+    if (job->indexFolder == job->count && IndexFolder(job, index)) return 1;
+    Manifest *manifest = job->incoming;
+    if (!manifest) return 0;
+    job->incoming = NULL;
+    RemoteFolder *remote = &job->remote[job->indexFolder];
+    if ((remote->peerSequence != 0 || remote->receivedIndex) != (index->update != 0) ||
+        index->last_sequence != job->batchSequence)
+        return 1;
+    if (index->update && index->prev_sequence != remote->peerSequence) {
+        manifest_discard_checkpoint(manifest);
+        return !Fail(job, "The peer index has a gap. Reconnecting.", 0);
+    }
+    remote->receivedIndex = true;
+    uint64_t previous = remote->peerSequence;
+    remote->peerSequence = index->last_sequence;
+    if (index->last_sequence >= remote->info.max_sequence) {
+        if (remote->peerSequence != previous &&
+            !manifest_checkpoint(manifest, remote->peerIndexId, remote->peerSequence))
+            return !Fail(job, "Could not save the SD index.", manifest->error);
+        if (manifest == &job->transfer.manifest && !job->transfer.indexed) {
+            job->transfer.applyEnd = manifest->end;
+            job->transfer.through = job->transfer.entries;
+            SetIndexed(job, true);
+        } else if (remote->peerSequence != previous)
+            remote->pending = true;
+    }
+    if (manifest == &job->indexManifest) storage_close(&job->indexStorage);
     return 0;
 }
 
@@ -563,63 +618,31 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         return ReceiveCluster(job, data);
     case BEP_INDEX_BEGIN:
         if (!job->configured) break;
-        transfer->collecting = transfer->started && !transfer->indexed &&
-                               !transfer->error && !transfer->removed;
-        transfer->batchSequence = 0;
+        job->readIndex = true;
+        job->indexFolder = job->count;
+        job->batchSequence = 0;
         return 0;
-    case BEP_FILE_BEGIN: {
-        if (!transfer->collecting || transfer->removed) return 0;
-        const BepIndex *index = data;
-        /* Index messages already in flight for the previous share can arrive here. */
-        if (index->folder_seen && (!index->folder_valid ||
-            StrCompare(index->folder, job->folders[job->active].id) != 0))
-            transfer->collecting = false;
-        if (transfer->collecting && !manifest_begin_file(&transfer->manifest))
-            IndexWriteFailed(job);
-        return 0;
-    }
+    case BEP_FILE_BEGIN:
+        if (job->indexFolder == job->count && IndexFolder(job, data)) break;
+        if (!job->incoming || manifest_begin_file(job->incoming)) return 0;
+        goto index_error;
     case BEP_BLOCK:
-        if (transfer->collecting && !transfer->removed && !manifest_add_block(&transfer->manifest, data))
-            IndexWriteFailed(job);
-        return 0;
+        if (!job->incoming || manifest_add_block(job->incoming, data)) return 0;
+        goto index_error;
     case BEP_FILE_END: {
-        if (!transfer->collecting || transfer->removed) return 0;
+        if (!job->incoming) return 0;
         const BepFile *file = data;
-        if (file->sequence <= transfer->batchSequence ||
-            file->sequence <= transfer->lastSequence) break;
-        transfer->batchSequence = file->sequence;
-        if (manifest_end_file(&transfer->manifest, file))
-            ++transfer->entries;
-        else IndexWriteFailed(job);
+        if (file->sequence <= job->batchSequence ||
+            file->sequence <= job->remote[job->indexFolder].peerSequence) break;
+        job->batchSequence = file->sequence;
+        if (!manifest_end_file(job->incoming, file)) goto index_error;
+        if (job->incoming == &transfer->manifest && !transfer->indexed) ++transfer->entries;
         return 0;
     }
-    case BEP_INDEX_END: {
-        const BepIndex *index = data;
-        if (!transfer->started) return 0;
-        if (!index->folder_seen) break;
-        if (!index->folder_valid || StrCompare(index->folder, job->folders[job->active].id) != 0) {
-            /* Never publish a provisional manifest with entries from the wrong folder. */
-            if (transfer->batchSequence) break;
-            return 0;
-        }
-        if (!transfer->collecting) return 0;
-        transfer->collecting = false;
-        if (transfer->gotIndex != (index->update != 0) ||
-            (index->update && index->prev_sequence != transfer->lastSequence) ||
-            index->last_sequence != transfer->batchSequence) {
-            if (transfer->gotIndex) manifest_discard_checkpoint(&transfer->manifest);
-            break;
-        }
-        transfer->gotIndex = true;
-        transfer->lastSequence = index->last_sequence;
-        const BepClusterFolder *remote = &job->remote[job->active].info;
-        if (transfer->lastSequence >= remote->max_sequence) {
-            if (!manifest_checkpoint(&transfer->manifest, remote->index_id, transfer->lastSequence))
-                IndexWriteFailed(job);
-            else SetIndexed(job, true);
-        }
-        return 0;
-    }
+    case BEP_INDEX_END:
+        if (!IndexEnd(job, data)) return 0;
+        if (job->error) return 1;
+        break;
     case BEP_RESPONSE_BEGIN:
         if (!job->request) break;
         return 0;
@@ -689,8 +712,9 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         Fail(job, "The Syncthing peer closed the connection.", 0);
         return 1;
     }
-    Fail(job, "Unexpected or malformed Syncthing message.", 0);
-    return 1;
+    return !Fail(job, "Unexpected or malformed Syncthing message.", 0);
+index_error:
+    return !Fail(job, "Could not write the SD index.", job->incoming->error);
 }
 
 static Boolean BeginBep(SyncJob *job)
@@ -894,7 +918,8 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
 static Boolean NextFile(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
-    ManifestResult next = manifest_next(&transfer->manifest, &transfer->entry);
+    ManifestResult next = transfer->manifest.next >= transfer->applyEnd ?
+        manifestDone : manifest_next(&transfer->manifest, &transfer->entry);
     switch (next) {
     case manifestDone:
         transfer->done = true;
@@ -994,6 +1019,7 @@ static Boolean StartLocal(SyncJob *job)
     if (!manifest_open(&scan->manifest, scan->file, LOCAL_INDEX_ID, INT64_MAX,
                       &scan->sequence, &entries))
         return FolderFail(job, "Could not open the Palm file index.", 0);
+    if (!job->scanLocal) return true;
     result = storage_open_directory(&transfer->storage, "", &scan->directories[0]);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
     scan->depth = 1;
@@ -1192,7 +1218,7 @@ static Boolean ReplayLocal(SyncJob *job)
     Boolean found;
     if (!manifest_find_checked(&transfer->manifest, transfer->entry.file.name, &peer, &found))
         return FolderFail(job, "Could not read the peer file index.", 0);
-    if (transfer->entry.file.invalid ||
+    if (transfer->entry.file.invalid || transfer->entry.advertised == job->indexId ||
         (found && Protocol(job, version_compare)(&transfer->entry.file, &peer.file) != BEP_VERSION_NEWER))
         return true;
     if (!transfer->entry.file.deleted) {
@@ -1268,16 +1294,31 @@ static Boolean BeginFolder(SyncJob *job)
     FileRef spool;
     result = storage_spool_open(&transfer->storage, &spool);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
-    if (!manifest_open(&transfer->manifest, spool, remote->info.index_id, remote->info.max_sequence,
-            &transfer->lastSequence, &transfer->entries))
+    uint64_t saved;
+    uint64_t target = remote->shared ? remote->peerSequence : remote->info.max_sequence;
+    if (!manifest_open(&transfer->manifest, spool, remote->info.index_id, target,
+                       &saved, &transfer->entries))
         return FolderFail(job, "Could not open the SD index.", 0);
-    transfer->gotIndex = transfer->lastSequence != 0;
+    if (remote->shared && saved != target)
+        return Fail(job, "Saved SD index changed. Reconnecting.", 0);
     transfer->since = TimGetTicks();
     transfer->started = true;
-    SetIndexed(job, transfer->lastSequence == remote->info.max_sequence);
+    transfer->applyEnd = transfer->manifest.end;
+    transfer->through = transfer->entries;
+    if (remote->shared) {
+        /* A scan still reconciles against the full peer index; only the
+         * subsequent download traversal starts after the last applied entry. */
+        if (!job->fullPass && remote->appliedEnd) {
+            transfer->manifest.next = remote->appliedEnd;
+            transfer->entries -= remote->appliedEntries;
+        }
+        SetIndexed(job, true);
+        return true;
+    }
+    SetIndexed(job, saved == target);
     remote->shared = true;
     remote->peerIndexId = remote->info.index_id;
-    remote->peerSequence = transfer->lastSequence;
+    remote->peerSequence = saved;
     if (!QueueCluster(job)) return false;
     UInt16 capacity;
     UInt8 *out = TxSpace(job, &capacity);
@@ -1306,6 +1347,11 @@ static Boolean BepStep(SyncJob *job)
             --transfer->advertisedBlocks;
         }
         return true;
+    }
+    /* Do not open/apply files while an index frame has provisional entries. */
+    if (job->readIndex) {
+        if (Expired(job->lastRx, 45)) return Fail(job, "Index update stalled.", 0);
+        return ReadTls(job);
     }
     if (job->presence || (job->keepOpen && job->active == job->count)) {
         if (!job->configured && Expired(job->since, 45))
@@ -1358,14 +1404,20 @@ static Boolean BepStep(SyncJob *job)
             return FolderFail(job, "The initial index did not finish.", 0);
         return ReadTls(job);
     }
+    if (job->keepOpen && Expired(job->lastPoll, 1)) {
+        job->lastPoll = TimGetTicks();
+        return ReadTls(job);
+    }
     SyncDirection direction = job->folders[job->active].direction;
     if (direction != SYNC_RECEIVE_ONLY) {
         LocalScan *scan = &transfer->local;
         if (!scan->file) return StartLocal(job);
-        if (!scan->done) return ScanLocal(job);
-        if (direction == SYNC_PREVIEW) { transfer->done = true; return true; }
-        if (!scan->deletionsChecked) return DetectLocalDeletes(job);
-        if (!scan->replay) return ReplayLocal(job);
+        if (job->scanLocal) {
+            if (!scan->done) return ScanLocal(job);
+            if (direction == SYNC_PREVIEW) { transfer->done = true; return true; }
+            if (!scan->deletionsChecked) return DetectLocalDeletes(job);
+            if (!scan->replay) return ReplayLocal(job);
+        }
     }
     transfer->local.sendingLocal = false;
     if (transfer->preparing)
@@ -1410,6 +1462,7 @@ static SyncJob *Start(const SyncSettings *settings, const SyncIdentity *identity
     job->folders = folders;
     job->count = count;
     job->presence = count == 0;
+    job->scanLocal = true;
     job->socket = -1;
     job->timeout = (Int32)SysTicksPerSecond() / 12;
     if (!job->timeout) job->timeout = 1;
@@ -1574,11 +1627,44 @@ void sync_next_folder(SyncJob *job)
         job->started = job->tlsStarted = job->tlsDone = TimGetTicks();
     }
 #endif
-    job->remote[job->active].peerSequence = job->transfer.lastSequence;
+    RemoteFolder *remote = &job->remote[job->active];
+    if (!job->transfer.error) {
+        remote->appliedEnd = job->transfer.applyEnd;
+        remote->appliedEntries = job->transfer.through;
+    }
     CloseLocal(&job->transfer.local);
     storage_close(&job->transfer.storage);
     MemSet(&job->transfer, sizeof(job->transfer), 0);
     ++job->active;
+}
+
+Int16 sync_live_folder(const SyncJob *job, UInt16 scan)
+{
+    if (!job || !job->keepOpen) return -1;
+    for (UInt16 i = 0; i < job->count; ++i)
+        if (job->remote[i].shared && job->remote[i].offered &&
+            (job->remote[i].pending ||
+             ((scan & (1U << i)) && job->folders[i].direction == SYNC_SEND_RECEIVE))) return i;
+    return -1;
+}
+
+Boolean sync_live_ready(const SyncJob *job, UInt16 folder)
+{
+    return job && job->keepOpen && !job->readIndex && !job->responseSize &&
+        folder < job->count && job->remote[folder].shared && job->remote[folder].offered;
+}
+
+void sync_live_run(SyncJob *job, UInt16 folder, Boolean scan, Boolean full)
+{
+    job->active = folder;
+    job->remote[folder].pending = false;
+    job->scanLocal = scan;
+    job->fullPass = full;
+}
+
+void sync_live_idle(SyncJob *job)
+{
+    job->active = job->count;
 }
 
 void sync_stop(SyncJob *job)
@@ -1592,7 +1678,11 @@ void sync_card_removed(SyncJob *job, UInt16 volume)
         job->responseFile = vfsInvalidFileRef;
         sync_stop(job);
     }
-    if (job->keepOpen && job->active == job->count) sync_stop(job);
+    if (job->indexStorage.volume == volume) {
+        storage_on_unmount(&job->indexStorage, volume);
+        job->incoming = NULL;
+    }
+    if (job->keepOpen) sync_stop(job);
     FolderTransfer *transfer = &job->transfer;
     if (transfer->storage.volume != volume) return;
     transfer->local.file = transfer->local.input = vfsInvalidFileRef;
@@ -1601,7 +1691,6 @@ void sync_card_removed(SyncJob *job, UInt16 volume)
     transfer->removed = true;
     FolderFail(job, "SD card removed.", 0);
     if (job->keepOpen || transfer->advertisedBlocks) sync_stop(job);
-    transfer->collecting = false;
 }
 
 void sync_status(const SyncJob *job, Char *out)
@@ -1647,11 +1736,6 @@ void sync_status(const SyncJob *job, Char *out)
     } else {
         StrCopy(out, "Checking files...");
     }
-}
-
-Boolean sync_serving(const SyncJob *job)
-{
-    return job && (job->responseSize || (job->lastServed && !Expired(job->lastServed, 30)));
 }
 
 Boolean sync_peer_connected(const SyncJob *job)
@@ -1795,6 +1879,7 @@ void sync_free(SyncJob *job)
     if (job->netLoaded) SysLibRemove(job->net);
     sync_close_random(&job->tls);
     storage_close(&job->transfer.storage);
+    storage_close(&job->indexStorage);
     if (job->recordRx) MemPtrFree(job->recordRx);
     if (job->responseFile) VFSFileClose(job->responseFile);
     MemPtrFree(job);

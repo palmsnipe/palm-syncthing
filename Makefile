@@ -30,8 +30,8 @@ CODE := $(BUILD_DIR)/code0001.bin
 RESOURCES := $(BUILD_DIR)/$(APP_ID).ro
 PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o peer_address.o discovery.o device_id.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
-DEPS := $(OBJECTS:.o=.d) $(BUILD_DIR)/bep.d
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
+DEPS := $(OBJECTS:.o=.d) $(addprefix $(BUILD_DIR)/,bep.d peer_address.d discovery.d device_id.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
@@ -101,7 +101,7 @@ $(CODE): $(ELF)
 $(BUILD_DIR)/bep_vectors.o: src/bep_vectors.S | $(BUILD_DIR)
 	$(CC) $(ABI_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/bep-segment.elf: $(BUILD_DIR)/bep_vectors.o $(BUILD_DIR)/bep.o bep-segment.lkr tools/check-bep-relocs.mjs
+$(BUILD_DIR)/bep-segment.elf: $(BUILD_DIR)/bep_vectors.o $(BUILD_DIR)/bep.o $(BUILD_DIR)/discovery.o $(BUILD_DIR)/peer_address.o $(BUILD_DIR)/device_id.o bep-segment.lkr tools/check-bep-relocs.mjs
 	$(CC) $(ABI_FLAGS) -nostartfiles -Wl,--gc-sections,--emit-relocs -T bep-segment.lkr \
 		-o $@ $(filter %.o,$^)
 	node tools/check-bep-relocs.mjs $@ $(PREFIX)/bin/m68k-none-elf-readelf
@@ -147,6 +147,7 @@ STYLUS_TEST_BUILD := $(ROOT)/build/stylus-production
 STYLUS_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/palm/PalmTLSArm-TLS13.prc
 CP_UARM ?= ../cloudpilot-emu/src/uarm/cp-uarm
 SYNCTHING ?= syncthing
+EMU_SYNC_ARGS ?=
 EMU_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/insecure-test-random/palm/PalmTLSArm-TLS13.prc
 .PHONY: test-emulator test-stylus-pairing check-e2-session
 check-e2-session:
@@ -158,7 +159,7 @@ test-emulator: check-e2-session
 	$(MAKE) EMULATOR_TEST=1 BENCHMARK=0 BUILD_DIR="$(EMU_TEST_BUILD)" test
 	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --emulator "$(CP_UARM)" \
 		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
-		--prc "$(EMU_TEST_BUILD)/PalmSyncthing.prc" --library "$(EMU_TLS_PRC)"
+		--prc "$(EMU_TEST_BUILD)/PalmSyncthing.prc" --library "$(EMU_TLS_PRC)" $(EMU_SYNC_ARGS)
 
 test-stylus-pairing: check-e2-session
 	$(MAKE) -C "$(PALM_TLS_ROOT)/library" TLS_PROFILE=tls13 PALM_TLS_TEST_RANDOM=0 test-prc

@@ -107,8 +107,10 @@ as disconnected when idle. To keep one peer connected, select it and check
 another peer switches to that peer. The idle connection uses the Palm's
 configured network, so it can bring up Bluetooth LAP or Wi-Fi. PalmSyncthing
 automatically syncs that peer's folders with an assigned SD destination when
-you enable the option or open the app. It checks again one minute after each
-run while the app is open. Clear **Auto sync** in a folder's edit screen to
+you enable the option or open the app. It applies new index updates as the
+peer sends them over the same connection. It scans **Send & Receive**
+folders for Palm-side changes every five minutes while the app is open.
+Clear **Auto sync** in a folder's edit screen to
 run that folder manually. Tapping **Stop** during an automatic run pauses
 automatic sync. Tap **Resume Auto** on the Sync tab to re-enable it.
 **Sync All** is still available for syncing every peer on demand.
@@ -128,8 +130,8 @@ completion also depends on what the Palm can serve, so it may still show
 **Syncing** for skipped files and conflicts. The Palm streams long block lists
 from the SD index in bounded chunks. It verifies a requested block through an
 exclusive SD handle and sends it over that same handle in 4 KiB chunks. The
-Palm defers periodic sync while serving blocks and for 30 seconds after the
-last block sent. The remote index checkpoint stays on the bound card, and
+Palm finishes serving the current block before starting another folder pass.
+The remote index checkpoint stays on the bound card, and
 the Palm requests updates as long as the peer still has the same index. In receive-only
 folders, a remote rename downloads the new path and leaves the old path on the card.
 The client skips symlinks,
@@ -205,7 +207,12 @@ a disposable FAT image. For the same check on the TX, pass
 Add `--presence` to verify automatic downloads on enable and relaunch, and
 after a desktop file changes while the Palm stays open. The test also checks
 the SD bytes, verifies that the remote index advances without a full reset,
-and uses Syncthing's GUI API to verify completion, reconnect, and quit.
+and uses Syncthing's GUI API to verify the same connection before, during,
+and after a desktop index update. It also checks manual sync on the live
+connection, reconnect, and quit. Add `--live-scan-test` to restore a file as
+a new Palm copy and verify that its bytes reach stock Syncthing on the same
+connection at the five-minute scan. For example, pass
+`EMU_SYNC_ARGS="--presence --live-scan-test"` to `make test-emulator`.
 Add `--browse` to select both offered folders on the Palm and confirm that
 removing a folder or forgetting its peer leaves the SD files in place.
 Add `--serve-test` to have stock Syncthing restore a deleted file from the

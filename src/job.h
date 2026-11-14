@@ -70,7 +70,10 @@ SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *i
 void sync_keep_open(SyncJob *job, UInt16 generation);
 void sync_enable_index(SyncJob *job, UInt16 generation);
 Boolean sync_step(SyncJob *job);
-Boolean sync_serving(const SyncJob *job);
+Int16 sync_live_folder(const SyncJob *job, UInt16 scan);
+Boolean sync_live_ready(const SyncJob *job, UInt16 folder);
+void sync_live_run(SyncJob *job, UInt16 folder, Boolean scan, Boolean full);
+void sync_live_idle(SyncJob *job);
 Boolean sync_peer_connected(const SyncJob *job);
 UInt16 sync_offered_folders(const SyncJob *job, Char ids[][SYNC_FOLDER_MAX + 1]);
 /* While running, report a finished folder before advancing to the next one. */

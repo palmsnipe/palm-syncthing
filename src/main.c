@@ -6,6 +6,7 @@
 #include "device_id.h"
 #include "discovery.h"
 #include "job.h"
+#include "bep.h"
 #include "resource.h"
 #include "qr_armlet.h"
 
@@ -33,7 +34,7 @@
 #define PEER_FILE_HEADER "PalmSyncthing Peer 1"
 #define PEER_FILE_MAX 128
 #define MAX_DISCOVERED_PEERS 6
-#define AUTO_SYNC_INTERVAL 60UL
+#define AUTO_SYNC_INTERVAL 300UL
 
 typedef struct {
     Char id[SYNC_FOLDER_MAX + 1];
@@ -83,7 +84,9 @@ typedef struct {
     SyncJob *job;
     SyncSettings presenceSettings;
     SyncJob *presence;
-    UInt16 indexGeneration;
+    UInt16 indexGeneration, scanPending, liveCount;
+    UInt16 liveOrder[SYNC_MAX_FOLDERS];
+    Boolean livePass;
     UInt16 presencePeer; /* Saved slot plus one; zero disables presence. */
     Boolean presenceWait, presenceConnected;
     UInt32 presenceSince;
@@ -94,7 +97,7 @@ typedef struct {
     Char *offerChoices[SYNC_MAX_OFFERS];
     Char offeredFolder[SYNC_FOLDER_MAX + 1];
     Boolean autoSync, autoSyncPaused, autoSyncWait;
-    Boolean wokeUp;
+    Boolean wokeUp, cardMounted;
     UInt32 autoSyncSince;
     SyncRandom pairingRandom;
     PalmTlsStylusSample *stylusSamples;
@@ -218,9 +221,40 @@ static void SetStatus(App *app, const Char *message)
     app->redraw = true;
 }
 
+/* The pure protocol helpers live in ps68, alongside the BEP codec. */
+#define PROTOCOL_CALL(handle, native) \
+    ((__typeof__(&native))((const UInt8 *)MemHandleLock(handle) + BEP_ENTRY_##native))
+
+static void FormatId(const UInt8 *digest, Char *out)
+{
+    MemHandle h = DmGetResource('ps68', 1);
+    if (!h) { *out = 0; return; }
+    PROTOCOL_CALL(h, device_id_format)(digest, out);
+    MemHandleUnlock(h);
+    DmReleaseResource(h);
+}
+
+#define PROTOCOL_PARSER(name, native, parameters, args) \
+    static Boolean name parameters { \
+        MemHandle h = DmGetResource('ps68', 1); \
+        if (!h) return false; \
+        Boolean result = PROTOCOL_CALL(h, native) args; \
+        MemHandleUnlock(h); \
+        DmReleaseResource(h); \
+        return result; \
+    }
+
+PROTOCOL_PARSER(ParseId, device_id_parse,
+    (const Char *text, UInt8 *digest), (text, digest))
+PROTOCOL_PARSER(ParseAddress, peer_parse_address,
+    (const Char *text, uint32_t *address, uint16_t *port), (text, address, port))
+PROTOCOL_PARSER(ParseDiscovery, discovery_parse,
+    (const UInt8 *packet, size_t size, uint32_t source, DiscoveryPeer *peer),
+    (packet, size, source, peer))
+
 static void FormatDeviceField(const UInt8 *digest, Char display[DEVICE_ID_TEXT_SIZE])
 {
-    device_id_format(digest, display);
+    FormatId(digest, display);
     display[23] = '\n';
     display[47] = '\n';
 }
@@ -265,7 +299,7 @@ static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings
     const PairedPeer *peer = &app->prefs.peers[index];
     uint32_t address;
     uint16_t port;
-    if (!peer_parse_address(peer->address, &address, &port))
+    if (!ParseAddress(peer->address, &address, &port))
         return "Set an IPv4 address for this device.";
     if (MemCmp(peer->id, app->identity.fingerprint, 32) == 0)
         return "Choose a different device.";
@@ -281,6 +315,7 @@ static void ClosePresence(App *app)
     if (app->presence) sync_free(app->presence);
     app->presence = NULL;
     app->presenceConnected = false;
+    app->liveCount = 0;
     app->redraw = true;
 }
 
@@ -298,6 +333,9 @@ static void PresenceFailed(App *app)
     app->presenceSince = TimGetSeconds();
 }
 
+static void BeginSync(App *app, Int16 folder, Boolean automatic);
+static void UpdateControls(App *app);
+
 static void StepPresence(App *app, Boolean mayOpen)
 {
     if (!app->presencePeer || app->job) return;
@@ -306,6 +344,14 @@ static void StepPresence(App *app, Boolean mayOpen)
         UInt32 now = TimGetSeconds();
         if (app->presenceWait && now >= app->presenceSince &&
             now - app->presenceSince < 30UL) return;
+        if (!app->autoSyncPaused) {
+            app->cardMounted = false;
+            BeginSync(app, noListSelection, true);
+            if (app->job) {
+                UpdateControls(app);
+                return;
+            }
+        }
         UInt16 index = app->presencePeer - 1;
         const Char *error = app->identity.certificateLength ?
             LoadPeer(app, index, &app->presenceSettings) : "Create My Device ID in Settings.";
@@ -416,11 +462,11 @@ static void ImportPeer(App *app)
     uint32_t ip;
     uint16_t port;
     UInt8 digest[32];
-    if (StrLen(address) >= PEER_ADDRESS_SIZE || !peer_parse_address(address, &ip, &port)) {
+    if (StrLen(address) >= PEER_ADDRESS_SIZE || !ParseAddress(address, &ip, &port)) {
         ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
         return;
     }
-    if (!device_id_parse(peer, digest) || MemCmp(digest, app->identity.fingerprint, 32) == 0) {
+    if (!ParseId(peer, digest) || MemCmp(digest, app->identity.fingerprint, 32) == 0) {
         ShowNotice("PALMSYNC.TXT needs the desktop's Device ID.");
         return;
     }
@@ -617,7 +663,7 @@ static void PeerLabels(App *app, Boolean full)
     for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
         const PairedPeer *peer = &app->prefs.peers[i];
         Char id[DEVICE_ID_TEXT_SIZE];
-        device_id_format(peer->id, id);
+        FormatId(peer->id, id);
         id[7] = 0;
         const Char *name = PeerName(app, i);
         if (full && !name[0])
@@ -681,7 +727,7 @@ static void DrawFolders(const App *app)
     Char path[STORAGE_ROOT_MAX + 11];
     if (folder->peer < app->prefs.peerCount) {
         Char id[DEVICE_ID_TEXT_SIZE];
-        device_id_format(app->prefs.peers[folder->peer].id, id);
+        FormatId(app->prefs.peers[folder->peer].id, id);
         id[7] = 0;
         StrPrintF(path, "%s /%s", id, folder->saved.destination);
     } else {
@@ -713,7 +759,8 @@ static void DrawAutoSyncSchedule(const App *app)
     if (!app->presencePeer || app->job || app->autoSyncPaused) return;
     for (UInt16 i = 0; i < app->prefs.count; ++i) {
         if ((UInt16)(app->prefs.folders[i].peer + 1) != app->presencePeer ||
-            !app->prefs.folders[i].saved.bound || app->prefs.folderOptions[i].manualOnly)
+            !app->prefs.folders[i].saved.bound || app->prefs.folderOptions[i].manualOnly ||
+            app->prefs.folderOptions[i].direction == SYNC_PREVIEW)
             continue;
         if (!app->presenceConnected) {
             TextLine("Auto sync waiting for peer", 5, 128, 150, stdFont);
@@ -723,7 +770,8 @@ static void DrawAutoSyncSchedule(const App *app)
             TimSecondsToDateTime(app->autoSyncSince + AUTO_SYNC_INTERVAL, &when);
             TimeToAscii(when.hour, when.minute,
                         (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
-            StrPrintF(label, "Next auto check: %s", time);
+            if (app->prefs.folderOptions[i].direction != SYNC_SEND_RECEIVE) continue;
+            StrPrintF(label, "Next Palm scan: %s", time);
             TextLine(label, 5, 128, 150, stdFont);
         }
         return;
@@ -993,12 +1041,12 @@ static void StartPeerGroup(App *app)
                 app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
         }
         if (app->job) {
-            if (!app->previewSync && app->presencePeer == app->activePeer + 1 &&
-                app->groupEnd == app->endFolder)
+            if (app->autoSync)
                 sync_keep_open(app->job, ++app->indexGeneration);
             else {
                 for (UInt16 pos = app->nextFolder; pos < app->groupEnd; ++pos) {
-                    if (app->queue[pos - app->nextFolder].direction == SYNC_SEND_RECEIVE) {
+                    if ((!app->previewSync && app->presencePeer == app->activePeer + 1) ||
+                        app->queue[pos - app->nextFolder].direction == SYNC_SEND_RECEIVE) {
                         sync_enable_index(app->job, ++app->indexGeneration);
                         break;
                     }
@@ -1020,20 +1068,41 @@ static void StartPeerGroup(App *app)
     FinishBatch(app);
 }
 
+static Int16 LiveSlot(const App *app, UInt16 folder)
+{
+    for (UInt16 i = 0; i < app->liveCount; ++i)
+        if (app->liveOrder[i] == folder) return i;
+    return -1;
+}
+
+static Boolean ReusePresence(App *app)
+{
+    for (UInt16 i = 0; i < app->endFolder; ++i) {
+        Int16 slot = LiveSlot(app, app->order[i]);
+        if (slot < 0 || !sync_live_ready(app->presence, slot)) return false;
+    }
+    app->job = app->presence;
+    app->presence = NULL;
+    app->livePass = app->notedPeerConnection = true;
+    app->activePeer = app->presencePeer - 1;
+    app->activeFolder = app->order[0];
+    app->groupEnd = app->endFolder;
+    sync_live_run(app->job, LiveSlot(app, app->activeFolder), true, true);
+    SetStatus(app, "Checking files...");
+    return true;
+}
+
 static void BeginSync(App *app, Int16 folder, Boolean automatic)
 {
     if (app->job) return;
-    app->completed = false;
-    app->report[0] = 0;
-    app->lastFile[0] = 0;
+    if (automatic && (!app->identity.certificateLength || !app->prefs.count)) return;
     if (!app->identity.certificateLength || !app->prefs.count) {
         SetStatus(app, app->identity.certificateLength ? "Add a shared Folder ID in Folders." :
             "Create My Device ID in Settings.");
         return;
     }
-    ClosePresence(app);
-    RetryPresence(app);
     app->stopped = app->foldersFinished = false;
+    app->livePass = false;
     app->batchDone = app->batchFailed = app->nextFolder = app->endFolder = 0;
     app->batchPartial = 0;
     app->autoSync = automatic;
@@ -1059,8 +1128,21 @@ static void BeginSync(App *app, Int16 folder, Boolean automatic)
     app->batch = app->endFolder > 1;
     if (!app->endFolder) {
         app->autoSync = false;
-        SetStatus(app, "Select a folder and tap Sync Folder to preview.");
+        if (!automatic) SetStatus(app, "Select a folder and tap Sync Folder to preview.");
         return;
+    }
+    app->completed = false;
+    app->report[0] = 0;
+    app->lastFile[0] = 0;
+    if (automatic) {
+        app->scanPending = 0;
+        app->liveCount = app->endFolder;
+        MemMove(app->liveOrder, app->order, app->endFolder * sizeof(app->order[0]));
+    }
+    if (!automatic) {
+        if (!app->previewSync && ReusePresence(app)) return;
+        ClosePresence(app);
+        RetryPresence(app);
     }
     StartPeerGroup(app);
     if (!app->job) app->autoSync = false;
@@ -1068,26 +1150,38 @@ static void BeginSync(App *app, Int16 folder, Boolean automatic)
 
 static void StepAutoSync(App *app)
 {
-    if (app->job || !app->presencePeer || app->autoSyncPaused ||
-        !app->presenceConnected || sync_serving(app->presence) || FrmGetActiveFormID() != MainForm ||
+    if (app->job || !app->presenceConnected || app->autoSyncPaused ||
+        FrmGetActiveFormID() != MainForm ||
         WinGetActiveWindow() != FrmGetWindowHandle(FrmGetActiveForm())) return;
     UInt32 now = TimGetSeconds();
-    if (app->autoSyncWait && now >= app->autoSyncSince &&
-        now - app->autoSyncSince < AUTO_SYNC_INTERVAL) return;
-    UInt16 source = app->presencePeer - 1;
-    for (UInt16 i = 0; i < app->prefs.count; ++i) {
-        if (app->prefs.folders[i].peer != source || !app->prefs.folders[i].saved.bound ||
-            app->prefs.folderOptions[i].manualOnly ||
-            app->prefs.folderOptions[i].direction == SYNC_PREVIEW)
-            continue;
-        app->autoSyncWait = true;
+    if (app->autoSyncWait && (now < app->autoSyncSince ||
+        now - app->autoSyncSince >= AUTO_SYNC_INTERVAL)) {
+        app->scanPending = (1U << SYNC_MAX_FOLDERS) - 1;
         app->autoSyncSince = now;
-        UInt16 card;
-        if (!storage_list_cards(&card, 1)) return;
-        BeginSync(app, noListSelection, true);
-        UpdateControls(app);
+        app->redraw = true;
+    }
+    Int16 slot = sync_live_folder(app->presence, app->scanPending);
+    if (slot < 0) {
+        app->scanPending = 0;
         return;
     }
+    if (!sync_live_ready(app->presence, slot)) return;
+    Boolean scan = (app->scanPending & (1U << slot)) != 0;
+    app->scanPending &= ~(1U << slot);
+    app->livePass = app->autoSync = true;
+    app->job = app->presence;
+    app->presence = NULL;
+    sync_live_run(app->job, slot, scan, false);
+    app->notedPeerConnection = true;
+    app->activePeer = app->presencePeer - 1;
+    app->activeFolder = app->order[0] = app->liveOrder[slot];
+    app->nextFolder = app->batchDone = app->batchPartial = app->batchFailed = 0;
+    app->groupEnd = app->endFolder = 1;
+    app->batch = app->completed = app->stopped = false;
+    app->previewSync = false;
+    app->report[0] = app->lastFile[0] = 0;
+    SetStatus(app, scan ? "Checking Palm files..." : "Applying peer changes...");
+    UpdateControls(app);
 }
 
 static void RemoveFolder(App *app, UInt16 index)
@@ -1191,7 +1285,6 @@ static Boolean MainEvent(App *app, EventPtr event)
         switch (event->data.ctlSelect.controlID) {
         case VersionsButton:
             if (!app->job && app->selectedFolder >= 0) {
-                ClosePresence(app);
                 app->versionStamp = 0;
                 app->versionPath[0] = 0;
                 FrmPopupForm(VersionsForm);
@@ -1205,6 +1298,7 @@ static Boolean MainEvent(App *app, EventPtr event)
             return true;
         case ResumeAutoButton:
             app->autoSyncPaused = app->autoSyncWait = false;
+            ClosePresence(app);
             SetStatus(app, "Automatic sync enabled.");
             UpdateControls(app);
             return true;
@@ -1302,7 +1396,7 @@ static Boolean MainEvent(App *app, EventPtr event)
 static void ShowIdentityQr(App *app)
 {
     if (!EnsureIdentity(app)) return;
-    device_id_format(app->identity.fingerprint, app->deviceQr.id);
+    FormatId(app->identity.fingerprint, app->deviceQr.id);
     MemHandle code = DmGetResource('armc', 3);
     Boolean generated = false;
     if (code) {
@@ -1617,7 +1711,7 @@ static void StepDiscovery(App *app)
     if (count == 0) return;
     DiscoveryPeer peer;
     if (senderLength < sizeof(sender) || sender.family != netSocketAddrINET ||
-        !discovery_parse(packet, count, sender.addr, &peer) ||
+        !ParseDiscovery(packet, count, sender.addr, &peer) ||
         MemCmp(peer.id, app->identity.fingerprint, sizeof(peer.id)) == 0)
         return;
     UInt16 item = 0;
@@ -1628,7 +1722,7 @@ static void StepDiscovery(App *app)
     else if (StrCompare(peer.address, app->discovered[item].address) == 0) return;
     app->discovered[item] = peer;
     Char id[DEVICE_ID_TEXT_SIZE];
-    device_id_format(peer.id, id);
+    FormatId(peer.id, id);
     id[7] = 0;
     StrPrintF(app->discoveryRows[item], "%s  %s", id, peer.address);
     app->discoveryChoices[item] = app->discoveryRows[item];
@@ -1688,11 +1782,11 @@ static Boolean SavePeer(App *app)
     UInt8 digest[32];
     uint32_t ip;
     uint16_t port;
-    if (!address || !peer_parse_address(address, &ip, &port)) {
+    if (!address || !ParseAddress(address, &ip, &port)) {
         ShowNotice("Enter an IPv4 address or find a LAN peer.");
         return false;
     }
-    if (!id || !device_id_parse(id, digest) ||
+    if (!id || !ParseId(id, digest) ||
         MemCmp(digest, app->identity.fingerprint, sizeof(digest)) == 0) {
         ShowNotice("Enter the peer's Device ID.");
         return false;
@@ -1791,6 +1885,8 @@ static Boolean VersionsEvent(App *app, const EventType *event)
 {
     if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
         FrmDrawForm(FrmGetActiveForm());
+        if (event->eType == frmOpenEvent)
+            FrmSetFocus(FrmGetActiveForm(), FrmGetObjectIndex(FrmGetActiveForm(), VersionPathField));
         DrawVersion(app->versionStamp);
         return true;
     }
@@ -2074,8 +2170,8 @@ static Err CardNotify(SysNotifyParamType *event)
         if (app->presence) sync_card_removed(app->presence, volume);
         app->autoSyncWait = false;
         if (app->chosenCard == volume) app->chosenCard = vfsInvalidVolRef;
-    } else if (event->notifyType == sysNotifyVolumeMountedEvent && !app->job) {
-        app->autoSyncWait = false;
+    } else if (event->notifyType == sysNotifyVolumeMountedEvent) {
+        app->cardMounted = true;
     }
     EventType update;
     MemSet(&update, sizeof(update), 0);
@@ -2118,6 +2214,11 @@ static void EventLoop(App *app)
             ClosePresence(app);
             RetryPresence(app);
             app->autoSyncWait = false;
+        }
+        if (app->cardMounted && !app->job) {
+            app->cardMounted = false;
+            ClosePresence(app);
+            RetryPresence(app);
         }
         if (CaptureStylus(app, &event)) continue;
         if (!SysHandleEvent(&event) && !MenuHandleEvent(0, &event, &error)) {
@@ -2165,17 +2266,22 @@ static void EventLoop(App *app)
                     sync_next_folder(app->job);
                     if (app->nextFolder < app->groupEnd) {
                         app->activeFolder = app->order[app->nextFolder];
+                        if (app->livePass)
+                            sync_live_run(app->job, LiveSlot(app, app->activeFolder), true, true);
                         app->completed = false;
                         app->lastFile[0] = 0;
                         SetStatus(app, "Opening shared folder...");
-                    } else if (!app->previewSync && app->presencePeer == app->activePeer + 1 &&
-                               app->nextFolder == app->endFolder) {
+                    } else if (app->autoSync || app->livePass) {
+                        if (app->livePass) sync_live_idle(app->job);
                         app->presence = app->job;
                         app->presenceConnected = true;
                         app->job = NULL;
                         app->foldersFinished = true;
                         FinishBatch(app);
-                        if (app->autoSyncWait) app->autoSyncSince = TimGetSeconds();
+                        if (!app->livePass) {
+                            app->autoSyncWait = true;
+                            app->autoSyncSince = TimGetSeconds();
+                        }
                         app->autoSync = false;
                         if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                     }
@@ -2202,8 +2308,7 @@ static void EventLoop(App *app)
                     FinishBatch(app);
                     if (app->autoSync && app->stopped)
                         SetStatus(app, "Automatic sync paused.");
-                    if (app->autoSyncWait)
-                        app->autoSyncSince = TimGetSeconds();
+                    if ((app->autoSync || app->livePass) && !app->stopped) PresenceFailed(app);
                     app->autoSync = false;
                 }
                 if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
