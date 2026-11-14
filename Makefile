@@ -138,7 +138,7 @@ test-emulator: check-e2-session
 test-stylus-pairing: check-e2-session
 	$(MAKE) -C "$(PALM_TLS_ROOT)/library" TLS_PROFILE=tls13 PALM_TLS_TEST_RANDOM=0 test-prc
 	$(MAKE) EMULATOR_TEST=0 BENCHMARK=0 BUILD_DIR="$(STYLUS_TEST_BUILD)" test
-	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --stylus --emulator "$(CP_UARM)" \
+	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --stylus --reuse-stylus-seed --emulator "$(CP_UARM)" \
 		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
 		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$(STYLUS_TLS_PRC)"
 

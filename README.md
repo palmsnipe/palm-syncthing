@@ -36,9 +36,11 @@ address and Device ID in Settings.
 In **Options → Settings → Collect seed**, accept the trial prompt and draw loops or change direction until the
 progress bar fills. Lift the stylus and tap **Use seed**. The Palm counts 256 move
 samples whose raw position and timing change during drawing. The app
-stores the Device ID and private key internally and keeps the random generator
-in RAM. Collect a fresh seed after leaving or resetting the app to sync again.
-The unpredictability of this input still needs to be measured on physical hardware.
+stores the Device ID and private key internally. PalmTLS keeps a rolling seed
+in system memory, so you can quit the app or turn the screen off and sync again
+without drawing. Draw again after a Palm reset or when the seed expires. Your
+Device ID, paired devices, and folders stay configured. The unpredictability
+of this input still needs to be measured on physical hardware.
 
 ## Setup
 
@@ -140,8 +142,10 @@ connection. The input session is copied. Logs and screenshots are kept under
 
 To exercise stylus pairing with the ordinary app and library builds, use
 `make test-stylus-pairing E2_SESSION=/path/to/clean-e2.img SYNCTHING=/path/to/syncthing`.
-It drives the capture screen twice, verifies the same Device ID across an app
-relaunch, and checks the resulting files on a disposable FAT image.
+It draws once, verifies the same Device ID across an app relaunch, and syncs
+both folders on one connection without drawing again. It checks all files on
+a disposable FAT image. For the same check on the TX, pass
+`--device tx --stylus --reuse-stylus-seed` to `tools/emulator_test.py`.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
 and provide the regular app and PalmTLS PRCs. Use a CloudpilotEmu build that

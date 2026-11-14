@@ -249,14 +249,14 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     if not args.discovery:
         import_settings(emulator, output)
     if args.stylus:
-        if startup_card and args.discovery:
+        if args.discovery:
             launch_app(emulator, "Launcher")
             launch_app(emulator, "PalmSyncthing")
             time.sleep(1)
         if get_palm_id(emulator, output) != palm_id:
             raise RuntimeError("The Palm Device ID changed after relaunch")
-        # The identity persists, but a fresh capture seeds this app launch.
-        collect_stylus(emulator, output, "second-seed", args.device)
+        if not args.reuse_stylus_seed:
+            collect_stylus(emulator, output, "second-seed", args.device)
     server_log = output / "syncthing.log"
     if args.discovery:
         open_settings(emulator)
@@ -305,6 +305,8 @@ def main():
     parser.add_argument("--library", type=Path, required=True, help="ARM PalmTLS TLS 1.3 PRC")
     parser.add_argument("--stylus", action="store_true",
                         help="collect stylus input using ordinary app and TLS builds")
+    parser.add_argument("--reuse-stylus-seed", action="store_true",
+                        help="require sync after relaunch without a second drawing")
     parser.add_argument("--discovery", action="store_true",
                         help="select a peer announced by stock Syncthing instead of importing SD settings")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
@@ -312,6 +314,8 @@ def main():
     args = parser.parse_args()
     if platform.system() != "Darwin" or not shutil.which("swift"):
         parser.error("this runner uses macOS hdiutil and the Swift command line tools")
+    if args.reuse_stylus_seed and not args.stylus:
+        parser.error("--reuse-stylus-seed requires --stylus")
     if args.timeout < 1:
         parser.error("timeout must be positive")
     for key in ("emulator", "syncthing", "session", "prc", "library"):
@@ -358,7 +362,9 @@ def main():
             finally:
                 emulator.close()
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
-    print(f"PASS: {setup} and verified both folders byte-for-byte over one TLS connection.")
+    reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
+    print(f"PASS: {setup} and verified both folders byte-for-byte over one TLS connection"
+          f"{reseed}.")
 
 
 if __name__ == "__main__":
