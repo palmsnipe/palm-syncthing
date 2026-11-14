@@ -1,5 +1,7 @@
 # PalmSyncthing
 
+![PalmSyncthing grid and list icons](docs/screenshots/launcher-icons.png)
+
 PalmSyncthing is a foreground Syncthing client for Palm OS 5. It syncs shared folders
 from paired IPv4 peers to FAT SD cards. Folders default to receive-only and keep copies
 of files removed on the desktop. Enable **Send & Receive** on individual folders to
@@ -7,18 +9,26 @@ publish Palm changes.
 
 ## Screenshots
 
-| Sync All | Folders | SD destination |
+| Automatic sync | Connected device | Configured folders |
 | --- | --- | --- |
-| ![Sync All results](docs/screenshots/complete.png) | ![Two configured shares in the Folders tab](docs/screenshots/folders.png) | ![Folder ID, destination directory, and SD card](docs/screenshots/folder-destination.png) |
+| ![A desktop index update starts a download and shows file progress](docs/screenshots/syncing.png) | ![The Devices tab shows a connected Syncthing peer with Stay connected while open enabled](docs/screenshots/devices.png) | ![Two configured shares and their latest sync status](docs/screenshots/folders.png) |
 
-Captured on a Tungsten E2 in CloudpilotEmu using the emulator test build.
+| Sync result | SD destination | Peer settings |
+| --- | --- | --- |
+| ![Automatic sync complete](docs/screenshots/complete.png) | ![Folder ID, destination directory, and SD card](docs/screenshots/folder-destination.png) | ![Peer address and Device ID settings](docs/screenshots/settings.png) |
+
+Screenshots show the production build in CloudpilotEmu: the Palm TX for sync
+and peer settings, and the Tungsten E2 for folder setup and the launcher.
+The icons come in [grid](docs/screenshots/launcher-grid.png) and
+[list](docs/screenshots/launcher-list.png) sizes, with color and monochrome versions.
 
 ## Build
 
 Use the [Palm OS toolchain](https://github.com/palmsnipe/palm-toolchain) and the
 [PalmTLS](https://github.com/palmsnipe/palm-tls) revision recorded in `palm-tls.rev`.
 By default both checkouts are expected beside this project. The pinned revision is
-available in the local PalmTLS repository.
+available in the local PalmTLS repository. The build uses Python 3 to generate
+the launcher bitmaps.
 
 ```sh
 make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
@@ -29,8 +39,9 @@ The installable app is `build/PalmSyncthing.prc`. Install
 
 The normal builds offer opt-in experimental pairing on the Tungsten E2,
 Palm TX, and Zire 72. The Palm needs an IPv4 route to the Syncthing peer.
-On the TX, use Wi-Fi. On the Zire 72, use a network connection configured in
-Palm OS, such as Bluetooth dial-up networking through a gateway. If the
+On the TX, use Wi-Fi or a configured Bluetooth LAN Access Profile (LAP)
+connection. On the Zire 72, use a network connection configured in Palm OS,
+such as Bluetooth dial-up networking through a gateway. If the
 connection routes TCP but does not forward LAN broadcasts, enter the peer's
 address and Device ID in Settings.
 In **Options → Settings → Collect seed**, accept the trial prompt and draw loops or change direction until the
@@ -63,12 +74,12 @@ Collect a seed as described above before syncing with the normal build.
    **Import SD**. The default TCP port is `22000`. Use `address:port` if needed.
    To keep another peer, use **Devices → Add** and repeat pairing. For a saved
    Device ID, saving a new address updates the entry and keeps its folder assignments.
-5. Under **Folders → Add**, select the **Source** device, then tap **Browse**
+4. Under **Folders → Add**, select the **Source** device, then tap **Browse**
    to choose a folder it offers, or enter the exact **Folder ID** shown in Syncthing.
    Choose a mounted FAT SD card and enter a directory name, such as `Books`.
    The app creates that directory at the top of the card. Each folder has its own
    destination and can reuse a directory already bound to that same folder.
-6. Select a folder and tap **Sync Folder**, or tap **Sync All** to process up to eight
+5. Select a folder and tap **Sync Folder**, or tap **Sync All** to process up to eight
    folders, grouped by source device, with one authenticated connection per device.
    A failed peer does not block the next one. Folder errors appear on the
    **Folders** tab. Tap **Stop** to cancel the active folder and the rest of the queue.
