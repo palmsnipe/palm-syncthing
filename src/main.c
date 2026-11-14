@@ -19,7 +19,10 @@
 #define IDENTITY_PREF 2
 #endif
 #define LEGACY_PREF_VERSION 2
-#define PREF_VERSION 3
+#define SINGLE_PEER_PREF_VERSION 3
+#define PREF_VERSION 4
+#define MAX_PEERS 6
+#define NO_PEER 255
 #define MAX_CARDS 4
 #define DEVICE_QR_VERSION 4
 #define PEER_FILE "/PALMSYNC.TXT"
@@ -42,12 +45,28 @@ typedef struct {
     Boolean bound;
     StorageBinding binding;
     UInt8 bindingScope[16];
+} SinglePeerFolder;
+
+typedef struct {
+    SinglePeerFolder saved;
+    UInt8 peer;
 } FolderPrefs;
+
+typedef struct {
+    UInt8 id[32];
+    Char address[PEER_ADDRESS_SIZE];
+} PairedPeer;
 
 typedef struct {
     Char address[22];
     Char peer[81];
     UInt16 count;
+    SinglePeerFolder folders[SYNC_MAX_FOLDERS];
+} SinglePeerPrefs;
+
+typedef struct {
+    UInt16 count, peerCount;
+    PairedPeer peers[MAX_PEERS];
     FolderPrefs folders[SYNC_MAX_FOLDERS];
 } AppPrefs;
 
@@ -77,9 +96,14 @@ typedef struct {
     SyncFolder queue[SYNC_MAX_FOLDERS];
     Char status[152];
     Char report[224];
-    Char peerName[64];
+    Char peerNames[MAX_PEERS][64];
+    Char peerLabels[MAX_PEERS][32];
+    Char *peerChoices[MAX_PEERS];
+    Int16 editingPeer, chosenPeer, selectedPeer;
+    UInt8 order[SYNC_MAX_FOLDERS];
+    UInt16 nextFolder, groupEnd, activePeer;
     Char lastFile[STORAGE_PATH_MAX + 1];
-    Boolean completed, redraw, importedPeer;
+    Boolean completed, redraw;
     UInt16 tab, activeFolder, endFolder;
     UInt16 batchDone, batchFailed;
     Boolean batch, stopped, foldersFinished;
@@ -169,48 +193,66 @@ static void LoadPrefs(App *app)
 {
     UInt16 size = sizeof(app->prefs);
     Int16 version = PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &app->prefs, &size, true);
-    if (version == PREF_VERSION && size == sizeof(app->prefs) && app->prefs.count <= SYNC_MAX_FOLDERS)
+    if (version == PREF_VERSION && size == sizeof(app->prefs) &&
+        app->prefs.count <= SYNC_MAX_FOLDERS && app->prefs.peerCount <= MAX_PEERS)
         return;
 
     MemSet(&app->prefs, sizeof(app->prefs), 0);
-    if (version != LEGACY_PREF_VERSION) return;
-    LegacyPrefs old;
-    size = sizeof(old);
-    if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true)
-        != LEGACY_PREF_VERSION || size != sizeof(old)) return;
-    Copy(app->prefs.address, old.address, sizeof(app->prefs.address));
-    Copy(app->prefs.peer, old.peer, sizeof(app->prefs.peer));
-    if (old.folder[0]) {
-        FolderPrefs *folder = &app->prefs.folders[0];
-        app->prefs.count = 1;
-        Copy(folder->id, old.folder, sizeof(folder->id));
-        Copy(folder->destination, STORAGE_LEGACY_DEST, sizeof(folder->destination));
-        folder->bound = old.bound;
-        MemMove(&folder->binding, &old.binding, sizeof(folder->binding));
-        MemMove(folder->bindingScope, old.bindingScope, sizeof(folder->bindingScope));
-    }
+    if (version == SINGLE_PEER_PREF_VERSION) {
+        SinglePeerPrefs old;
+        size = sizeof(old);
+        if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true) != version ||
+            size != sizeof(old) || old.count > SYNC_MAX_FOLDERS) return;
+        old.address[sizeof(old.address) - 1] = 0;
+        old.peer[sizeof(old.peer) - 1] = 0;
+        if (device_id_parse(old.peer, app->prefs.peers[0].id)) {
+            Copy(app->prefs.peers[0].address, old.address, PEER_ADDRESS_SIZE);
+            app->prefs.peerCount = 1;
+        }
+        app->prefs.count = old.count;
+        for (UInt16 i = 0; i < old.count; ++i) {
+            app->prefs.folders[i].saved = old.folders[i];
+            app->prefs.folders[i].peer = app->prefs.peerCount ? 0 : NO_PEER;
+        }
+    } else if (version == LEGACY_PREF_VERSION) {
+        LegacyPrefs old;
+        size = sizeof(old);
+        if (PrefGetAppPreferences(APP_CREATOR, SETTINGS_PREF, &old, &size, true) != version ||
+            size != sizeof(old)) return;
+        old.address[sizeof(old.address) - 1] = 0;
+        old.peer[sizeof(old.peer) - 1] = 0;
+        old.folder[sizeof(old.folder) - 1] = 0;
+        if (device_id_parse(old.peer, app->prefs.peers[0].id)) {
+            Copy(app->prefs.peers[0].address, old.address, PEER_ADDRESS_SIZE);
+            app->prefs.peerCount = 1;
+        }
+        if (old.folder[0]) {
+            FolderPrefs *folder = &app->prefs.folders[0];
+            app->prefs.count = 1;
+            folder->peer = app->prefs.peerCount ? 0 : NO_PEER;
+            Copy(folder->saved.id, old.folder, sizeof(folder->saved.id));
+            Copy(folder->saved.destination, STORAGE_LEGACY_DEST, sizeof(folder->saved.destination));
+            folder->saved.bound = old.bound;
+            folder->saved.binding = old.binding;
+            MemMove(folder->saved.bindingScope, old.bindingScope, sizeof(folder->saved.bindingScope));
+        }
+    } else return;
     SavePrefs(app);
 }
 
-static void ReadFields(App *app, FormType *form)
+static const Char *LoadPeer(App *app, UInt16 index)
 {
-    FieldType *address = FrmGetObjectPtr(form, FrmGetObjectIndex(form, AddressField));
-    FieldType *peer = FrmGetObjectPtr(form, FrmGetObjectIndex(form, PeerField));
-    Copy(app->prefs.address, FldGetTextPtr(address), sizeof(app->prefs.address));
-    Copy(app->prefs.peer, FldGetTextPtr(peer), sizeof(app->prefs.peer));
-}
-
-static const Char *LoadPeer(App *app)
-{
+    if (index >= app->prefs.peerCount) return "Choose a source device in Folders.";
+    const PairedPeer *peer = &app->prefs.peers[index];
     uint32_t address;
     uint16_t port;
-    if (!peer_parse_address(app->prefs.address, &address, &port))
-        return "Enter an IPv4 address in Options > Settings.";
+    if (!peer_parse_address(peer->address, &address, &port))
+        return "Set an IPv4 address for this device.";
+    if (MemCmp(peer->id, app->identity.fingerprint, 32) == 0)
+        return "Choose a different device.";
     app->settings.address = address;
     app->settings.port = port;
-    if (!device_id_parse(app->prefs.peer, app->settings.peer) ||
-        MemCmp(app->settings.peer, app->identity.fingerprint, 32) == 0)
-        return "Enter the desktop Device ID in Settings.";
+    MemMove(app->settings.peer, peer->id, sizeof(app->settings.peer));
     return NULL;
 }
 
@@ -301,7 +343,7 @@ static void ImportPeer(App *app)
     uint32_t ip;
     uint16_t port;
     UInt8 digest[32];
-    if (StrLen(address) >= sizeof(app->prefs.address) || !peer_parse_address(address, &ip, &port)) {
+    if (StrLen(address) >= PEER_ADDRESS_SIZE || !peer_parse_address(address, &ip, &port)) {
         ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
         return;
     }
@@ -310,7 +352,7 @@ static void ImportPeer(App *app)
         return;
     }
 
-    if (FillPeer(address, digest)) app->importedPeer = true;
+    FillPeer(address, digest);
 }
 
 static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
@@ -340,7 +382,7 @@ static void ShowCards(App *app)
     if (selected == noListSelection) app->chosenCard = vfsInvalidVolRef;
     LstSetSelection(Object(CardList), selected);
     const Char *label = app->cardCount ? "Choose card" : "No card";
-    if (app->editingFolder >= 0 && app->prefs.folders[app->editingFolder].bound)
+    if (app->editingFolder >= 0 && app->prefs.folders[app->editingFolder].saved.bound)
         label = "Saved card";
     if (selected != noListSelection) label = app->cardLabels[selected];
     CtlSetLabel(Object(CardTrigger), label);
@@ -365,21 +407,23 @@ static Boolean SaveFolder(App *app)
 {
     FolderPrefs *original = app->editingFolder >= 0 ?
         &app->prefs.folders[app->editingFolder] : NULL;
-    FolderPrefs folder;
+    SinglePeerFolder folder;
     MemSet(&folder, sizeof(folder), 0);
     if (original) {
-        MemMove(&folder, original, sizeof(folder));
+        folder = original->saved;
     } else {
         Copy(folder.id, FldGetTextPtr(Object(FolderField)), sizeof(folder.id));
         if (!folder.id[0]) {
             ShowNotice("Enter the Folder ID shown by Syncthing.");
             return false;
         }
-        for (UInt16 i = 0; i < app->prefs.count; ++i) {
-            if (StrCompare(folder.id, app->prefs.folders[i].id) == 0) {
-                ShowNotice("This Folder ID is already configured.");
-                return false;
-            }
+    }
+    for (UInt16 i = 0; i < app->prefs.count; ++i) {
+        const FolderPrefs *other = &app->prefs.folders[i];
+        if (other != original && other->peer == app->chosenPeer &&
+            StrCompare(folder.id, other->saved.id) == 0) {
+            ShowNotice("This device and Folder ID are already configured.");
+            return false;
         }
     }
     Copy(folder.destination, FldGetTextPtr(Object(DestinationField)), sizeof(folder.destination));
@@ -387,7 +431,7 @@ static Boolean SaveFolder(App *app)
         ShowNotice("Enter a name for one directory at the top of the card.");
         return false;
     }
-    const Char *message = LoadPeer(app);
+    const Char *message = LoadPeer(app, app->chosenPeer);
     if (message) {
         ShowNotice(message);
         return false;
@@ -395,6 +439,11 @@ static Boolean SaveFolder(App *app)
     if (!EnsureIdentity(app)) return false;
     if (MemCmp(app->settings.peer, app->identity.fingerprint, 32) == 0) {
         ShowNotice("Enter the desktop Device ID.");
+        return false;
+    }
+    if (original && original->peer != app->chosenPeer && original->saved.bound &&
+        StrCaselessCompare(original->saved.destination, folder.destination) == 0) {
+        ShowNotice("Choose a new SD directory for a different source.");
         return false;
     }
     UInt8 scope[32];
@@ -407,19 +456,22 @@ static Boolean SaveFolder(App *app)
         }
         folder.bound = true;
         MemMove(folder.bindingScope, scope, sizeof(folder.bindingScope));
-    } else if (!original || !original->bound ||
-               StrCompare(original->destination, folder.destination) != 0 ||
-               MemCmp(original->bindingScope, scope, sizeof(folder.bindingScope)) != 0) {
+    } else if (!original || !original->saved.bound ||
+               StrCompare(original->saved.destination, folder.destination) != 0 ||
+               MemCmp(original->saved.bindingScope, scope, sizeof(folder.bindingScope)) != 0) {
         ShowNotice("Choose the SD card for this destination.");
         return false;
     }
 
     if (original) {
-        MemMove(original, &folder, sizeof(folder));
+        original->saved = folder;
+        original->peer = app->chosenPeer;
         app->selectedFolder = app->editingFolder;
     } else {
         app->selectedFolder = app->prefs.count;
-        MemMove(&app->prefs.folders[app->prefs.count++], &folder, sizeof(folder));
+        FolderPrefs *added = &app->prefs.folders[app->prefs.count++];
+        added->saved = folder;
+        added->peer = app->chosenPeer;
     }
     app->folderStatus[app->selectedFolder][0] = 0;
     app->folderReport[app->selectedFolder][0] = 0;
@@ -455,9 +507,9 @@ static void DrawBar(Coord y, UInt16 percent, Boolean waiting, UInt32 tick)
     if (fill.extent.x) WinDrawRectangle(&fill, 0);
 }
 
-static void DrawConnectionState(Boolean connected, Boolean connecting)
+static void DrawConnectionState(Coord y, Boolean connected, Boolean connecting)
 {
-    const Coord x = 145, y = 43;
+    const Coord x = 145;
     RectangleType badge = {{x, y}, {8, 8}};
 
     WinSetForeColor(UIColorGetTableEntryIndex(connected ? UIObjectSelectedFill : UIObjectFrame));
@@ -475,26 +527,33 @@ static void DrawConnectionState(Boolean connected, Boolean connecting)
     }
 }
 
+static void PeerLabels(App *app, Boolean full)
+{
+    for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
+        const PairedPeer *peer = &app->prefs.peers[i];
+        Char id[DEVICE_ID_TEXT_SIZE];
+        device_id_format(peer->id, id);
+        id[7] = 0;
+        if (full)
+            StrPrintF(app->peerLabels[i], "%s  %s", id, peer->address);
+        else
+            Copy(app->peerLabels[i], app->peerNames[i][0] ? app->peerNames[i] : id,
+                sizeof(app->peerLabels[i]));
+        app->peerChoices[i] = app->peerLabels[i];
+    }
+}
+
 static void DrawDevices(const App *app, const SyncProgress *progress)
 {
-    UInt8 digest[32];
-    if (!device_id_parse(app->prefs.peer, digest)) {
-        TextLine("No paired devices", 5, 42, 150, boldFont);
-        TextLine("Add a peer in Options > Settings.", 5, 58, 150, stdFont);
+    if (!app->prefs.peerCount) {
+        TextLine("No paired devices", 5, 56, 150, boldFont);
+        TextLine("Tap Add to find a peer.", 5, 72, 150, stdFont);
         return;
     }
-    const Char *name = app->peerName[0] ? app->peerName : "Syncthing peer";
-    if (progress->peerName && progress->peerName[0]) name = progress->peerName;
-    TextLine(name, 5, 41, 133, boldFont);
-    DrawConnectionState(progress->authenticated, app->job != NULL);
-    TextLine(app->prefs.address, 5, 55, 150, stdFont);
-
-    Char id[DEVICE_ID_TEXT_SIZE];
-    device_id_format(digest, id);
-    id[23] = id[47] = '\0';
-    TextLine(id,      5, 73, 150, stdFont);
-    TextLine(id + 24, 5, 84, 150, stdFont);
-    TextLine(id + 48, 5, 95, 150, stdFont);
+    for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
+        Boolean active = app->job && app->activePeer == i;
+        DrawConnectionState(54 + 11 * i, active && progress->authenticated, active);
+    }
 }
 
 static void DrawFolders(const App *app)
@@ -506,12 +565,19 @@ static void DrawFolders(const App *app)
     }
     if (app->selectedFolder < 0) return;
     const FolderPrefs *folder = &app->prefs.folders[app->selectedFolder];
-    Char path[STORAGE_ROOT_MAX + 1];
-    StrPrintF(path, "/%s", folder->destination);
+    Char path[STORAGE_ROOT_MAX + 11];
+    if (folder->peer < app->prefs.peerCount) {
+        Char id[DEVICE_ID_TEXT_SIZE];
+        device_id_format(app->prefs.peers[folder->peer].id, id);
+        id[7] = 0;
+        StrPrintF(path, "%s /%s", id, folder->saved.destination);
+    } else {
+        StrPrintF(path, "/%s", folder->saved.destination);
+    }
     TextLine(path, 5, 113, 150, boldFont);
     const Char *status = app->folderStatus[app->selectedFolder];
     if (app->job && app->activeFolder == (UInt16)app->selectedFolder) status = app->status;
-    if (!*status) status = folder->bound ? "Ready to sync" : "Choose an SD card";
+    if (!*status) status = folder->saved.bound ? "Ready to sync" : "Choose an SD card";
     const Char *end = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
@@ -541,6 +607,8 @@ static void DrawDashboard(App *app)
     WinPushDrawState();
     WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
     WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
+    if (app->tab == DevicesTab && app->prefs.peerCount)
+        content = (RectangleType){{139, 53}, {18, 79}};
     WinEraseRectangle(&content, 0);
     if (app->tab == DevicesTab) {
         DrawDevices(app, &progress);
@@ -560,7 +628,7 @@ static void DrawDashboard(App *app)
         TextLine("Sync progress", 5, 42, 82, boldFont);
     }
     if (app->prefs.count)
-        TextLine(app->prefs.folders[app->activeFolder].id, 87, 42, 68, stdFont);
+        TextLine(app->prefs.folders[app->activeFolder].saved.id, 87, 42, 68, stdFont);
 
     UInt16 percent = app->completed ? 100 : 0;
     if (app->job && progress.hasTotal) {
@@ -643,6 +711,9 @@ static void UpdateControls(App *app)
     ShowObject(form, SyncFolderButton, false);
     ShowObject(form, SyncAllButton, false);
     ShowObject(form, FolderList, false);
+    ShowObject(form, PairedList, false);
+    ShowObject(form, AddPeerButton, false);
+    ShowObject(form, EditPeerButton, false);
     ShowObject(form, AddFolderButton, false);
     ShowObject(form, EditFolderButton, false);
     ShowObject(form, FolderDetailsButton, false);
@@ -650,7 +721,7 @@ static void UpdateControls(App *app)
     WinEraseRectangle(&content, 0);
     if (folders) {
         for (UInt16 i = 0; i < app->prefs.count; ++i) {
-            const Char *id = app->prefs.folders[i].id;
+            const Char *id = app->prefs.folders[i].saved.id;
             Copy(app->folderRows[i], id, sizeof(app->folderRows[i]));
             if (StrLen(id) >= sizeof(app->folderRows[i]))
                 StrCopy(app->folderRows[i] + sizeof(app->folderRows[i]) - 4, "...");
@@ -668,6 +739,14 @@ static void UpdateControls(App *app)
         ShowObject(form, FolderDetailsButton, selected && app->folderStatus[app->selectedFolder][0]);
         ShowObject(form, SyncFolderButton, idle && selected);
         ShowObject(form, SyncAllButton, idle && app->prefs.count > 0);
+    } else if (app->tab == DevicesTab) {
+        PeerLabels(app, true);
+        ListType *list = Object(PairedList);
+        LstSetListChoices(list, app->peerChoices, app->prefs.peerCount);
+        LstSetSelection(list, app->selectedPeer);
+        ShowObject(form, PairedList, app->prefs.peerCount != 0);
+        ShowObject(form, AddPeerButton, idle);
+        ShowObject(form, EditPeerButton, idle && app->selectedPeer >= 0);
     } else if (dashboard) {
         ShowObject(form, SyncButton, idle);
         ShowObject(form, DetailsButton, idle && app->report[0]);
@@ -703,49 +782,75 @@ static void FinishBatch(App *app)
     app->batch = false;
 }
 
+static void StartPeerGroup(App *app)
+{
+    while (app->nextFolder < app->endFolder) {
+        app->activeFolder = app->order[app->nextFolder];
+        app->activePeer = app->prefs.folders[app->activeFolder].peer;
+        app->groupEnd = app->nextFolder + 1;
+        while (app->groupEnd < app->endFolder &&
+               app->prefs.folders[app->order[app->groupEnd]].peer == app->activePeer)
+            ++app->groupEnd;
+        const Char *message = LoadPeer(app, app->activePeer);
+        if (!message) {
+            for (UInt16 pos = app->nextFolder; pos < app->groupEnd; ++pos) {
+                const SinglePeerFolder *folder = &app->prefs.folders[app->order[pos]].saved;
+                UInt8 scope[32];
+                BindingScope(app, folder->id, scope);
+                SyncFolder *entry = &app->queue[pos - app->nextFolder];
+                entry->id = folder->id;
+                entry->destination = folder->destination;
+                entry->binding = folder->bound &&
+                    MemCmp(folder->bindingScope, scope, sizeof(folder->bindingScope)) == 0 ?
+                    &folder->binding : NULL;
+            }
+            UInt16 count = app->groupEnd - app->nextFolder;
+            if (count == 1 && !app->queue[0].binding)
+                message = "Choose this folder's SD card in Folders.";
+            else
+                app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
+        }
+        if (app->job) {
+            SetStatus(app, "Connecting...");
+            return;
+        }
+        app->completed = false;
+        app->report[0] = 0;
+        SetStatus(app, message);
+        while (app->nextFolder < app->groupEnd) {
+            app->activeFolder = app->order[app->nextFolder++];
+            RecordFolderResult(app);
+        }
+    }
+    app->foldersFinished = true;
+    FinishBatch(app);
+}
+
 static void BeginSync(App *app, Int16 folder)
 {
     if (app->job) return;
     app->completed = false;
     app->report[0] = 0;
     app->lastFile[0] = 0;
-    const Char *message = LoadPeer(app);
-    if (!message && !app->identity.certificateLength)
-        message = "Create My Device ID in Settings.";
-    if (!message && !app->prefs.count)
-        message = "Add a shared Folder ID in Folders.";
-    if (message) {
-        SetStatus(app, message);
+    if (!app->identity.certificateLength || !app->prefs.count) {
+        SetStatus(app, app->identity.certificateLength ? "Add a shared Folder ID in Folders." :
+            "Create My Device ID in Settings.");
         return;
     }
     app->batch = folder < 0 && app->prefs.count > 1;
     app->stopped = app->foldersFinished = false;
-    app->batchDone = app->batchFailed = 0;
-    app->activeFolder = folder < 0 ? 0 : (UInt16)folder;
-    app->endFolder = folder < 0 ? app->prefs.count : (UInt16)(folder + 1);
-    UInt16 count = app->endFolder - app->activeFolder;
-    for (UInt16 i = 0; i < count; ++i) {
-        const FolderPrefs *config = &app->prefs.folders[app->activeFolder + i];
-        UInt8 scope[32];
-        BindingScope(app, config->id, scope);
-        app->queue[i].id = config->id;
-        app->queue[i].destination = config->destination;
-        app->queue[i].binding = config->bound &&
-            MemCmp(config->bindingScope, scope, sizeof(config->bindingScope)) == 0 ?
-            &config->binding : NULL;
+    app->batchDone = app->batchFailed = app->nextFolder = app->endFolder = 0;
+    if (folder >= 0) {
+        app->order[app->endFolder++] = folder;
+    } else {
+        for (UInt16 peer = 0; peer <= app->prefs.peerCount; ++peer)
+            for (UInt16 i = 0; i < app->prefs.count; ++i) {
+                UInt16 source = app->prefs.folders[i].peer;
+                if (source == peer || (peer == app->prefs.peerCount && source > peer))
+                    app->order[app->endFolder++] = i;
+            }
     }
-    if (count == 1 && !app->queue[0].binding) {
-        SetStatus(app, "Choose this folder's SD card in Folders.");
-        RecordFolderResult(app);
-        return;
-    }
-    app->job = sync_start(&app->settings, &app->identity, app->queue, count, &message);
-    if (!app->job) {
-        app->batch = false;
-        SetStatus(app, message);
-        return;
-    }
-    SetStatus(app, "Connecting...");
+    StartPeerGroup(app);
 }
 
 static Boolean MainEvent(App *app, EventPtr event)
@@ -764,10 +869,16 @@ static Boolean MainEvent(App *app, EventPtr event)
         if (app->job) {
             ShowNotice("Stop sync before changing settings.");
         } else {
+            app->editingPeer = app->selectedPeer;
             FrmGotoForm(SettingsForm);
         }
         return true;
     case lstSelectEvent:
+        if (event->data.lstSelect.listID == PairedList) {
+            app->selectedPeer = event->data.lstSelect.selection;
+            ShowObject(FrmGetActiveForm(), EditPeerButton, !app->job && app->selectedPeer >= 0);
+            return true;
+        }
         if (event->data.lstSelect.listID != FolderList) return false;
         app->selectedFolder = event->data.lstSelect.selection;
         ShowObject(FrmGetActiveForm(), FolderDetailsButton,
@@ -795,18 +906,26 @@ static Boolean MainEvent(App *app, EventPtr event)
             UpdateControls(app);
             DrawDashboard(app);
             return true;
+        case AddPeerButton:
+        case EditPeerButton:
+            app->editingPeer = event->data.ctlSelect.controlID == AddPeerButton ?
+                noListSelection : app->selectedPeer;
+            FrmGotoForm(SettingsForm);
+            return true;
         case AddFolderButton:
             if (app->prefs.count >= SYNC_MAX_FOLDERS) {
                 ShowNotice("This Palm can configure up to eight folders.");
                 return true;
             }
             app->editingFolder = noListSelection;
+            app->chosenPeer = app->prefs.peerCount == 1 ? 0 : noListSelection;
             app->chosenCard = vfsInvalidVolRef;
             FrmGotoForm(FolderForm);
             return true;
         case EditFolderButton:
             if (app->selectedFolder < 0) return true;
             app->editingFolder = app->selectedFolder;
+            app->chosenPeer = app->prefs.folders[app->editingFolder].peer;
             app->chosenCard = vfsInvalidVolRef;
             FrmGotoForm(FolderForm);
             return true;
@@ -1195,7 +1314,7 @@ static Boolean DiscoveryEvent(App *app, const EventType *event)
         if (FrmCustomAlert(DiscoveryConfirm, id, "", "") == 0) {
             StopDiscovery(app);
             FrmReturnToForm(SettingsForm);
-            if (FillPeer(peer->address, peer->id)) app->importedPeer = true;
+            FillPeer(peer->address, peer->id);
         }
         return true;
     }
@@ -1205,16 +1324,61 @@ static Boolean DiscoveryEvent(App *app, const EventType *event)
     return false;
 }
 
+/* Save by certificate ID so rediscovery updates the address without
+ * changing any folder assignments. Choosing another ID adds a peer. */
+static Boolean SavePeer(App *app)
+{
+    const Char *address = FldGetTextPtr(Object(AddressField));
+    const Char *id = FldGetTextPtr(Object(PeerField));
+    if ((!address || !*address) && (!id || !*id)) return true;
+    UInt8 digest[32];
+    uint32_t ip;
+    uint16_t port;
+    if (!address || !peer_parse_address(address, &ip, &port)) {
+        ShowNotice("Enter an IPv4 address or find a LAN peer.");
+        return false;
+    }
+    if (!id || !device_id_parse(id, digest) ||
+        MemCmp(digest, app->identity.fingerprint, sizeof(digest)) == 0) {
+        ShowNotice("Enter the peer's Device ID.");
+        return false;
+    }
+    UInt16 index = 0;
+    while (index < app->prefs.peerCount &&
+        MemCmp(digest, app->prefs.peers[index].id, sizeof(digest)) != 0) ++index;
+    if (index == MAX_PEERS) {
+        ShowNotice("This Palm can save up to six devices.");
+        return false;
+    }
+    if (index == app->prefs.peerCount) ++app->prefs.peerCount;
+    PairedPeer *peer = &app->prefs.peers[index];
+    MemMove(peer->id, digest, sizeof(peer->id));
+    Copy(peer->address, address, sizeof(peer->address));
+    app->selectedPeer = index;
+    SavePrefs(app);
+    return true;
+}
+
+static void ShowFolderPeers(App *app)
+{
+    PeerLabels(app, false);
+    LstSetListChoices(Object(SourceList), app->peerChoices, app->prefs.peerCount);
+    Boolean chosen = app->chosenPeer >= 0 && app->chosenPeer < (Int16)app->prefs.peerCount;
+    LstSetSelection(Object(SourceList), chosen ? app->chosenPeer : noListSelection);
+    CtlSetEnabled(Object(SourceTrigger), app->prefs.peerCount != 0);
+    CtlSetLabel(Object(SourceTrigger), chosen ? app->peerLabels[app->chosenPeer] : "Choose peer");
+}
+
 static Boolean SettingsEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
     case frmOpenEvent: {
         FrmDrawForm(FrmGetActiveForm());
-        app->importedPeer = false;
-        SetField(AddressField, app->prefs.address);
-        UInt8 peer[32];
-        if (device_id_parse(app->prefs.peer, peer)) ShowDeviceId(PeerField, peer);
-        else SetField(PeerField, app->prefs.peer);
+        if (app->editingPeer >= 0 && app->editingPeer < (Int16)app->prefs.peerCount) {
+            const PairedPeer *peer = &app->prefs.peers[app->editingPeer];
+            SetField(AddressField, peer->address);
+            ShowDeviceId(PeerField, peer->id);
+        }
         ShowIdentity(app);
         return true;
     }
@@ -1223,9 +1387,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         return true;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == SettingsDoneButton) {
-            ReadFields(app, FrmGetActiveForm());
-            SavePrefs(app);
-            app->peerName[0] = 0;
+            if (!SavePeer(app)) return true;
             app->lastFile[0] = 0;
             app->report[0] = 0;
             app->completed = false;
@@ -1267,19 +1429,28 @@ static Boolean FolderEvent(App *app, EventPtr event)
             attributes.editable = false;
             FldSetAttributes(field, &attributes);
             const FolderPrefs *folder = &app->prefs.folders[app->editingFolder];
-            SetField(FolderField, folder->id);
-            SetField(DestinationField, folder->destination);
+            SetField(FolderField, folder->saved.id);
+            SetField(DestinationField, folder->saved.destination);
         }
         ShowCards(app);
+        ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
     case frmUpdateEvent:
         ShowCards(app);
+        ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
     case popSelectEvent: {
-        if (event->data.popSelect.controlID != CardTrigger) return false;
         Int16 item = event->data.popSelect.selection;
+        if (event->data.popSelect.controlID == SourceTrigger) {
+            if (item >= 0 && item < (Int16)app->prefs.peerCount) {
+                app->chosenPeer = item;
+                CtlSetLabel(Object(SourceTrigger), app->peerLabels[item]);
+            }
+            return true;
+        }
+        if (event->data.popSelect.controlID != CardTrigger) return false;
         if (item >= 0 && (UInt16)item < app->cardCount) {
             app->chosenCard = app->cardRefs[item];
             CtlSetLabel(Object(CardTrigger), app->cardLabels[item]);
@@ -1365,31 +1536,26 @@ static void EventLoop(App *app)
             EvtResetAutoOffTimer();
             Boolean running = sync_step(app->job);
             sync_status(app->job, status);
-            if (!app->foldersFinished && StrCompare(status, app->status) != 0)
+            if (app->nextFolder < app->groupEnd && StrCompare(status, app->status) != 0)
                 SetStatus(app, status);
-            if (!app->foldersFinished && (!running || sync_folder_finished(app->job))) {
+            if (app->nextFolder < app->groupEnd && (!running || sync_folder_finished(app->job))) {
                 SyncProgress progress;
                 sync_progress(app->job, &progress);
                 if (progress.peerName[0])
-                    Copy(app->peerName, progress.peerName, sizeof(app->peerName));
+                    Copy(app->peerNames[app->activePeer], progress.peerName,
+                         sizeof(app->peerNames[app->activePeer]));
                 Copy(app->lastFile, progress.lastDownloaded, sizeof(app->lastFile));
                 app->completed = progress.completed;
                 if (!sync_report(app->job, app->report)) app->report[0] = 0;
                 RecordFolderResult(app);
+                ++app->nextFolder;
                 if (running) {
                     sync_next_folder(app->job);
-                    app->foldersFinished = app->activeFolder + 1 == app->endFolder;
-                    if (!app->foldersFinished) {
-                        ++app->activeFolder;
+                    if (app->nextFolder < app->groupEnd) {
+                        app->activeFolder = app->order[app->nextFolder];
                         app->completed = false;
                         app->lastFile[0] = 0;
                         SetStatus(app, "Opening shared folder...");
-                    }
-                } else if (app->batch) {
-                    for (UInt16 i = app->activeFolder + 1; i < app->endFolder; ++i) {
-                        Copy(app->folderStatus[i], app->stopped ? "Stopped." : "Sync interrupted.",
-                             sizeof(app->folderStatus[i]));
-                        app->folderReport[i][0] = 0;
                     }
                 }
                 app->redraw = true;
@@ -1397,9 +1563,22 @@ static void EventLoop(App *app)
             if (!running) {
                 sync_free(app->job);
                 app->job = NULL;
-                if (app->foldersFinished && !app->batch)
-                    SetStatus(app, app->folderStatus[app->activeFolder]);
-                FinishBatch(app);
+                UInt16 until = app->stopped ? app->endFolder : app->groupEnd;
+                while (app->nextFolder < until) {
+                    UInt16 index = app->order[app->nextFolder++];
+                    Copy(app->folderStatus[index], app->stopped ? "Stopped." : "Connection interrupted.",
+                         sizeof(app->folderStatus[index]));
+                    app->folderReport[index][0] = 0;
+                    if (!app->stopped) ++app->batchFailed;
+                }
+                if (!app->stopped && app->nextFolder < app->endFolder) {
+                    app->lastFile[0] = 0;
+                    StartPeerGroup(app);
+                } else {
+                    app->foldersFinished = !app->stopped;
+                    if (!app->batch) SetStatus(app, app->folderStatus[app->activeFolder]);
+                    FinishBatch(app);
+                }
                 if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
                 app->redraw = true;
             }
@@ -1428,6 +1607,8 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     LoadPrefs(app);
     app->tab = SyncTab;
     app->selectedFolder = app->prefs.count ? 0 : noListSelection;
+    app->selectedPeer = app->prefs.peerCount ? 0 : noListSelection;
+    app->editingPeer = noListSelection;
     UInt16 size = sizeof(app->identity);
     if (PrefGetAppPreferences(APP_CREATOR, IDENTITY_PREF, &app->identity, &size, false)
             != LEGACY_PREF_VERSION || size != sizeof(app->identity) ||
@@ -1447,15 +1628,10 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     }
     if (FtrSet(APP_CREATOR, APP_STATE, (UInt32)app) == errNone) {
         SetStatus(app, app->prefs.count ? "Tap Sync All when ready." :
-            app->prefs.peer[0] ? "Add a folder in the Folders tab." :
+            app->prefs.peerCount ? "Add a folder in the Folders tab." :
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
-        FormType *settings = FrmGetFormPtr(SettingsForm);
-        if (settings && !app->importedPeer) {
-            ReadFields(app, settings);
-            SavePrefs(app);
-        }
         if (app->job) sync_free(app->job);
         StopDiscovery(app);
         ClearStylusSamples(app);

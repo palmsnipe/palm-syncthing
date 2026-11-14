@@ -48,4 +48,9 @@
 #define DiscoveryBackButton 1133
 #define DiscoveryRetryButton 1134
 #define DiscoveryConfirm 1136
+#define AddPeerButton 1140
+#define EditPeerButton 1141
+#define PairedList 1142
+#define SourceTrigger 1143
+#define SourceList 1144
 #endif

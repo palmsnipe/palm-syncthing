@@ -17,6 +17,9 @@ BEGIN
     BUTTON "Edit" ID EditFolderButton AT (45 36 35 14) NONUSABLE
     BUTTON "Details" ID FolderDetailsButton AT (86 36 46 14) NONUSABLE
     LIST "" ID FolderList AT (5 53 150 57) VISIBLEITEMS 5 NONUSABLE
+    BUTTON "Add" ID AddPeerButton AT (5 36 35 14) NONUSABLE
+    BUTTON "Edit" ID EditPeerButton AT (45 36 35 14) NONUSABLE
+    LIST "" ID PairedList AT (5 53 132 72) VISIBLEITEMS 6 NONUSABLE
     BUTTON "Sync All" ID SyncButton AT (5 142 58 14)
     BUTTON "Sync Folder" ID SyncFolderButton AT (5 142 73 14) NONUSABLE
     BUTTON "Sync All" ID SyncAllButton AT (85 142 66 14) NONUSABLE
@@ -101,6 +104,10 @@ BEGIN
     POPUPTRIGGER "Choose card" ID CardTrigger AT (49 90 106 14) LEFTANCHOR
     LIST "" ID CardList AT (49 90 106 48) VISIBLEITEMS 4 NONUSABLE
     POPUPLIST ID CardTrigger CardList
+    LABEL "Source" ID 1145 AT (5 115)
+    POPUPTRIGGER "Choose peer" ID SourceTrigger AT (49 113 106 14) LEFTANCHOR
+    LIST "" ID SourceList AT (49 66 106 72) VISIBLEITEMS 6 NONUSABLE
+    POPUPLIST ID SourceTrigger SourceList
     BUTTON "Save" ID FolderSaveButton AT (5 142 42 14)
     BUTTON "Cancel" ID FolderCancelButton AT (53 142 48 14)
     GRAFFITISTATEINDICATOR AT (146 144)

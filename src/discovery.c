@@ -66,8 +66,8 @@ static unsigned Endpoint(const uint8_t *url, size_t length, uint32_t source,
 bool discovery_parse(const uint8_t *packet, size_t length, uint32_t source,
                      DiscoveryPeer *peer)
 {
-    if (length > DISCOVERY_PACKET_MAX ||
-        !Match(packet, length, "\x2e\xa7\xd9\x0b", 4)) return false;
+    if (length < 4 || length > DISCOVERY_PACKET_MAX || packet[0] != 0x2e ||
+        packet[1] != 0xa7 || packet[2] != 0xd9 || packet[3] != 0x0b) return false;
     const uint8_t *cursor = packet + 4, *end = packet + length;
     const uint8_t *id = NULL;
     unsigned score = 0;
