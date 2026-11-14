@@ -20,6 +20,7 @@ BEGIN
     BUTTON "Add" ID AddPeerButton AT (5 36 35 14) NONUSABLE
     BUTTON "Edit" ID EditPeerButton AT (45 36 35 14) NONUSABLE
     LIST "" ID PairedList AT (5 53 132 72) VISIBLEITEMS 6 NONUSABLE
+    CHECKBOX "Stay connected while open" ID StayConnectedCheckbox AT (5 142 150 14) NONUSABLE
     BUTTON "Sync All" ID SyncButton AT (5 142 58 14)
     BUTTON "Sync Folder" ID SyncFolderButton AT (5 142 73 14) NONUSABLE
     BUTTON "Sync All" ID SyncAllButton AT (85 142 66 14) NONUSABLE

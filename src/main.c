@@ -14,10 +14,13 @@
 #ifdef PALMSYNCTHING_EMULATOR_TEST
 #define SETTINGS_PREF 101
 #define IDENTITY_PREF 102
+#define PRESENCE_PREF 103
 #else
 #define SETTINGS_PREF 1
 #define IDENTITY_PREF 2
+#define PRESENCE_PREF 3
 #endif
+#define PRESENCE_PREF_VERSION 1
 #define LEGACY_PREF_VERSION 2
 #define SINGLE_PEER_PREF_VERSION 3
 #define PREF_VERSION 4
@@ -76,6 +79,12 @@ typedef struct {
     UInt8 deviceQr[qrcodegen_BUFFER_LEN_FOR_VERSION(DEVICE_QR_VERSION)];
     SyncSettings settings;
     SyncJob *job;
+    SyncSettings presenceSettings;
+    SyncJob *presence;
+    UInt16 presencePeer; /* Saved slot plus one; zero disables presence. */
+    Boolean presenceWait, presenceConnected;
+    UInt32 presenceSince;
+    Char presenceError[152];
     SyncRandom pairingRandom;
     PalmTlsStylusSample *stylusSamples;
     MemHandle stylusArmlet;
@@ -242,7 +251,7 @@ static void LoadPrefs(App *app)
     SavePrefs(app);
 }
 
-static const Char *LoadPeer(App *app, UInt16 index)
+static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings)
 {
     if (index >= app->prefs.peerCount) return "Choose a source device in Folders.";
     const PairedPeer *peer = &app->prefs.peers[index];
@@ -252,10 +261,63 @@ static const Char *LoadPeer(App *app, UInt16 index)
         return "Set an IPv4 address for this device.";
     if (MemCmp(peer->id, app->identity.fingerprint, 32) == 0)
         return "Choose a different device.";
-    app->settings.address = address;
-    app->settings.port = port;
-    MemMove(app->settings.peer, peer->id, sizeof(app->settings.peer));
+    settings->address = address;
+    settings->port = port;
+    MemMove(settings->peer, peer->id, sizeof(settings->peer));
     return NULL;
+}
+
+static void ClosePresence(App *app)
+{
+    if (app->presence) sync_free(app->presence);
+    app->presence = NULL;
+    app->presenceConnected = false;
+    app->redraw = true;
+}
+
+static void RetryPresence(App *app)
+{
+    app->presenceWait = false;
+    app->presenceError[0] = 0;
+    app->redraw = true;
+}
+
+static void PresenceFailed(App *app)
+{
+    ClosePresence(app);
+    app->presenceWait = true;
+    app->presenceSince = TimGetTicks();
+}
+
+static void StepPresence(App *app, Boolean mayOpen)
+{
+    if (!app->presencePeer || app->job) return;
+    if (!app->presence) {
+        if (!mayOpen || FrmGetActiveFormID() != MainForm) return;
+        if (app->presenceWait &&
+            TimGetTicks() - app->presenceSince < 30UL * SysTicksPerSecond()) return;
+        UInt16 index = app->presencePeer - 1;
+        const Char *error = app->identity.certificateLength ?
+            LoadPeer(app, index, &app->presenceSettings) : "Create My Device ID in Settings.";
+        if (!error)
+            app->presence = sync_presence_start(&app->presenceSettings, &app->identity, &error);
+        if (!app->presence) {
+            Copy(app->presenceError, error, sizeof(app->presenceError));
+            PresenceFailed(app);
+            return;
+        }
+        RetryPresence(app);
+    }
+    if (!sync_step(app->presence)) {
+        sync_status(app->presence, app->presenceError);
+        PresenceFailed(app);
+        return;
+    }
+    if (!app->presenceConnected && sync_peer_connected(app->presence)) {
+        app->presenceConnected = true;
+        app->peerLastConnected[app->presencePeer - 1] = TimGetSeconds();
+        app->redraw = true;
+    }
 }
 
 static void ShowNotice(const Char *message)
@@ -433,7 +495,7 @@ static Boolean SaveFolder(App *app)
         ShowNotice("Enter a name for one directory at the top of the card.");
         return false;
     }
-    const Char *message = LoadPeer(app, app->chosenPeer);
+    const Char *message = LoadPeer(app, app->chosenPeer, &app->settings);
     if (message) {
         ShowNotice(message);
         return false;
@@ -544,6 +606,11 @@ static void PeerLabels(App *app, Boolean full)
     }
 }
 
+static Boolean SelectedPresence(const App *app)
+{
+    return app->selectedPeer >= 0 && app->presencePeer == (UInt16)(app->selectedPeer + 1);
+}
+
 static void DrawDevices(const App *app, const SyncProgress *progress)
 {
     if (!app->prefs.peerCount) {
@@ -553,11 +620,15 @@ static void DrawDevices(const App *app, const SyncProgress *progress)
     }
     for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
         Boolean active = app->job && app->activePeer == i;
-        DrawConnectionState(54 + 11 * i, active && progress->authenticated, active);
+        Boolean live = app->presence && app->presencePeer == i + 1;
+        DrawConnectionState(54 + 11 * i,
+            (active && progress->authenticated) || (live && app->presenceConnected), active || live);
     }
     if (app->selectedPeer >= 0 && app->selectedPeer < (Int16)app->prefs.peerCount) {
         UInt32 seen = app->peerLastConnected[app->selectedPeer];
-        if (seen) {
+        if (SelectedPresence(app) && app->presenceError[0]) {
+            TextLine(app->presenceError, 5, 128, 150, stdFont);
+        } else if (seen) {
             DateTimeType stamp;
             Char time[timeStringLength];
             Char label[32];
@@ -570,7 +641,6 @@ static void DrawDevices(const App *app, const SyncProgress *progress)
             TextLine("No connection this session", 5, 128, 150, stdFont);
         }
     }
-    TextLine("Connects during sync", 5, 142, 150, stdFont);
 }
 
 static void DrawFolders(const App *app)
@@ -627,7 +697,7 @@ static void DrawDashboard(App *app)
     if (app->tab == DevicesTab) {
         if (app->prefs.peerCount) {
             RectangleType badges = {{139, 53}, {18, 74}};
-            RectangleType notes = {{3, 127}, {154, 29}};
+            RectangleType notes = {{3, 127}, {154, 13}};
             WinEraseRectangle(&badges, 0);
             WinEraseRectangle(&notes, 0);
         } else {
@@ -740,6 +810,7 @@ static void UpdateControls(App *app)
     ShowObject(form, AddFolderButton, false);
     ShowObject(form, EditFolderButton, false);
     ShowObject(form, FolderDetailsButton, false);
+    ShowObject(form, StayConnectedCheckbox, false);
     RectangleType content = {{3, 33}, {154, 124}};
     WinEraseRectangle(&content, 0);
     if (folders) {
@@ -770,6 +841,8 @@ static void UpdateControls(App *app)
         ShowObject(form, PairedList, app->prefs.peerCount != 0);
         ShowObject(form, AddPeerButton, idle);
         ShowObject(form, EditPeerButton, idle && app->selectedPeer >= 0);
+        CtlSetValue(Object(StayConnectedCheckbox), SelectedPresence(app));
+        ShowObject(form, StayConnectedCheckbox, idle && app->selectedPeer >= 0);
     } else if (dashboard) {
         ShowObject(form, SyncButton, idle);
         ShowObject(form, DetailsButton, idle && app->report[0]);
@@ -814,7 +887,7 @@ static void StartPeerGroup(App *app)
         while (app->groupEnd < app->endFolder &&
                app->prefs.folders[app->order[app->groupEnd]].peer == app->activePeer)
             ++app->groupEnd;
-        const Char *message = LoadPeer(app, app->activePeer);
+        const Char *message = LoadPeer(app, app->activePeer, &app->settings);
         if (!message) {
             for (UInt16 pos = app->nextFolder; pos < app->groupEnd; ++pos) {
                 const SinglePeerFolder *folder = &app->prefs.folders[app->order[pos]].saved;
@@ -861,6 +934,8 @@ static void BeginSync(App *app, Int16 folder)
             "Create My Device ID in Settings.");
         return;
     }
+    ClosePresence(app);
+    RetryPresence(app);
     app->batch = folder < 0 && app->prefs.count > 1;
     app->stopped = app->foldersFinished = false;
     app->batchDone = app->batchFailed = app->nextFolder = app->endFolder = 0;
@@ -893,6 +968,8 @@ static Boolean MainEvent(App *app, EventPtr event)
         if (app->job) {
             ShowNotice("Stop sync before changing settings.");
         } else {
+            ClosePresence(app);
+            RetryPresence(app);
             app->editingPeer = app->selectedPeer;
             FrmGotoForm(SettingsForm);
         }
@@ -901,6 +978,9 @@ static Boolean MainEvent(App *app, EventPtr event)
         if (event->data.lstSelect.listID == PairedList) {
             app->selectedPeer = event->data.lstSelect.selection;
             ShowObject(FrmGetActiveForm(), EditPeerButton, !app->job && app->selectedPeer >= 0);
+            CtlSetValue(Object(StayConnectedCheckbox), SelectedPresence(app));
+            ShowObject(FrmGetActiveForm(), StayConnectedCheckbox,
+                !app->job && app->selectedPeer >= 0);
             app->redraw = true;
             return true;
         }
@@ -912,6 +992,16 @@ static Boolean MainEvent(App *app, EventPtr event)
         return true;
     case ctlSelectEvent:
         switch (event->data.ctlSelect.controlID) {
+        case StayConnectedCheckbox:
+            if (!app->job && app->selectedPeer >= 0) {
+                ClosePresence(app);
+                RetryPresence(app);
+                app->presencePeer = CtlGetValue(Object(StayConnectedCheckbox)) ?
+                    app->selectedPeer + 1 : 0;
+                PrefSetAppPreferences(APP_CREATOR, PRESENCE_PREF, PRESENCE_PREF_VERSION,
+                    &app->presencePeer, sizeof(app->presencePeer), true);
+            }
+            return true;
         case SyncTab:
         case DevicesTab:
         case FoldersTab:
@@ -933,6 +1023,8 @@ static Boolean MainEvent(App *app, EventPtr event)
             return true;
         case AddPeerButton:
         case EditPeerButton:
+            ClosePresence(app);
+            RetryPresence(app);
             app->editingPeer = event->data.ctlSelect.controlID == AddPeerButton ?
                 noListSelection : app->selectedPeer;
             FrmGotoForm(SettingsForm);
@@ -1535,6 +1627,9 @@ static void EventLoop(App *app)
         UInt32 waitStarted = app->job ? TimGetTicks() : 0;
 #endif
         Int32 timeout = sync_event_timeout(app->job);
+        if (!app->job && app->presencePeer &&
+            (app->presence || FrmGetActiveFormID() == MainForm))
+            timeout = app->presence ? sync_event_timeout(app->presence) : SysTicksPerSecond() / 2;
         if (app->discoveryListening) timeout = 5;
         if (app->stylusDown && app->stylusPoll) timeout = 1;
         EvtGetEvent(&event, timeout);
@@ -1613,6 +1708,7 @@ static void EventLoop(App *app)
                 app->redraw = true;
             }
         }
+        StepPresence(app, event.eType == nilEvent || event.eType == frmOpenEvent);
         if (app->redraw || (app->job &&
             TimGetTicks() - app->paintTick >= SysTicksPerSecond() / 6))
             DrawDashboard(app);
@@ -1635,6 +1731,11 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     if (!app) return memErrNotEnoughSpace;
     MemSet(app, sizeof(*app), 0);
     LoadPrefs(app);
+    UInt16 presenceSize = sizeof(app->presencePeer);
+    if (PrefGetAppPreferences(APP_CREATOR, PRESENCE_PREF, &app->presencePeer,
+            &presenceSize, true) != PRESENCE_PREF_VERSION ||
+        presenceSize != sizeof(app->presencePeer) || app->presencePeer > app->prefs.peerCount)
+        app->presencePeer = 0;
     app->tab = SyncTab;
     app->selectedFolder = app->prefs.count ? 0 : noListSelection;
     app->selectedPeer = app->prefs.peerCount ? 0 : noListSelection;
@@ -1663,6 +1764,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
         FrmGotoForm(MainForm);
         EventLoop(app);
         if (app->job) sync_free(app->job);
+        ClosePresence(app);
         StopDiscovery(app);
         ClearStylusSamples(app);
         sync_close_random(&app->pairingRandom);

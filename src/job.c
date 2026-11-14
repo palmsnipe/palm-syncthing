@@ -59,7 +59,7 @@ struct SyncJob {
     const Char *error;
     UInt16 tlsStatus;
     Int16 detail;
-    Boolean stop, finish, configured;
+    Boolean stop, finish, configured, presence;
     Boolean waitingForTls;
     const SyncFolder *folders;
     UInt16 count, active;
@@ -575,7 +575,8 @@ static Boolean ReadTls(SyncJob *job)
         return Fail(job, "TLS read failed.", error ? (Int16)error : result.tlsError);
     }
     if (!result.transferred)
-        return Fail(job, "Peer disconnected before sync completed.", 0);
+        return Fail(job, job->presence ? "Peer disconnected." :
+            "Peer disconnected before sync completed.", 0);
     if (result.transferred > capacity) return Fail(job, "Invalid TLS read count.", 0);
     job->lastRx = TimGetTicks();
     BepStatus status = bep_parser_feed(&job->parser, buffer, (UInt16)result.transferred);
@@ -693,6 +694,19 @@ static Boolean BepStep(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
     if (job->txEnd) return WriteTls(job);
+    if (job->presence) {
+        /* An empty Cluster Config keeps presence separate from folder sync. */
+        if (!job->configured && Expired(job->since, 45))
+            return Fail(job, "Peer did not open a Syncthing session.", 0);
+        if (Expired(job->lastRx, 180))
+            return Fail(job, "Idle connection timed out.", 0);
+        if (job->configured && Expired(job->lastTx, 30)) {
+            UInt16 capacity;
+            UInt8 *out = TxSpace(job, &capacity);
+            return Queue(job, bep_encode_ping(out, capacity));
+        }
+        return ReadTls(job);
+    }
     if (job->active == job->count) {
         UInt16 capacity;
         UInt8 *out = TxSpace(job, &capacity);
@@ -750,13 +764,9 @@ static Boolean BepStep(SyncJob *job)
     return NextFile(job);
 }
 
-SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
-                    const SyncFolder *folders, UInt16 count, const Char **error)
+static SyncJob *Start(const SyncSettings *settings, const SyncIdentity *identity,
+                      const SyncFolder *folders, UInt16 count, const Char **error)
 {
-    if (!count || count > SYNC_MAX_FOLDERS) {
-        *error = "No folders selected.";
-        return NULL;
-    }
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 started = TimGetTicks();
 #endif
@@ -773,6 +783,7 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
     job->identity = identity;
     job->folders = folders;
     job->count = count;
+    job->presence = count == 0;
     job->socket = -1;
     job->timeout = (Int32)SysTicksPerSecond() / 12;
     if (!job->timeout) job->timeout = 1;
@@ -799,6 +810,22 @@ SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
 fail:
     sync_free(job);
     return NULL;
+}
+
+SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
+                    const SyncFolder *folders, UInt16 count, const Char **error)
+{
+    if (!count || count > SYNC_MAX_FOLDERS) {
+        *error = "No folders selected.";
+        return NULL;
+    }
+    return Start(settings, identity, folders, count, error);
+}
+
+SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *identity,
+                             const Char **error)
+{
+    return Start(settings, identity, NULL, 0, error);
 }
 
 static Boolean Connect(SyncJob *job)
@@ -1003,6 +1030,8 @@ Boolean sync_report(const SyncJob *job, Char *out)
 Int32 sync_event_timeout(const SyncJob *job)
 {
     if (!job) return evtWaitForever;
+    if (job->presence && job->configured && job->waitingForTls)
+        return SysTicksPerSecond() / 2;
     /* After the index, poll UI events without sleeping while file work can
      * advance. A TLS stall restores the one-tick backoff until progress. */
     return job->transfer.indexed && !job->waitingForTls ? 0 : 1;

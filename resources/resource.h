@@ -53,4 +53,5 @@
 #define PairedList 1142
 #define SourceTrigger 1143
 #define SourceList 1144
+#define StayConnectedCheckbox 1145
 #endif

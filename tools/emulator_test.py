@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager, suppress
+import json
 from pathlib import Path
 import platform
 import plistlib
@@ -13,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 from benchmark import ROOT, Emulator, cli_path, configure_syncthing, stop, until
@@ -168,6 +171,10 @@ def sync_all(emulator, server_log, timeout):
                       "closed by remote: Sync complete" in line for line in messages()),
           timeout, "Sync All did not finish")
     lines = messages()
+    # A foreground idle connection can resume just after the sync closes.
+    end = next(i for i, line in enumerate(lines) if
+               "Lost device connection" in line and "closed by remote: Sync complete" in line)
+    lines = lines[:end]
     connections = [line for line in lines if "Established secure connection" in line]
     if len(connections) != 1:
         raise RuntimeError(f"Expected one TLS connection for Sync All, found {len(connections)}")
@@ -190,6 +197,65 @@ def verify_files(mount):
                                if files[name] != actual[name])
             raise RuntimeError(f"{destination}: missing {missing}, extra {extra}, "
                                f"different bytes {different}")
+
+
+def test_presence(emulator, output, palm_id, gui_port, api_key, server_log, timeout):
+    request = Request(f"http://127.0.0.1:{gui_port}/rest/system/connections",
+                      headers={"X-API-Key": api_key})
+
+    def connection():
+        try:
+            with urlopen(request, timeout=2) as response:
+                return json.load(response)["connections"][palm_id]
+        except (URLError, TimeoutError):
+            return None
+
+    def check_state(connected, label):
+        def matches():
+            device = connection()
+            if not device or device["connected"] != connected:
+                return None
+            if connected and device.get("startedAt", "0001").startswith("0001"):
+                return None
+            return device
+
+        device = until(matches, timeout, f"{label}: expected connected={connected}")
+        with (output / "presence-results.jsonl").open("a") as log:
+            log.write(json.dumps({"check": label, "connected": device["connected"]}) + "\n")
+        return device
+
+    time.sleep(2)
+    check_state(False, "off by default")
+    tap(emulator, 131, 24)  # Devices
+    tap(emulator, 12, 149)  # Stay connected while open
+    initial = check_state(True, "connected without syncing")
+    time.sleep(1)
+    screenshot(emulator, output, "presence-connected")
+    # Keep the frontmost app idle longer than its nominal keepalive interval.
+    time.sleep(35)
+    idle = check_state(True, "connected after idle")
+    if idle["address"] != initial["address"]:
+        raise RuntimeError("The idle connection was replaced during the wait")
+    screenshot(emulator, output, "presence-idle")
+    tap(emulator, 12, 149)  # Disable the option
+    check_state(False, "disconnected when disabled")
+    tap(emulator, 12, 149)
+    check_state(True, "connected when re-enabled")
+    launch_app(emulator, "Launcher")
+    check_state(False, "disconnected after quitting")
+    launch_app(emulator, "PalmSyncthing")
+    check_state(True, "reconnected after reopening")
+    open_settings(emulator)
+    check_state(False, "disconnected in peer settings")
+    tap(emulator, 24, 149)  # Done
+    before_sync = check_state(True, "reconnected after settings")
+    tap(emulator, 80, 24)  # Folders
+    sync_all(emulator, server_log, timeout)
+    resumed = check_state(True, "idle connection resumed after sync")
+    if resumed["address"] == before_sync["address"]:
+        raise RuntimeError("The test did not observe a new idle session after sync")
+    launch_app(emulator, "Launcher")
+    check_state(False, "disconnected after quitting following sync")
 
 
 def make_card(args, work, home, port):
@@ -232,6 +298,15 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
     home, mount = work / "syncthing", work / "mount"
     configure_syncthing(args.syncthing, home, palm_id, port, make_shares(work),
                         desktop_identity)
+    if args.presence:
+        path = home / "config.xml"
+        config = ET.parse(path)
+        gui = config.getroot().find("gui")
+        gui_port = loopback_port()
+        gui.set("enabled", "true")
+        gui.find("address").text = f"127.0.0.1:{gui_port}"
+        api_key = gui.findtext("apikey")
+        config.write(path, encoding="utf-8")
     if args.discovery:
         path = home / "config.xml"
         config = ET.parse(path)
@@ -282,7 +357,10 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
                 tap(emulator, 24, 149)  # Done
                 add_folders(emulator)
                 screenshot(emulator, output, "folders")
-            sync_all(emulator, server_log, args.timeout)
+            if args.presence:
+                test_presence(emulator, output, palm_id, gui_port, api_key, server_log, args.timeout)
+            else:
+                sync_all(emulator, server_log, args.timeout)
             result = work / "result.img"
             emulator.require(f"save-sd {cli_path(result)}", "wrote SD image to")
             with mount_card(result, mount, readonly=True):
@@ -307,6 +385,8 @@ def main():
                         help="collect stylus input using ordinary app and TLS builds")
     parser.add_argument("--reuse-stylus-seed", action="store_true",
                         help="require sync after relaunch without a second drawing")
+    parser.add_argument("--presence", action="store_true",
+                        help="verify foreground idle connection state via Syncthing's GUI API")
     parser.add_argument("--discovery", action="store_true",
                         help="select a peer announced by stock Syncthing instead of importing SD settings")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
@@ -316,6 +396,8 @@ def main():
         parser.error("this runner uses macOS hdiutil and the Swift command line tools")
     if args.reuse_stylus_seed and not args.stylus:
         parser.error("--reuse-stylus-seed requires --stylus")
+    if args.presence and args.discovery:
+        parser.error("--presence uses the SD peer setup")
     if args.timeout < 1:
         parser.error("timeout must be positive")
     for key in ("emulator", "syncthing", "session", "prc", "library"):

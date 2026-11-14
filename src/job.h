@@ -53,6 +53,8 @@ const Char *sync_generate_identity(SyncIdentity *identity);
 /* Settings, identity, and folder profiles are borrowed until sync_free. */
 SyncJob *sync_start(const SyncSettings *settings, const SyncIdentity *identity,
                     const SyncFolder *folders, UInt16 count, const Char **error);
+SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *identity,
+                             const Char **error);
 Boolean sync_step(SyncJob *job);
 Boolean sync_peer_connected(const SyncJob *job);
 /* While running, report a finished folder before advancing to the next one. */

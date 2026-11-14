@@ -92,8 +92,13 @@ The **Devices** tab shows up to six paired peers by their Device ID prefix and a
 Select a peer and tap **Edit** to see its full ID or update its address. The connection
 icon shows a check when connected, dots while connecting, and a dash when
 there's no active connection. The selected peer shows its last connection
-time since you opened the app. PalmSyncthing only connects during a sync, so
-the desktop dashboard shows the Palm as disconnected when idle.
+time since you opened the app. By default the desktop dashboard shows the Palm
+as disconnected when idle. To keep one peer connected, select it and check
+**Stay connected while open**. The app remembers your choice; checking it for
+another peer switches to that peer. The idle connection uses the Palm's
+configured network, so it can bring up Bluetooth LAP or Wi-Fi. Sync remains
+manual. The idle connection pauses for sync and peer settings, resumes on
+return, and closes when you quit. The Palm can still sleep normally.
 On the **Sync** tab,
 the progress bar tracks the active folder's entries and the screen shows the current file and its
 transfer progress. The Palm reports completion because it does not advertise its local
@@ -149,6 +154,10 @@ It draws once, verifies the same Device ID across an app relaunch, and syncs
 both folders on one connection without drawing again. It checks all files on
 a disposable FAT image. For the same check on the TX, pass
 `--device tx --stylus --reuse-stylus-seed` to `tools/emulator_test.py`.
+Add `--presence` to verify that stock Syncthing reports the Palm connected
+while idle and disconnected on quit. The test reads the disposable peer's
+GUI API, checks that the same connection stays open during an idle period, and
+verifies that the option survives relaunch.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
 and provide the regular app and PalmTLS PRCs. Use a CloudpilotEmu build that
