@@ -1,6 +1,6 @@
 # PalmSyncthing
 
-PalmSyncthing is a foreground Syncthing client for Palm OS 5. It syncs shared folders
+PalmSyncthing is an independent, foreground Syncthing client for Palm OS 5. It syncs shared folders
 from paired IPv4 peers to FAT SD cards. Folders default to receive-only and keep copies
 of files removed on the desktop. Enable **Send & Receive** on individual folders to
 publish Palm changes.
@@ -20,20 +20,39 @@ and peer settings, and the Tungsten E2 for folder setup and the launcher.
 The icons come in [grid](docs/screenshots/launcher-grid.png) and
 [list](docs/screenshots/launcher-list.png) sizes, with color and monochrome versions.
 
+## Install
+
+Install `PalmSyncthing.prc` and the ARM TLS 1.3 library
+[`PalmTLSArm-TLS13.prc` from the official PalmTLS 0.1.6 release](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.6)
+into internal memory. If that library is already installed, you can keep it.
+PalmSyncthing appears as **Syncthing** in the Palm launcher.
+
+`palmsnipe/palm-tls` is the upstream project for both the library and its source.
+The release checksum is pinned in [palm-tls.release.json](palm-tls.release.json).
+From a checkout of this repository, `make fetch-palm-tls` downloads and verifies
+the official PRC under `build/deps/palm-tls/`. Run
+`python3 tools/fetch_palm_tls.py /path/to/PalmTLSArm-TLS13.prc` to check an existing
+copy. Emulator and benchmark builds of PalmTLS can share the same filename.
+
 ## Build
 
-Use the [Palm OS toolchain](https://github.com/palmsnipe/palm-toolchain) and the
-[PalmTLS](https://github.com/palmsnipe/palm-tls) revision recorded in `palm-tls.rev`.
-By default both checkouts are expected beside this project. The pinned revision is
-available in the local PalmTLS repository. The build uses Python 3 to generate
-the launcher bitmaps.
+Set up the [Palm OS toolchain](https://github.com/palmsnipe/palm-toolchain), then
+check out the pinned source from the official [PalmTLS repository](https://github.com/palmsnipe/palm-tls).
+The build uses its public header and the raw pen helper. It expects both
+checkouts beside PalmSyncthing by default and uses Python 3 for the icons.
 
 ```sh
-make test PALM_TOOLCHAIN_ROOT=../palm-toolchain PALM_TLS_ROOT=../palm-tls
+git clone https://github.com/palmsnipe/palm-tls.git ../palm-tls
+git -C ../palm-tls checkout --detach "$(cat palm-tls.rev)"
+make test
 ```
 
-The installable app is `build/PalmSyncthing.prc`. Install
-`PalmTLSArm-TLS13.prc` from the pinned PalmTLS 0.1.6 revision as a separate library.
+The app build writes `build/PalmSyncthing.prc`. If you already have a PalmTLS
+checkout on another revision, create a detached worktree at the revision in
+[palm-tls.rev](palm-tls.rev) and pass its path as `PALM_TLS_ROOT`.
+See [releasing](docs/releases/README.md) for the public release layout.
+
+## Pairing
 
 The normal builds offer opt-in experimental pairing on the Tungsten E2,
 Palm TX, and Zire 72. The Palm needs an IPv4 route to the Syncthing peer.
@@ -209,7 +228,7 @@ their exported files byte-for-byte and the desktop log for exactly one TLS
 connection. The input session is copied. Logs and screenshots are kept under
 `build/emulator-test-*`. Set `CP_UARM` if your CloudpilotEmu binary is elsewhere.
 
-To exercise stylus pairing with the ordinary app and library builds, use
+To exercise stylus pairing with the ordinary app and the verified official PalmTLS PRC, use
 `make test-stylus-pairing E2_SESSION=/path/to/clean-e2.img SYNCTHING=/path/to/syncthing`.
 It draws once, verifies the same Device ID across an app relaunch, and syncs
 both folders on one connection without drawing again. It checks all files on
@@ -335,4 +354,9 @@ measures native hashing and larger SD reads with Metadata Only compression.
 The [Palm TX Send & Receive profile](docs/benchmarks/tx-send-receive) compares
 file scanning and index work on two equally sized folders with different file counts.
 
-The Device ID QR uses [Project Nayuki’s QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT, version 1.8.0).
+## License
+
+Copyright (c) 2026 Cyril Morales. PalmSyncthing's original software is licensed
+under GPL-3.0-or-later. See [LICENSE](LICENSE) and the
+[third-party notices](THIRD_PARTY.md), which cover the QR encoder, starter code,
+launcher artwork, and PalmTLS.

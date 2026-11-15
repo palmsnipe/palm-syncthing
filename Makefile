@@ -56,7 +56,7 @@ endif
 LDFLAGS := $(ABI_FLAGS) -Os -nostartfiles -Wl,--gc-sections \
 	-Wl,-T,$(ROOT)/linker.lkr -Wl,-Map,$(BUILD_DIR)/$(APP_ID).map
 
-.PHONY: all test host-test storage-probe check-palm-tls clean
+.PHONY: all test host-test storage-probe check-palm-tls fetch-palm-tls clean
 
 all: $(PRC)
 
@@ -65,9 +65,14 @@ $(BUILD_DIR):
 
 check-palm-tls:
 	@test "$$(git -C "$(PALM_TLS_ROOT)" rev-parse HEAD 2>/dev/null)" = "$(PALM_TLS_REV)" || { \
-		echo "Use PalmTLS revision $(PALM_TLS_REV) in PALM_TLS_ROOT ($(PALM_TLS_ROOT))."; exit 1; }
+		echo "Check out https://github.com/palmsnipe/palm-tls at $(PALM_TLS_REV) in PALM_TLS_ROOT ($(PALM_TLS_ROOT))."; exit 1; }
+	@git -C "$(PALM_TLS_ROOT)" diff --quiet "$(PALM_TLS_REV)" -- library/include apps/pen-probe/raw-pen.S || { \
+		echo "PalmTLS build inputs differ from the pinned source in $(PALM_TLS_ROOT)."; exit 1; }
 
-$(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile | $(BUILD_DIR) check-palm-tls
+fetch-palm-tls:
+	@python3 tools/fetch_palm_tls.py
+
+$(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -122,7 +127,7 @@ $(BUILD_DIR)/sha256-armlet.elf: $(BUILD_DIR)/sha256-armlet.o sha256-armlet.lkr
 $(BUILD_DIR)/sha256-armlet.bin: $(BUILD_DIR)/sha256-armlet.elf
 	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
 
-$(BUILD_DIR)/raw-pen.o: $(PALM_TLS_ROOT)/apps/pen-probe/raw-pen.S | $(BUILD_DIR) check-palm-tls
+$(BUILD_DIR)/raw-pen.o: $(PALM_TLS_ROOT)/apps/pen-probe/raw-pen.S Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	$(ARM_PREFIX)as -march=armv5te $< -o $@
 
 $(BUILD_DIR)/raw-pen.bin: $(BUILD_DIR)/raw-pen.o
@@ -151,7 +156,6 @@ test: $(PRC) host-test
 # An initialized E2 session and the emulator-only PalmTLS build are inputs.
 EMU_TEST_BUILD := $(ROOT)/build/emulator-integration
 STYLUS_TEST_BUILD := $(ROOT)/build/stylus-production
-STYLUS_TLS_PRC ?= $(PALM_TLS_ROOT)/library/build/palm/PalmTLSArm-TLS13.prc
 CP_UARM ?= ../cloudpilot-emu/src/uarm/cp-uarm
 SYNCTHING ?= syncthing
 EMU_SYNC_ARGS ?=
@@ -169,11 +173,11 @@ test-emulator: check-e2-session
 		--prc "$(EMU_TEST_BUILD)/PalmSyncthing.prc" --library "$(EMU_TLS_PRC)" $(EMU_SYNC_ARGS)
 
 test-stylus-pairing: check-e2-session
-	$(MAKE) -C "$(PALM_TLS_ROOT)/library" TLS_PROFILE=tls13 PALM_TLS_TEST_RANDOM=0 test-prc
 	$(MAKE) EMULATOR_TEST=0 BENCHMARK=0 BUILD_DIR="$(STYLUS_TEST_BUILD)" test
+	@tls_prc="$$(python3 tools/fetch_palm_tls.py --print-path $(if $(STYLUS_TLS_PRC),"$(STYLUS_TLS_PRC)"))" && \
 	PYTHONDONTWRITEBYTECODE=1 python3 tools/emulator_test.py --stylus --reuse-stylus-seed --emulator "$(CP_UARM)" \
 		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
-		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$(STYLUS_TLS_PRC)"
+		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$$tls_prc"
 
 HOST_CC ?= cc
 host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \

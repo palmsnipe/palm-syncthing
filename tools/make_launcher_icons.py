@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# See licenses/MPL-2.0.txt for the full license.
 """Draw the PalmSyncthing launcher bitmap families without external tools."""
 
 from pathlib import Path
