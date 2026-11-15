@@ -7,18 +7,17 @@ publish Palm changes.
 
 ## Screenshots
 
-| Automatic sync | Connected device | Configured folders |
+| Automatic sync | Sync result | Connected devices |
 | --- | --- | --- |
-| ![A desktop index update starts a download and shows file progress](docs/screenshots/syncing.png) | ![The Devices tab shows a connected Syncthing peer with Stay connected while open enabled](docs/screenshots/devices.png) | ![Two configured shares and their latest sync status](docs/screenshots/folders.png) |
+| ![The Sync tab shows the current file and a progress bar during an automatic download](docs/screenshots/syncing.png) | ![The Sync tab shows the results after the download finishes](docs/screenshots/complete.png) | ![The Devices tab shows a connected Syncthing peer with Stay connected while open enabled](docs/screenshots/devices.png) |
 
-| Sync result | SD destination | Peer settings |
+| Configured folders | Folder setup | Peer settings |
 | --- | --- | --- |
-| ![Automatic sync complete](docs/screenshots/complete.png) | ![Folder ID, destination directory, and SD card](docs/screenshots/folder-destination.png) | ![Peer address and Device ID settings](docs/screenshots/settings.png) |
+| ![Two SD card folders with their latest sync status](docs/screenshots/folders.png) | ![Folder source, sync mode, SD destination, and versioning setting](docs/screenshots/folder-destination.png) | ![Peer address, LAN discovery, and Device ID settings](docs/screenshots/settings.png) |
 
-Screenshots show the production build in CloudpilotEmu: the Palm TX for sync
-and peer settings, and the Tungsten E2 for folder setup and the launcher.
-The icons come in [grid](docs/screenshots/launcher-grid.png) and
-[list](docs/screenshots/launcher-list.png) sizes, with color and monochrome versions.
+The app screens show a Palm TX connected to stock Syncthing 2.1.7 in CloudpilotEmu.
+The Tungsten E2 shows the Syncthing icon in the launcher
+[grid view](docs/screenshots/launcher-grid.png) and [list view](docs/screenshots/launcher-list.png).
 
 ## Install
 
@@ -184,7 +183,8 @@ tracked file before applying a remote deletion, including a safety copy when
 versioning is off. Archives live in `.stversions` on the
 bound SD card. In **Folders > Versions**, enter the file's relative path, find a
 version, and enter a different path for **Restore as Copy**. Set versioning on the
-desktop separately to keep copies there when the Palm sends a change.
+desktop separately to keep copies there when the Palm sends a change. [See the
+versioning menu on the Palm TX](docs/screenshots/versioning.png).
 
 LAN discovery listens for Syncthing's IPv4 broadcasts on UDP port 21027.
 It fills in the desktop's address and Device ID. Adding the Palm's ID and
