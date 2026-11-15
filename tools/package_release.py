@@ -53,6 +53,8 @@ def main():
     tls_release = f"{TLS_REPO}/releases/tag/{tls['tag']}"
     notes = (
         f"# PalmSyncthing {version}\n\n"
+        "PalmSyncthing is an independent Syncthing client for Palm OS 5. "
+        "Pairing with a stylus-generated seed is experimental.\n\n"
         "Install `PalmSyncthing.prc` from the ZIP into internal memory. "
         f"Also install `{tls['asset']}` from the [official PalmTLS {tls['tag']} release]({tls_release}) "
         "if that version is not already installed. See the [setup instructions]"
