@@ -51,12 +51,14 @@ def main():
         ["git", "-C", ROOT, "rev-parse", "HEAD"], text=True
     ).strip()
     tls_release = f"{TLS_REPO}/releases/tag/{tls['tag']}"
+    tls_download = f"{TLS_REPO}/releases/download/{tls['tag']}/{tls['asset']}"
     notes = (
         f"# PalmSyncthing {version}\n\n"
         "PalmSyncthing is an independent Syncthing client for Palm OS 5. "
         "Pairing with a stylus-generated seed is experimental.\n\n"
-        "Install `PalmSyncthing.prc` from the ZIP into internal memory. "
-        f"Also install `{tls['asset']}` from the [official PalmTLS {tls['tag']} release]({tls_release}) "
+        "Install `PalmSyncthing.prc` into internal memory. Download it directly from the assets "
+        "below or extract it from the ZIP, which also includes the license and third-party notices. "
+        f"Also install [`{tls['asset']}` (official PalmTLS {tls['tag']})]({tls_download}) "
         "if that version is not already installed. See the [setup instructions]"
         f"({APP_REPO}/blob/{app_revision}/README.md#pairing) for pairing and folder setup.\n\n"
         f"[PalmSyncthing corresponding source]({APP_REPO}/tree/{app_revision}) · "
@@ -65,25 +67,31 @@ def main():
     provenance = (
         f"PalmSyncthing source: {APP_REPO}/tree/{app_revision}\n"
         f"PalmTLS build source: {TLS_REPO}/tree/{tls_revision}\n"
-        f"PalmTLS runtime: {tls_release} ({tls['asset']})\n"
+        f"PalmTLS runtime: {tls_download}\n"
+        f"PalmTLS release and notices: {tls_release}\n"
         f"PalmTLS runtime SHA-256: {tls['sha256']}\n"
     )
     if args.toolchain_image:
         provenance += f"Palm toolchain image: {args.toolchain_image}\n"
 
     args.output.mkdir(parents=True, exist_ok=True)
+    binary = args.output / "PalmSyncthing.prc"
+    binary.write_bytes(prc)
     archive = args.output / f"PalmSyncthing-{version}.zip"
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
-        bundle.writestr("PalmSyncthing.prc", prc)
+        bundle.writestr(binary.name, prc)
         bundle.writestr("INSTALL.md", notes)
         bundle.writestr("BUILD-INFO.txt", provenance)
-        for name in ("LICENSE", "LICENSE.starter", "THIRD_PARTY.md"):
+        for name in ("LICENSE", "THIRD_PARTY.md"):
             bundle.write(ROOT / name, name)
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):
             bundle.write(license_file, license_file.relative_to(ROOT))
 
-    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (args.output / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
+    checksums = [
+        f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
+        for asset in (archive, binary)
+    ]
+    (args.output / "SHA256SUMS").write_text("".join(checksums))
     (args.output / "RELEASE-NOTES.md").write_text(notes)
     print(archive)
 

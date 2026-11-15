@@ -95,6 +95,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "PalmSyncthing-${GITHUB_REF_NAME#v}.zip" SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" "PalmSyncthing-${GITHUB_REF_NAME#v}.zip" PalmSyncthing.prc SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "PalmSyncthing ${GITHUB_REF_NAME#v}" --notes-file RELEASE-NOTES.md

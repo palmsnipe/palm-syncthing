@@ -1,11 +1,10 @@
 # PalmSyncthing releases
 
-Publish the app on `palmsnipe/palm-syncthing` and direct users to the official
-PalmTLS release for the library. A public PalmSyncthing download contains
-`PalmSyncthing.prc`, installation instructions, and the app's license and
-notices. Publish the archive's SHA-256 alongside it. PalmTLS remains a
-separate download. The earlier local test ZIPs included a PalmTLS PRC for
-convenience and have their own build records.
+Publish `PalmSyncthing.prc` both as a standalone asset and inside a ZIP with
+installation instructions, the app's license, and third-party notices.
+`SHA256SUMS` covers both downloads. Link directly to the exact PalmTLS PRC in
+the official PalmTLS release. The earlier local test ZIPs included a PalmTLS
+PRC for convenience and have their own build records.
 
 ## PalmTLS provenance
 
@@ -32,11 +31,11 @@ uses the same pinned private SDK image as CanWeather. Configure the
 `PALM_TOOLCHAIN_REGISTRY_TOKEN` Actions secret with read access to that
 package before the first run. The SDK stays in the private image.
 
-Pushes to `main` and manual runs on a branch build, test, and upload the ZIP
-as a workflow artifact. A `vX.Y.Z` tag must match `AppVersionText` in
+Pushes to `main` and manual runs on a branch build, test, and upload the release
+assets as a workflow artifact. A `vX.Y.Z` tag must match `AppVersionText` in
 [`resources/resource.h`](../../resources/resource.h) and the built PRC. In
 `palmsnipe/palm-syncthing`, a successful tag build opens a draft GitHub release
-and attaches the app ZIP and `SHA256SUMS`. Review the draft and test the PRC
+and attaches the standalone PRC, app ZIP, and `SHA256SUMS`. Review the draft and test the PRC
 in an emulator or on hardware before publishing it from GitHub.
 
 To check the package locally without creating a tag or contacting GitHub to
@@ -56,8 +55,7 @@ Use the exact app source tag for each binary release. Provide access from the
 release notes to the corresponding source, including the build scripts,
 icon generator, and pinned PalmTLS header and raw pen source. The ZIP's
 `BUILD-INFO.txt` records the source commits and the CI toolchain image digest.
-Include `LICENSE`, `LICENSE.starter`,
-`THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
+Include `LICENSE`, `THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
 [PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.6)
 for the separately installed library, including wolfSSL and the Palm patches.
 If a future release mirrors the PalmTLS binary, preserve its upstream notices

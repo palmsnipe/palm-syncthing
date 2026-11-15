@@ -10,8 +10,8 @@
 - **Project Nayuki's QR Code generator 1.8.0** is included under
   `src/vendor/qrcodegen/` and compiled into the app. Copyright (c) Project
   Nayuki. See the [MIT notice](licenses/qrcodegen-MIT.txt).
-- **Palm OS starter code** retains its original MIT notice in
-  [LICENSE.starter](LICENSE.starter).
+- **Palm OS starter code** retains its original MIT terms. See the
+  [starter code notice](licenses/palm-os-starter-MIT.txt).
 - **Launcher artwork** adapts the
   [Syncthing logo](https://github.com/syncthing/syncthing/blob/v2.1.7/assets/logo-only.svg)
   by the Syncthing Authors. The Palm adaptation and its generator

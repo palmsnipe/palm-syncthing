@@ -21,8 +21,8 @@ The Tungsten E2 shows the Syncthing icon in the launcher
 
 ## Install
 
-Install `PalmSyncthing.prc` and the ARM TLS 1.3 library
-[`PalmTLSArm-TLS13.prc` from the official PalmTLS 0.1.6 release](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.6)
+Install `PalmSyncthing.prc` from the [PalmSyncthing releases](https://github.com/palmsnipe/palm-syncthing/releases)
+and [`PalmTLSArm-TLS13.prc` from the official PalmTLS 0.1.6 release](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.6/PalmTLSArm-TLS13.prc)
 into internal memory. If that library is already installed, you can keep it.
 PalmSyncthing appears as **Syncthing** in the Palm launcher.
 
