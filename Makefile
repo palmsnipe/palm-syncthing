@@ -72,6 +72,8 @@ check-palm-tls:
 fetch-palm-tls:
 	@python3 tools/fetch_palm_tls.py
 
+# Avoid duplicating small UI helpers to keep code0001 within the HotSync limit.
+$(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions
 $(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -138,7 +140,7 @@ $(ICON_STAMP): tools/make_launcher_icons.py | $(BUILD_DIR)
 	python3 $< $(ICON_DIR)
 	touch $@
 
-$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(ICON_STAMP) $(APP_RESOURCE) resources/resource.h
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(ICON_STAMP) $(APP_RESOURCE) resources/resource.h resources/github-mark-1x.bmp resources/github-mark-2x.bmp
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)

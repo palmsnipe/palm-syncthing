@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 # See licenses/MPL-2.0.txt for the full license.
-"""Draw the PalmSyncthing launcher bitmap families without external tools."""
+"""Draw the PalmSyncthing launcher and About bitmap families."""
 
 from pathlib import Path
 import math
@@ -87,9 +87,11 @@ def write_bitmap(path, rows, mono):
 
 
 def main(output):
-    for name, width, height in [('launcher', 22, 22), ('launcher-small', 15, 9)]:
+    for name, width, height, zoom in [
+        ('launcher', 22, 22, 1), ('launcher-small', 15, 9, 1), ('about', 44, 44, 2),
+    ]:
         for scale in (1, 2):
-            rows = artwork(width * scale, height * scale, scale, name.endswith('small'))
+            rows = artwork(width * scale, height * scale, scale * zoom, name.endswith('small'))
             write_bitmap(output / f'{name}-color-{scale}x.bmp', rows, False)
             write_bitmap(output / f'{name}-mono-{scale}x.bmp', rows, True)
 

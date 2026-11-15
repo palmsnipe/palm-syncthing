@@ -1245,6 +1245,10 @@ static Boolean MainEvent(App *app, EventPtr event)
         DrawDashboard(app);
         return true;
     case menuEvent:
+        if (event->data.menu.itemID == AboutMenuItem) {
+            FrmPopupForm(AboutForm);
+            return true;
+        }
         if (event->data.menu.itemID == MyNameMenuItem) {
             if (app->job) ShowNotice("Stop sync before renaming this Palm.");
             else {
@@ -2142,12 +2146,46 @@ static Boolean ReportEvent(App *app, const EventType *event)
     return false;
 }
 
+static void OpenProjectLink(void)
+{
+    static const Char projectUrl[] = "https://github.com/" AboutGitHubProject;
+    DmSearchStateType search;
+    UInt16 card;
+    LocalID browser;
+    if (!DmGetNextDatabaseByTypeCreator(true, &search, sysFileTApplication, 'BLZ5',
+                                       true, &card, &browser)) {
+        Char *url = MemPtrNew(sizeof(projectUrl));
+        if (url) {
+            MemMove(url, projectUrl, sizeof(projectUrl));
+            // The system owns the URL after a successful app switch.
+            if (!MemPtrSetOwner(url, 0) &&
+                !SysUIAppSwitch(card, browser, sysAppLaunchCmdGoToURL, url)) return;
+            MemPtrFree(url);
+        }
+    }
+    ClipboardAddItem(clipboardText, projectUrl, sizeof(projectUrl) - 1);
+    FrmAlert(AboutGitHubAlert);
+}
+
 static Boolean FormEvent(EventPtr event)
 {
     UInt32 state;
     if (FtrGet(APP_CREATOR, APP_STATE, &state) != errNone) return false;
     App *app = (App *)state;
     switch (FrmGetActiveFormID()) {
+    case AboutForm:
+        if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
+            FrmDrawForm(FrmGetActiveForm());
+            WinDrawLine(32, 123, 139, 123);
+            return true;
+        }
+        if (event->eType == ctlSelectEvent) {
+            if (event->data.ctlSelect.controlID == AboutGitHubButton) OpenProjectLink();
+            else if (event->data.ctlSelect.controlID == AboutDoneButton) FrmReturnToForm(MainForm);
+            else return false;
+            return true;
+        }
+        return false;
     case NameForm: return NameEvent(app, event);
     case VersionsForm: return VersionsEvent(app, event);
     case SettingsForm: return SettingsEvent(app, event);

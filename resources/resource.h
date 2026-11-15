@@ -87,4 +87,12 @@
 #define VersionsDoneButton 1172
 #define SendReceiveCheckbox 1175
 #define EnableSendAlert 1176
+#define AboutMenuItem 1177
+#define AboutForm 1178
+#define AboutDoneButton 1179
+#define AboutLogoBitmap 1180
+#define AboutGitHubBitmap 1181
+#define AboutGitHubButton 1182
+#define AboutGitHubAlert 1183
+#define AboutGitHubProject "palmsnipe/palm-syncthing"
 #endif

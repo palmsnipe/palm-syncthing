@@ -19,6 +19,10 @@
   [Mozilla Public License 2.0](licenses/MPL-2.0.txt). The icon previews show
   that artwork. PalmSyncthing is an independent client. The license notice
   does not grant trademark rights.
+- **GitHub mark** beside the GitHub repository link uses the
+  [GitHub Octicon](https://github.com/primer/octicons/blob/41c780575654fe4fef3fc4e91a46c8c0e91b233b/icons/mark-github-16.svg),
+  rasterized for Palm OS. The mark is subject to the
+  [GitHub logo policy](https://docs.github.com/en/site-policy/other-site-policies/github-logo-policy).
 
 The Palm OS SDK and toolchain are separate build prerequisites with their
 own terms. The stock Syncthing desktop program is a separate peer used for

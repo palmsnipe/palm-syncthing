@@ -40,7 +40,40 @@ BEGIN
     BEGIN
         MENUITEM "Settings..." ID SettingsMenuItem "S"
         MENUITEM "My Device Name..." ID MyNameMenuItem
+        MENUITEM "About PalmSyncthing..." ID AboutMenuItem
     END
+END
+
+FORM ID AboutForm AT (4 5 152 150) MODAL
+BEGIN
+    FORMBITMAP AT (54 12) BITMAP AboutLogoBitmap
+    LABEL "PalmSyncthing" AUTOID AT (CENTER 62) FONT 7
+    LABEL AppVersionText AUTOID AT (CENTER 79)
+    LABEL "By Cyril Morales" AUTOID AT (CENTER 93)
+    FORMBITMAP AT (11 110) BITMAP AboutGitHubBitmap
+    BUTTON AboutGitHubProject ID AboutGitHubButton AT (30 111 111 14) NOFRAME
+    BUTTON "Done" ID AboutDoneButton AT (CENTER 132 48 14)
+END
+
+ALERT ID AboutGitHubAlert
+BEGIN
+    TITLE "GitHub link"
+    MESSAGE "Could not open Blazer. The link was copied to the clipboard."
+    BUTTONS "OK"
+END
+
+BITMAPFAMILYEX ID AboutLogoBitmap
+BEGIN
+    BITMAP "icons/about-mono-1x.bmp" BPP 1 DENSITY 72
+    BITMAP "icons/about-color-1x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 72
+    BITMAP "icons/about-mono-2x.bmp" BPP 1 DENSITY 144
+    BITMAP "icons/about-color-2x.bmp" BPP 8 TRANSPARENT 255 0 255 DENSITY 144
+END
+
+BITMAPFAMILYEX ID AboutGitHubBitmap
+BEGIN
+    BITMAP "github-mark-1x.bmp" BPP 1 DENSITY 72
+    BITMAP "github-mark-2x.bmp" BPP 1 DENSITY 144
 END
 
 FORM ID NameForm AT (4 43 152 77) MODAL
