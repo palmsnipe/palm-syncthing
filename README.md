@@ -5,6 +5,14 @@ from paired IPv4 peers to FAT SD cards. Folders default to receive-only and keep
 of files removed on the desktop. Enable **Send & Receive** on individual folders to
 publish Palm changes.
 
+## Download
+
+- [PalmSyncthing.prc](https://github.com/palmsnipe/palm-syncthing/releases/download/v0.2.0/PalmSyncthing.prc) — PalmSyncthing 0.2.0.
+- [PalmTLSArm-TLS13.prc](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.6/PalmTLSArm-TLS13.prc) — required PalmTLS 0.1.6 library.
+
+Install both PRCs into the Palm's **internal memory**. If this PalmTLS version
+is already installed, you only need to install the app PRC.
+
 ## Screenshots
 
 | Automatic sync | Sync result | Connected devices |
@@ -21,10 +29,8 @@ The Tungsten E2 shows the Syncthing icon in the launcher
 
 ## Install
 
-Install `PalmSyncthing.prc` from the [PalmSyncthing releases](https://github.com/palmsnipe/palm-syncthing/releases)
-and [`PalmTLSArm-TLS13.prc` from the official PalmTLS 0.1.6 release](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.6/PalmTLSArm-TLS13.prc)
-into internal memory. If that library is already installed, you can keep it.
-PalmSyncthing appears as **Syncthing** in the Palm launcher.
+After installing the [PRCs above](#download), open **Syncthing** in the Palm
+launcher.
 
 `palmsnipe/palm-tls` is the upstream project for both the library and its source.
 The release checksum is pinned in [palm-tls.release.json](palm-tls.release.json).
