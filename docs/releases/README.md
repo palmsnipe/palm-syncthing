@@ -25,12 +25,38 @@ When updating PalmTLS, check that the upstream tag resolves to the source
 commit in `palm-tls.rev`. Check the selected asset digest against the upstream
 release manifest and update `palm-tls.release.json` alongside the source pin.
 
+## GitHub Actions
+
+The [build and release workflow](../../.github/workflows/build-release.yml)
+uses the same pinned private SDK image as CanWeather. Configure the
+`PALM_TOOLCHAIN_REGISTRY_TOKEN` Actions secret with read access to that
+package before the first run. The SDK stays in the private image.
+
+Pushes to `main` and manual runs on a branch build, test, and upload the ZIP
+as a workflow artifact. A `vX.Y.Z` tag must match `AppVersionText` in
+[`resources/resource.h`](../../resources/resource.h) and the built PRC. In
+`palmsnipe/palm-syncthing`, a successful tag build opens a draft GitHub release
+and attaches the app ZIP and `SHA256SUMS`. Review the draft and test the PRC
+in an emulator or on hardware before publishing it from GitHub.
+
+To check the package locally without creating a tag or contacting GitHub to
+create a release:
+
+```sh
+make test
+python3 tools/package_release.py --tag v0.2.0
+(cd build/github-release && shasum -a 256 -c SHA256SUMS)
+```
+
+Use the current app version in place of `v0.2.0` after a version bump.
+
 ## Source and notices
 
 Use the exact app source tag for each binary release. Provide access from the
 release notes to the corresponding source, including the build scripts,
-icon generator, pinned PalmTLS header and raw pen source, and the toolchain
-revision used for the build. Include `LICENSE`, `LICENSE.starter`,
+icon generator, and pinned PalmTLS header and raw pen source. The ZIP's
+`BUILD-INFO.txt` records the source commits and the CI toolchain image digest.
+Include `LICENSE`, `LICENSE.starter`,
 `THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
 [PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.6)
 for the separately installed library, including wolfSSL and the Palm patches.
