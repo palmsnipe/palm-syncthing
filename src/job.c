@@ -37,7 +37,7 @@ typedef struct {
     UInt32 iterators[LOCAL_SCAN_DEPTH];
     UInt8 lengths[LOCAL_SCAN_DEPTH];
     UInt16 depth;
-    UInt32 size, offset, scannedFiles;
+    UInt32 size, offset, scannedFiles, initialEnd;
     uint64_t sequence;
     Boolean done, sendingLocal, replay, deletionsChecked;
     FileRef input;
@@ -997,11 +997,16 @@ static Boolean NextFile(SyncJob *job)
     }
 
     const BepFile *file = &transfer->entry.file;
+    LocalScan *scan = &transfer->local;
+    UInt32 offset = transfer->manifest.current;
+    Boolean scanned = scan->scanOffsets && *ScannedSlot(scan->scanOffsets, offset) == offset;
     Boolean tracked = false;
-    if (job->folders[job->active].direction == SYNC_SEND_RECEIVE && file->name_valid &&
-        storage_path_valid(file->name)) {
+    /* The scan already compared this peer entry with the original Palm index. */
+    if (job->folders[job->active].direction == SYNC_SEND_RECEIVE &&
+        !(scanned && scan->manifest.end == scan->initialEnd) &&
+        file->name_valid && storage_path_valid(file->name)) {
         ManifestEntry local;
-        if (!manifest_find_checked(&transfer->local.manifest, file->name, &local, &tracked))
+        if (!manifest_find_checked(&scan->manifest, file->name, &local, &tracked))
             return FolderFail(job, "Could not read the Palm file index.", 0);
         if (tracked) {
             BepVersionOrder order = Protocol(job, version_compare)(&local.file, file);
@@ -1045,9 +1050,6 @@ static Boolean NextFile(SyncJob *job)
         return true;
     }
     if (file->type == BEP_REGULAR) {
-        UInt32 offset = transfer->manifest.current;
-        Boolean scanned = transfer->local.scanOffsets &&
-            *ScannedSlot(transfer->local.scanOffsets, offset) == offset;
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
@@ -1112,6 +1114,7 @@ static Boolean StartLocal(SyncJob *job)
     if (!manifest_open(&scan->manifest, scan->file, LOCAL_INDEX_ID, INT64_MAX,
                       &scan->sequence, &entries, links))
         return FolderFail(job, "Could not open the Palm file index.", 0);
+    scan->initialEnd = scan->manifest.end;
     if (!job->scanLocal) return true;
     if (transfer->entries + entries >= 64 && BufferSpace(job, STORAGE_SCAN_CACHE_SIZE))
         storage_cache_catalog(&transfer->storage, true);
@@ -1159,10 +1162,16 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
     Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
-    if (scan->scanOffsets && matchesBaseline && hasRemote && remote.file.size == scan->size &&
+    if (scan->scanOffsets && matchesBaseline && hasRemote && remote.usable &&
+        remote.file.type == BEP_REGULAR && !remote.file.deleted && !remote.file.invalid &&
+        !remote.file.encrypted && remote.file.size == scan->size &&
         MemCmp(remote.version, baselineVersion, 32) == 0) {
-        UInt32 offset = transfer->manifest.current;
-        *ScannedSlot(scan->scanOffsets, offset) = offset;
+        BepVersionOrder order = hasLocal ?
+            Protocol(job, version_compare)(&local.file, &remote.file) : BEP_VERSION_EQUAL;
+        if (order == BEP_VERSION_EQUAL || order == BEP_VERSION_OLDER) {
+            UInt32 offset = transfer->manifest.current;
+            *ScannedSlot(scan->scanOffsets, offset) = offset;
+        }
     }
     if (matchesBaseline) return true;
     Sha256 blocks;
