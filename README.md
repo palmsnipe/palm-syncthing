@@ -121,6 +121,10 @@ Collect a seed as described above before syncing with the normal build.
    A failed peer does not block the next one. Folder errors appear on the
    **Folders** tab. Tap **Stop** to cancel the active folder and the rest of the queue.
 
+PalmSyncthing accepts relative paths up to 191 bytes, with up to 63 bytes per
+file or directory name. The sync report identifies names skipped for exceeding
+the component limit.
+
 To prepare the import file, mount the FAT SD card on the computer running Syncthing
 and run this command, substituting the card's mount path and the desktop's LAN
 IPv4 address. Add `--port` for a custom TCP port or `--home` for a custom Syncthing

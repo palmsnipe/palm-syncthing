@@ -84,7 +84,7 @@ static Boolean valid_component(const Char *component, UInt16 length)
 {
     UInt16 stem = 0;
 
-    if (!length || length > COMPONENT_MAX || component[0] == ' ' ||
+    if (!length || component[0] == ' ' ||
         component[length - 1] == ' ' || component[length - 1] == '.' ||
         ascii_prefix_equal(component, INTERNAL_PREFIX, sizeof(INTERNAL_PREFIX) - 1) ||
         (length == sizeof(VERSIONS) - 1 &&
@@ -108,23 +108,29 @@ static Boolean valid_component(const Char *component, UInt16 length)
     return true;
 }
 
-Boolean storage_path_valid(const Char *relative)
+const Char *storage_path_error(const Char *relative)
 {
     UInt16 i, component = 0;
 
-    if (!relative) return false;
-    for (i = 0; i <= STORAGE_PATH_MAX; ++i) {
+    for (i = 0; relative && i <= STORAGE_PATH_MAX; ++i) {
         unsigned char c = (unsigned char)relative[i];
         if (c == '/' || !c) {
-            if (!valid_component(relative + component, i - component)) return false;
-            if (!c) return true;
+            UInt16 length = i - component;
+            if (length > COMPONENT_MAX) return "Name exceeds 63 bytes:";
+            if (!valid_component(relative + component, length)) break;
+            if (!c) return NULL;
             component = i + 1;
         } else if (c < 32 || c > 126 || c == '"' || c == '*' || c == ':' || c == '<' ||
                    c == '>' || c == '?' || c == '\\' || c == '|' || c == '~') {
-            return false;
+            break;
         }
     }
-    return false;
+    return "Unsupported SD path:";
+}
+
+Boolean storage_path_valid(const Char *relative)
+{
+    return storage_path_error(relative) == NULL;
 }
 
 Boolean storage_destination_valid(const Char *destination)

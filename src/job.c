@@ -1014,9 +1014,10 @@ static Boolean NextFile(SyncJob *job)
     }
     if (!transfer->entry.usable || file->encrypted ||
         file->invalid || (file->type != BEP_REGULAR && file->type != BEP_DIRECTORY)) {
+        const Char *pathError = storage_path_error(file->name_valid ? file->name : NULL);
         ++transfer->skipped;
-        NoteIssue(transfer, "Skipped:");
-        if (!file->name_valid || !storage_path_valid(file->name)) ++transfer->unsafePaths;
+        NoteIssue(transfer, pathError ? pathError : "Skipped:");
+        if (pathError) ++transfer->unsafePaths;
         else if (file->invalid || file->encrypted) ++transfer->invalidFiles;
         else if (file->type >= 2 && file->type <= 4) ++transfer->symlinks;
         else if (file->size > 0x7fffffffUL) ++transfer->tooLarge;

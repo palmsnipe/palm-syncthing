@@ -82,6 +82,7 @@ StorageResult storage_track_local(PalmStorage *store, const Char *path, const UI
 StorageResult storage_delete_received(PalmStorage *store, const Char *path);
 
 Boolean storage_path_valid(const Char *relative);
+const Char *storage_path_error(const Char *relative);
 StorageResult storage_make_directory(PalmStorage *store, const Char *path);
 /* Verify a block and return an exclusive read handle positioned at its offset. */
 FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32 offset,
