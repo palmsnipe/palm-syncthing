@@ -184,12 +184,14 @@ void activity_load(App *app);
 void activity_finish(App *app, SyncResult result);
 Boolean activity_form(App *app, EventPtr event);
 void activity_alarm(App *app, UInt16 command, SysAlarmTriggeredParamType *alarm);
+void activity_allow_stylus_seed(App *app, Boolean allowed);
 
 #define UI_ENTRY_dashboard_draw 72
 #define UI_ENTRY_activity_load 76
 #define UI_ENTRY_activity_finish 80
 #define UI_ENTRY_activity_form 84
 #define UI_ENTRY_activity_alarm 88
+#define UI_ENTRY_activity_allow_stylus_seed 92
 #define UI_CALL_AT(base, native) ((__typeof__(&native))((base) + UI_ENTRY_##native))
 #define UI_CALL(app, native) UI_CALL_AT((app)->ui, native)
 

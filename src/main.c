@@ -1679,6 +1679,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
     case frmOpenEvent: {
+        CtlSetValue(Object(SettingsStylusCheckbox), !app->schedule.qualifiedRandomOnly);
         FrmDrawForm(FrmGetActiveForm());
         if (app->editingPeer >= 0 && app->editingPeer < (Int16)app->prefs.peerCount) {
             const PairedPeer *peer = &app->prefs.peers[app->editingPeer];
@@ -1692,6 +1693,10 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         FrmDrawForm(FrmGetActiveForm());
         return true;
     case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == SettingsStylusCheckbox) {
+            UI_CALL(app, activity_allow_stylus_seed)(app, CtlGetValue(Object(SettingsStylusCheckbox)));
+            return true;
+        }
         if (event->data.ctlSelect.controlID == SettingsDoneButton) {
             if (!SavePeer(app)) return true;
             app->lastFile[0] = 0;

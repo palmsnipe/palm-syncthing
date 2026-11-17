@@ -24,3 +24,4 @@ bep_vectors:
     bra.w activity_finish
     bra.w activity_form
     bra.w activity_alarm
+    bra.w activity_allow_stylus_seed

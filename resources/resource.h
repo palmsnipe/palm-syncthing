@@ -47,6 +47,7 @@
 #define StylusAcceptButton 1112
 #define StylusCancelButton 1113
 #define StylusWarning 1114
+#define SettingsStylusCheckbox 1196
 #define FindPeersButton 1130
 #define DiscoveryForm 1131
 #define DiscoveryList 1132
@@ -108,5 +109,4 @@
 #define ScheduleIntervalList 1193
 #define ScheduleSaveButton 1194
 #define ScheduleCancelButton 1195
-#define ScheduleStylusCheckbox 1196
 #endif

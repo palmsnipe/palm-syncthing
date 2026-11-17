@@ -83,11 +83,6 @@ without drawing. Draw again after a Palm reset or when the seed expires. Your
 Device ID, paired devices, and folders stay configured. The unpredictability
 of this input still needs to be measured on physical hardware.
 
-The experimental Browser engine uses a separate HTTPS seed store. Builds
-that contain only that engine lack the pinned TLS engine PalmSyncthing uses
-for device authentication. This includes experimental builds that package
-the Browser engine under the Modern filename.
-
 ### Desktop certificates
 
 PalmSyncthing uses the pinned TLS 1.3 engine in each supported package. It works with the Ed25519
@@ -194,10 +189,10 @@ launch PalmSyncthing through a Palm OS alarm while the handheld is asleep.
 When the run ends, PalmSyncthing releases the connection and requests
 normal power-off. Sleep alarms can run later than the time shown. With
 stylus seeding, a Palm reset requires a new seed before the next sync.
-**Allow stylus seed** is on by default for scheduled runs. Turning it off
-requires a PalmTLS build that reports a qualified random source for pinned
-TLS. PalmTLS 0.1.8 does not provide such a source on the TX. Manual sync
-and pairing can still use a stylus seed.
+In **Options > Settings**, **Allow stylus seed** is on by default for
+scheduled runs. Turning it off requires a PalmTLS build that reports a
+qualified random source for pinned TLS. PalmTLS 0.1.8 does not provide such
+a source on the TX. Manual sync and pairing can still use a stylus seed.
 **Options > Sync History** stores the last 20 runs across launches, with
 each run's duration, outcome, and time spent connecting, reading the peer
 index, checking files, and transferring data.

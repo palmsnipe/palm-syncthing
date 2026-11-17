@@ -62,10 +62,8 @@ BEGIN
     POPUPTRIGGER "15 minutes" ID ScheduleIntervalTrigger AT (68 43 86 15) LEFTANCHOR
     LIST "1 minute" "5 minutes" "15 minutes" "30 minutes" "1 hour" "2 hours" "4 hours" ID ScheduleIntervalList AT (54 45 100 85) VISIBLEITEMS 7 NONUSABLE
     POPUPLIST ID ScheduleIntervalTrigger ScheduleIntervalList
-    CHECKBOX "Allow stylus seed" ID ScheduleStylusCheckbox AT (5 63 144 15)
-    LABEL "Off needs another random source." AUTOID AT (5 93)
-    LABEL "Uses folders with Auto sync on." AUTOID AT (5 104)
-    LABEL "The screen turns off afterward." AUTOID AT (5 116)
+    LABEL "Uses folders with Auto sync on." AUTOID AT (5 83)
+    LABEL "The screen turns off afterward." AUTOID AT (5 94)
     BUTTON "Save" ID ScheduleSaveButton AT (5 142 38 14)
     BUTTON "Cancel" ID ScheduleCancelButton AT (50 142 46 14)
 END
@@ -134,9 +132,10 @@ BEGIN
     LABEL "Peer ID" ID 1013 AT (4 35)
     BUTTON "Find LAN peers" ID FindPeersButton AT (62 31 92 14)
     FIELD ID PeerField AT (4 47 150 34) EDITABLE UNDERLINED MULTIPLELINES MAXCHARS 80
-    LABEL "My Device ID" ID 1014 AT (4 91)
+    CHECKBOX "Allow stylus seed" ID SettingsStylusCheckbox AT (4 85 85 15)
     BUTTON "Collect seed" ID StylusButton AT (91 86 64 14)
-    FIELD ID DeviceField AT (4 103 152 34) NONEDITABLE MULTIPLELINES MAXCHARS 63
+    LABEL "My Device ID" ID 1014 AT (4 99)
+    FIELD ID DeviceField AT (4 109 152 33) NONEDITABLE MULTIPLELINES MAXCHARS 63
     BUTTON "ID QR" ID IdentityButton AT (51 142 44 14)
     BUTTON "Import SD" ID ImportPeerButton AT (101 142 54 14)
     BUTTON "Done" ID SettingsDoneButton AT (5 142 40 14)

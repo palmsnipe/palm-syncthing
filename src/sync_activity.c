@@ -67,6 +67,12 @@ static void SaveSchedule(const SyncSchedule *schedule)
                           schedule, sizeof(*schedule), true);
 }
 
+void activity_allow_stylus_seed(App *app, Boolean allowed)
+{
+    app->schedule.qualifiedRandomOnly = !allowed;
+    SaveSchedule(&app->schedule);
+}
+
 void activity_load(App *app)
 {
     UInt16 size = sizeof(app->history);
@@ -215,7 +221,7 @@ static void DrawSchedule(const SyncSchedule *schedule)
                 (DateFormatType)PrefGetPreference(prefDateFormat), date);
     TimeToAscii(stamp.hour, stamp.minute, (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
     StrPrintF(text, "Next run: %s %s", date, time);
-    WinDrawTruncChars(text, StrLen(text), 5, 81, 150);
+    WinDrawTruncChars(text, StrLen(text), 5, 64, 150);
 }
 
 static Boolean ScheduleEvent(App *app, EventPtr event)
@@ -226,7 +232,6 @@ static Boolean ScheduleEvent(App *app, EventPtr event)
         for (UInt16 i = 0; i < sizeof(intervals) / sizeof(intervals[0]); ++i)
             if (intervals[i] == app->schedule.minutes) selection = i;
         CtlSetValue(FormObject(ScheduleEnableCheckbox), app->schedule.enabled);
-        CtlSetValue(FormObject(ScheduleStylusCheckbox), !app->schedule.qualifiedRandomOnly);
         LstSetSelection(FormObject(ScheduleIntervalList), selection);
         CtlSetLabel(FormObject(ScheduleIntervalTrigger),
                     LstGetSelectionText(FormObject(ScheduleIntervalList), selection));
@@ -251,7 +256,7 @@ static Boolean ScheduleEvent(App *app, EventPtr event)
                 return true;
             SyncSchedule schedule = {.minutes = intervals[selection],
                 .enabled = CtlGetValue(FormObject(ScheduleEnableCheckbox)) != 0,
-                .qualifiedRandomOnly = !CtlGetValue(FormObject(ScheduleStylusCheckbox))};
+                .qualifiedRandomOnly = app->schedule.qualifiedRandomOnly};
             UInt32 next = schedule.enabled ? TimGetSeconds() + (UInt32)schedule.minutes * 60 : 0;
             if (SetAlarm(&schedule, next) != errNone) {
                 FrmCustomAlert(SetupAlert, "Could not set the sync alarm.", "", "");

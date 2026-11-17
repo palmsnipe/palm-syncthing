@@ -178,17 +178,17 @@ static const Char *TlsOpen(SyncRandom *tls, UInt32 *caps)
 
 static const Char *RandomError(Boolean qualifiedOnly)
 {
-    return qualifiedOnly ? "No alternate TLS random source.\nAllow stylus seed in Schedule." :
+    return qualifiedOnly ? "No alternate TLS random source.\nAllow stylus seed in Settings." :
         syncRandomNeeded;
 }
 
-static const Char *StylusLibraryError(UInt32 caps)
+static const Char *TestRandomError(UInt32 caps)
 {
-    if (caps & PALM_TLS_CAP_BROWSER_STYLUS_SEED)
-        return "Use PalmTLS Modern or Full.";
 #ifndef PALMSYNCTHING_EMULATOR_TEST
     if (caps & PALM_TLS_CAP_TEST_RANDOM)
         return "Install a release PalmTLS build.";
+#else
+    (void)caps;
 #endif
     return NULL;
 }
@@ -205,7 +205,7 @@ static const Char *OpenForPairing(SyncRandom *tls, Boolean qualifiedOnly)
 #endif
     if (!(caps & randomCaps)) {
         sync_close_random(tls);
-        error = StylusLibraryError(caps);
+        error = TestRandomError(caps);
         return error ? error : RandomError(qualifiedOnly);
     }
     return NULL;
@@ -225,7 +225,7 @@ const Char *sync_seed_random(SyncRandom *tls, const PalmTlsStylusSample *samples
         const Char *error = TlsOpen(tls, &caps);
         if (error) return error;
     }
-    const Char *error = StylusLibraryError(caps);
+    const Char *error = TestRandomError(caps);
     if (!error) {
         UInt16 status;
         if (!(caps & PALM_TLS_CAP_STYLUS_SEED))
