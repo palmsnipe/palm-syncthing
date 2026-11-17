@@ -88,6 +88,12 @@ If you replace an older P-384 certificate with an Ed25519 one, Syncthing gets
 a new Device ID. Update the pairing and folder shares for that desktop on the
 Palm and on its other Syncthing devices.
 
+For an intermittent TLS failure such as `7/-308`, open the failed folder's
+**Details** and record the NetLib code and timings. If you have a packet capture
+from the desktop, compare TCP completion with the first ClientHello for the
+same attempt. This shows whether the handshake reached the desktop and how
+long it took to start.
+
 ## Setup
 
 When upgrading from a build before Send & Receive, re-add your peers and folders.

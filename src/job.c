@@ -94,6 +94,8 @@ struct SyncJob {
     const Char *error;
     UInt16 tlsStatus;
     Int16 detail;
+    UInt16 tlsNetError;
+    UInt32 tcpTicks, tlsStartDelay, tlsOpenTicks, tlsLoadTicks, tlsElapsedTicks;
     Boolean stop, finish, configured, presence, keepOpen;
     Boolean waitingForTls;
     UInt16 offerCount;
@@ -763,11 +765,14 @@ static Boolean BeginBep(SyncJob *job)
     return true;
 }
 
-static Boolean TlsHandshake(SyncJob *job, Boolean first)
+/* Keep the connection steps separate to fit the Palm code resource. */
+static __attribute__((noinline)) Boolean TlsHandshake(SyncJob *job, Boolean first)
 {
     PalmTlsSessionOpenResult result = { .structSize = sizeof(result) };
     Err error;
     if (first) {
+        UInt32 openedAt = TimGetTicks();
+        job->tlsStartDelay = openedAt - job->since;
         UInt32 options = PALM_TLS_SESSION_COOPERATIVE;
 #ifdef PALMSYNCTHING_BENCHMARK
         options |= PALM_TLS_SESSION_PROFILE;
@@ -783,6 +788,8 @@ static Boolean TlsHandshake(SyncJob *job, Boolean first)
             .peerFingerprintP = job->settings->peer, .alpnP = "bep/1.0"
         };
         error = PalmTlsLibSessionOpenEx(job->tls.ref, &params, &result);
+        job->tlsOpenTicks = TimGetTicks() - openedAt;
+        job->tlsLoadTicks = result.loadTicks;
         job->session = result.sessionId;
     } else {
         PalmTlsSessionIoParams params = {
@@ -792,12 +799,14 @@ static Boolean TlsHandshake(SyncJob *job, Boolean first)
         error = PalmTlsLibSessionHandshake(job->tls.ref, &params, &result);
     }
     if (error == errNone && result.status == palmTlsStatusOk) return BeginBep(job);
+    if (result.netError) job->tlsNetError = result.netError;
     if (error == errNone && result.status == palmTlsStatusWouldBlock &&
         !Expired(job->since, 30)) {
         job->state = JOB_HANDSHAKE;
         return true;
     }
     job->tlsStatus = result.status;
+    job->tlsElapsedTicks = TimGetTicks() - job->since;
     if (result.status == palmTlsStatusPeerMismatch)
         return Fail(job, "Peer certificate does not match its Device ID.", 0);
     if (result.status == palmTlsStatusRandomUnavailable)
@@ -1640,7 +1649,7 @@ SyncJob *sync_browse_start(const SyncSettings *settings, const SyncIdentity *ide
     return job;
 }
 
-static Boolean Connect(SyncJob *job)
+static __attribute__((noinline)) Boolean Connect(SyncJob *job)
 {
     Err error = errNone;
     if (job->state == JOB_CONNECT) {
@@ -1681,11 +1690,13 @@ static Boolean Connect(SyncJob *job)
             socketError)
             return Fail(job, "Could not connect to the peer.", error ? error : socketError);
     }
+    UInt32 connectedAt = TimGetTicks();
+    job->tcpTicks = connectedAt - job->since;
+    job->since = connectedAt;
     Int16 disabled = 0;
     if (NetLibSocketOptionSet(job->net, job->socket, netSocketOptLevelSocket,
             netSocketOptSockNonBlocking, &disabled, sizeof(disabled), job->timeout, &error) < 0)
         return Fail(job, "Could not configure TLS socket.", error);
-    job->since = TimGetTicks();
     job->state = JOB_TLS;
 #ifdef PALMSYNCTHING_BENCHMARK
     job->tlsStarted = job->since;
@@ -1904,6 +1915,15 @@ void sync_progress(const SyncJob *job, SyncProgress *progress)
 Boolean sync_report(const SyncJob *job, Char *out)
 {
     const FolderTransfer *transfer = &job->transfer;
+    if (job->error && (job->state == JOB_TLS || job->state == JOB_HANDSHAKE)) {
+        sync_status(job, out);
+        StrPrintF(out + StrLen(out), "\nLast NetLib error: 0x%04x\nClock: %u ticks/sec\n"
+            "TCP connect: %lu ticks\nTCP to TLS: %lu ticks\nFirst TLS call: %lu ticks\n"
+            "TLS load: %lu ticks\nTCP to failure: %lu ticks",
+            job->tlsNetError, SysTicksPerSecond(), job->tcpTicks, job->tlsStartDelay,
+            job->tlsOpenTicks, job->tlsLoadTicks, job->tlsElapsedTicks);
+        return true;
+    }
     if (job->active < job->count && job->folders[job->active].direction == SYNC_PREVIEW) {
         StrPrintF(out, "%lu files to send\n%lu conflicts\n\n%s",
             transfer->uploads, transfer->conflicts, transfer->issuePaths);
