@@ -714,6 +714,17 @@ StorageResult storage_open_local(PalmStorage *store, const Char *relative, FileR
     return missing(error) ? storageMissing : from_vfs(error);
 }
 
+Boolean storage_scanned_unchanged(PalmStorage *store, const Char *path, UInt32 size)
+{
+    FileRef file;
+    UInt32 actual, attributes;
+    if (storage_open_local(store, path, &file) != storageOk) return false;
+    Boolean matches = VFSFileGetAttributes(file, &attributes) == errNone &&
+        !(attributes & (vfsFileAttrDirectory | vfsFileAttrLink)) &&
+        VFSFileSize(file, &actual) == errNone && actual == size;
+    return VFSFileClose(file) == errNone && matches;
+}
+
 StorageResult storage_local_baseline(PalmStorage *store, const Char *path, UInt8 version[32],
                                      UInt8 digest[32], Boolean *found)
 {
@@ -1039,7 +1050,7 @@ static StorageResult prepare_temporary(PalmStorage *store)
 }
 
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean scannedUnchanged)
+                                 const UInt8 version[STORAGE_DIGEST_SIZE])
 {
     Char final[FULL_PATH_SIZE];
     CatalogRecord record;
@@ -1073,13 +1084,6 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     if (error != errNone) {
         storage_file_abort(store);
         return from_vfs(error);
-    }
-    /* A scan match can only take the no-write exit. Changed peer versions
-     * always get a fresh digest under the exclusive replacement handle. */
-    if (scannedUnchanged && size == store->remainingToCheck &&
-        digest_equal(version, record.version)) {
-        storage_file_abort(store);
-        return storageUnchanged;
     }
     MemMove(store->previousDigest, record.digest, sizeof(store->previousDigest));
     MemMove(store->previousVersion, record.version, sizeof(store->previousVersion));

@@ -185,7 +185,8 @@ paths, plus a count of any paths beyond the report’s capacity.
 settings while leaving the downloaded files on the card.
 On the **Sync** tab,
 the progress bar tracks the active folder's entries and the screen shows the current file and its
-transfer progress. The Palm's result covers the entire download. Desktop
+transfer progress. During a Palm-side scan, the screen shows the current path and
+the number of local files checked. The Palm's result covers the entire download. Desktop
 completion also depends on what the Palm can serve, so it may still show
 **Syncing** for skipped files and conflicts. The Palm streams long block lists
 from the SD index in bounded chunks. It verifies a requested block through an
@@ -346,9 +347,14 @@ Palm tick counts and host wall time to `results.csv`, with hashes of the inputs
 and emulator settings in `metadata.json`. For a paired Palm TX session with
 desktop Metadata Only compression, add `--device tx --compression metadata`.
 To profile **Send & Receive**, enable that mode on the Palm using a temporary
-empty share before saving the fixture. Add `--send-receive --workload many-files`
-for 512 files in eight directories, or `--send-receive --workload large-files`
-for eight 1 MiB files. Both workloads have 8 MiB of content. The runner verifies
+empty share before saving the fixture. Use `--send-receive` with one of these
+8 MiB workloads.
+
+- `--workload flat-files` puts 512 files in a single directory.
+- `--workload many-files` spreads the same 512 files across eight directories.
+- `--workload large-files` uses eight 1 MiB files.
+
+The runner verifies
 that the unchanged pass scans all expected files and downloads no blocks.
 The benchmark build isolates local work by suppressing outbound file
 announcements and block serving, so it does not measure upload performance.
@@ -383,7 +389,7 @@ measures the remaining hashing cost with the record buffer enabled.
 The [Palm TX file verification profile](docs/benchmarks/tx-file-verification)
 measures native hashing and larger SD reads with Metadata Only compression.
 The [Palm TX Send & Receive profile](docs/benchmarks/tx-send-receive) compares
-file scanning and index work on two equally sized folders with different file counts.
+file scanning and index work across file counts and directory layouts.
 
 ## License
 

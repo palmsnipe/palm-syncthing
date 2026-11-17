@@ -84,3 +84,41 @@ a scheduled scan on a retained connection, or Bluetooth LAP throughput.
 Scheduled scans can skip the already applied part of the peer index.
 Times come from a 100 Hz Palm clock; individual short operations can
 round down to zero. Substeps are included in their parent rows.
+
+## Reusing path and catalog checks
+
+The `flat-files` workload puts all 512 files in the destination directory.
+The `many-files` workload spreads the same 16 KiB files across eight
+directories. On an unchanged pass, the Palm scan checks the exact FAT path,
+hashes the file, and compares it with the catalog and the peer entry. The
+peer pass now reuses that result for the same index entry after reopening
+the regular file and confirming its size. A replacement goes through the
+full path and catalog checks and hashes the current file under an exclusive
+handle. The 4 KiB cache probes up to four slots per entry.
+
+For each layout, both builds ran three unchanged passes against stock
+Syncthing v2.1.7 on a CloudpilotEmu Palm TX at 300 MIPS, with a 64 MiB FAT16
+card and Metadata Only compression. Each pass started from a copy of the
+same session and card saved after a verified fresh sync for that layout. The
+baseline used the app source at `3df3a27` and the same compiler flags and
+linker layout as the optimized build. The same emulator-only PalmTLS library
+was installed for both. The runner verified all 512 files byte-for-byte after
+each pass and checked that both builds scanned 8 MiB and downloaded zero
+blocks.
+
+Median Palm seconds across the three unchanged passes.
+
+| Measurement | Flat before | Flat after | Eight directories before | Eight directories after |
+| --- | ---: | ---: | ---: | ---: |
+| Total sync | 64.66 s | 37.52 s | 37.86 s | 30.26 s |
+| File checking | 63.14 s | 35.78 s | 36.31 s | 28.66 s |
+| ↳ Scan Palm files | 20.18 s | 20.47 s | 16.42 s | 16.27 s |
+| ↳ Walk the peer index | 30.41 s | 5.59 s | 10.10 s | 4.50 s |
+| ↳ Prepare peer files | 26.89 s | 2.05 s | 6.32 s | 0.55 s |
+| Peer pass content reads | 59 | 0 | 58 | 0 |
+
+Each baseline CSV includes the fresh sync used to seed the card as run 0.
+[Flat baseline](flat-files-before-path-reuse.csv),
+[flat optimized](flat-files-after-path-reuse.csv),
+[eight-directory baseline](many-files-before-path-reuse.csv), and
+[eight-directory optimized](many-files-after-path-reuse.csv).

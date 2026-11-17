@@ -881,7 +881,9 @@ static void DrawDashboard(App *app)
         TextLine(FolderName(app, app->activeFolder), 87, 42, 68, stdFont);
 
     UInt16 percent = app->completed ? 100 : 0;
-    if (app->job && progress.hasTotal) {
+    if (progress.scanning) {
+        StrPrintF(text, "%lu Palm files scanned", progress.scannedFiles);
+    } else if (app->job && progress.hasTotal) {
         if (progress.total) {
             uint64_t units = (uint64_t)progress.checked * 100;
             if (progress.transferring && progress.fileSize)
@@ -897,9 +899,9 @@ static void DrawDashboard(App *app)
         StrCopy(text, app->job ? "Preparing sync" : "Ready to sync");
     }
     TextLine(text, 5, 58, 150, stdFont);
-    DrawBar(73, percent, app->job && !progress.hasTotal, now);
+    DrawBar(73, percent, app->job && (progress.scanning || !progress.hasTotal), now);
 
-    const Char *status = app->status;
+    const Char *status = progress.scanning ? "Scanning Palm files..." : app->status;
     const Char *newline = StrChr(status, '\n');
     FntSetFont(stdFont);
     WinDrawTruncChars(status, newline ? (Int16)(newline - status) : (Int16)StrLen(status),
@@ -918,7 +920,7 @@ static void DrawDashboard(App *app)
                     progress.fileBytes / 1024, (progress.fileSize + 1023) / 1024, filePercent);
             }
             TextLine(text, 5, 123, 150, stdFont);
-        } else {
+        } else if (!progress.scanning) {
             TextLine("Checking the SD copy", 5, 123, 150, stdFont);
         }
     } else {

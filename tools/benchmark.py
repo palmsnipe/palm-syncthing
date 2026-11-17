@@ -115,8 +115,9 @@ def make_share(share, workload="standard"):
     if workload == "standard":
         sizes = {"large.bin": 2 * 1024 * 1024}
         sizes.update({f"notes/item-{i:02d}.txt": 4096 for i in range(16)})
-    elif workload == "many-files":
-        sizes = {f"group-{i // 64:02d}/item-{i:04d}.bin": 16384 for i in range(512)}
+    elif workload in ("many-files", "flat-files"):
+        sizes = {(f"group-{i // 64:02d}/" if workload == "many-files" else "") +
+                 f"item-{i:04d}.bin": 16384 for i in range(512)}
     else:
         sizes = {f"item-{i:02d}.bin": 1024 * 1024 for i in range(8)}
     for i, (name, size) in enumerate(sizes.items()):
@@ -311,7 +312,7 @@ def main():
     parser.add_argument("--mips", type=int, default=300)
     parser.add_argument("--device", choices=("e2", "tx"), default="e2")
     parser.add_argument("--compression", choices=("never", "metadata"), default="never")
-    parser.add_argument("--workload", choices=("standard", "many-files", "large-files"),
+    parser.add_argument("--workload", choices=("standard", "many-files", "flat-files", "large-files"),
                         default="standard")
     parser.add_argument("--send-receive", action="store_true",
                         help="require a fixture already set to Send & Receive on the Palm")

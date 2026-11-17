@@ -32,6 +32,8 @@ SECTIONS
         *storage.o(.text.storage_path_valid .text.from_vfs)
         *libgcc.a:_umodsi3.o(.text)
         *job.o(.text .text.*)
+        /* The benchmark's index traversal needs PC16 reach to libgcc division. */
+        *manifest.o(.text.manifest_next)
         /* Keep storage calls to the hash helpers and each other within PC16 reach. */
         *storage.o(.text.catalog_read .text.recover .text.archive_find .text.read_journal)
         *storage.o(.text.rooted_path .text.catalog_path .text.archive_directory .text.copy_verified)

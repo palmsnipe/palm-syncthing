@@ -35,7 +35,7 @@ typedef struct {
     UInt32 iterators[LOCAL_SCAN_DEPTH];
     UInt8 lengths[LOCAL_SCAN_DEPTH];
     UInt16 depth;
-    UInt32 size, offset;
+    UInt32 size, offset, scannedFiles;
     uint64_t sequence;
     Boolean done, sendingLocal, replay, deletionsChecked;
     FileRef input;
@@ -73,7 +73,7 @@ typedef struct {
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     UInt32 downloadReadCalls;
     UInt32 scanTicks, scanReadTicks, scanHashTicks, scanStageTicks, scanCompareTicks;
-    UInt32 scanReads, scanBytes, scannedFiles;
+    UInt32 scanReads, scanBytes;
     UInt32 localOpenTicks, deleteTicks, replayTicks, applyTicks, fileBeginTicks;
     uint64_t bytes;
 #endif
@@ -960,11 +960,15 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
     return true;
 }
 
-/* A peer update appends a new entry with a different offset. A cache
- * collision can only cause the peer pass to read a file again. */
+/* A peer update appends a new entry with a different offset. Probe a few
+ * nearby slots so collisions rarely force another full check. */
 static UInt32 *ScannedSlot(LocalScan *scan, UInt32 offset)
 {
-    return &scan->scannedUnchanged[(offset * 2654435761UL) >> 22];
+    UInt16 slot = (offset * 2654435761UL) >> 22;
+    for (UInt16 i = 1; i < 4 && scan->scannedUnchanged[slot] &&
+            scan->scannedUnchanged[slot] != offset; ++i)
+        slot = (slot + 1) & (SCANNED_SLOTS - 1);
+    return &scan->scannedUnchanged[slot];
 }
 
 static Boolean NextFile(SyncJob *job)
@@ -1046,8 +1050,12 @@ static Boolean NextFile(SyncJob *job)
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
-        StorageResult result = storage_file_begin(&transfer->storage, file->name,
-            (UInt32)file->size, transfer->entry.version, scanned);
+        /* A scan match only authorizes the unchanged exit. Any replacement
+         * goes through storage_file_begin and hashes under an exclusive handle. */
+        StorageResult result = scanned &&
+            storage_scanned_unchanged(&transfer->storage, file->name, (UInt32)file->size) ?
+            storageUnchanged : storage_file_begin(&transfer->storage, file->name,
+                (UInt32)file->size, transfer->entry.version);
 #ifdef PALMSYNCTHING_BENCHMARK
         transfer->fileBeginTicks += TimGetTicks() - started;
 #endif
@@ -1141,7 +1149,7 @@ static Boolean FinishLocalFile(SyncJob *job)
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
     Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
-    if (scan->scannedUnchanged && matchesBaseline && hasRemote &&
+    if (scan->scannedUnchanged && matchesBaseline && hasRemote && remote.file.size == scan->size &&
         MemCmp(remote.version, baselineVersion, 32) == 0) {
         UInt32 offset = transfer->manifest.current;
         *ScannedSlot(scan, offset) = offset;
@@ -1259,9 +1267,9 @@ static Boolean ScanLocal(SyncJob *job)
                 started = TimGetTicks();
 #endif
                 Boolean result = FinishLocalFile(job);
+                ++scan->scannedFiles;
 #ifdef PALMSYNCTHING_BENCHMARK
                 transfer->scanCompareTicks += TimGetTicks() - started;
-                ++transfer->scannedFiles;
 #endif
                 if (scan->sequence == sequence) scan->manifest.end = end;
                 return result;
@@ -1344,11 +1352,12 @@ static Boolean ReplayLocal(SyncJob *job)
     case manifestCollision: return FolderFail(job, "Palm path has a case collision.", 0);
     case manifestFile: break;
     }
+    if (transfer->entry.file.invalid || transfer->entry.advertised == job->indexId)
+        return true;
     Boolean found;
     if (!manifest_find_checked(&transfer->manifest, transfer->entry.file.name, &peer, &found))
         return FolderFail(job, "Could not read the peer file index.", 0);
-    if (transfer->entry.file.invalid || transfer->entry.advertised == job->indexId ||
-        (found && Protocol(job, version_compare)(&transfer->entry.file, &peer.file) != BEP_VERSION_NEWER))
+    if (found && Protocol(job, version_compare)(&transfer->entry.file, &peer.file) != BEP_VERSION_NEWER)
         return true;
     if (!transfer->entry.file.deleted) {
         FileRef actual;
@@ -1913,8 +1922,13 @@ void sync_progress(const SyncJob *job, SyncProgress *progress)
     progress->checked = transfer->processed;
     progress->total = transfer->entries;
     progress->lastDownloaded = transfer->lastDownloaded;
-    if (!job->finish && !transfer->done && !transfer->error &&
-        (transfer->preparing || transfer->downloading)) {
+    if (job->finish || transfer->done || transfer->error) return;
+    const LocalScan *scan = &transfer->local;
+    if (job->scanLocal && scan->file && !scan->done) {
+        progress->scanning = true;
+        progress->scannedFiles = scan->scannedFiles;
+        if (scan->input) progress->file = scan->path;
+    } else if (transfer->preparing || transfer->downloading) {
         progress->file = transfer->entry.file.name;
         progress->transferring = transfer->downloading;
         progress->fileSize = (UInt32)transfer->entry.file.size;
@@ -2011,7 +2025,7 @@ static void SaveBenchmark(const SyncJob *job)
     StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
         transfer->scanTicks, transfer->scanReadTicks, transfer->scanHashTicks,
         transfer->scanStageTicks, transfer->scanCompareTicks, transfer->scanReads,
-        transfer->scanBytes, transfer->scannedFiles, transfer->localOpenTicks,
+        transfer->scanBytes, transfer->local.scannedFiles, transfer->localOpenTicks,
         transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
         transfer->fileBeginTicks, transfer->uploads);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];

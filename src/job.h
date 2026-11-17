@@ -53,9 +53,9 @@ typedef struct {
     const Char *peerName;
     const Char *file;
     const Char *lastDownloaded;
-    UInt32 checked, total;
+    UInt32 checked, total, scannedFiles;
     UInt32 fileBytes, fileSize;
-    Boolean authenticated, labelsChanged, hasTotal, transferring, completed, partial;
+    Boolean authenticated, labelsChanged, hasTotal, scanning, transferring, completed, partial;
 } SyncProgress;
 
 typedef struct {
