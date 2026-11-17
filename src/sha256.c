@@ -38,6 +38,21 @@ static void put_u32(uint8_t bytes[4], uint32_t value)
     bytes[3] = (uint8_t)value;
 }
 
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+typedef uint32_t __attribute__((may_alias)) LoadWord;
+
+static void load_words(uint32_t words[16], const uint8_t input[64])
+{
+    /* ARMv4 word loads need four-byte alignment. Shared buffers may be unaligned. */
+    if ((uintptr_t)input & 3) {
+        for (unsigned i = 0; i < 16; ++i) words[i] = get_u32(input + i * 4);
+    } else {
+        const LoadWord *source = (const void *)input;
+        for (unsigned i = 0; i < 16; ++i) words[i] = __builtin_bswap32(source[i]);
+    }
+}
+#endif
+
 #if defined(PALMSYNCTHING_SHA256_ARMLET) || defined(PALMSYNCTHING_SHA256_TEST_UNROLLED)
 /* Each caller supplies a constant slot, so the ring offsets fold away. */
 static inline __attribute__((always_inline)) uint32_t next_word(uint32_t words[16],
@@ -81,7 +96,11 @@ static void transform(uint32_t state[8], const uint8_t input[64])
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
     const uint32_t *k = roundConstants;
 
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+    load_words(words, input);
+#else
     for (unsigned i = 0; i < 16; ++i) words[i] = get_u32(input + i * 4);
+#endif
 #define LOAD_WORD(i) words[i]
 #define EXPAND_WORD(i) next_word(words, i)
     ROUND8(LOAD_WORD, 0);
@@ -107,7 +126,7 @@ static void transform(uint32_t state[8], const uint8_t input[64])
  * their sums once, then apply the same rounds to each independent state. */
 static void prepare_rounds(uint32_t rounds[64], const uint8_t input[64])
 {
-    for (unsigned i = 0; i < 16; ++i) rounds[i] = get_u32(input + i * 4);
+    load_words(rounds, input);
     for (unsigned i = 16; i < 64; ++i) {
         uint32_t x = rounds[i - 15], y = rounds[i - 2];
         uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
@@ -211,7 +230,15 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
     if (blocks & SHA256_ARMLET_DIGEST) {
         Sha256 hash;
         sha256_init(&hash);
-        sha256_update(&hash, input, blocks & ~SHA256_ARMLET_DIGEST);
+        uint32_t length = blocks & ~SHA256_ARMLET_DIGEST;
+        /* Compress full blocks in place and buffer only the tail for padding. */
+        hash.byteCountLow = length & ~63U;
+        while (length >= 64) {
+            transform(hash.state, input);
+            input += 64;
+            length -= 64;
+        }
+        sha256_update(&hash, input, length);
         sha256_final(&hash, (uint8_t *)(uintptr_t)get_u32(request + 8));
         return 1;
     }

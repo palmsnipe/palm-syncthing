@@ -215,19 +215,22 @@ static UInt16 exercise(void)
     Sha256 portable, block;
     CatalogBaseline installed;
     Boolean found;
+    data[0] = 'Z';
     for (UInt16 i = 0; i < sizeof(data) - 2; ++i) large[i] = 'a' + i % 26;
     large[sizeof(data) - 2] = '\0';
     const UInt16 lengths[] = {0, 55, 56, 63, 64, 257};
     PalmSha256 portableOnly = {0};
     CHECK(store->nativeHash.entry, 83);
-    for (UInt16 i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
-        sha256_init(&portable);
-        sha256_update(&portable, large, lengths[i]);
-        sha256_final(&portable, expected);
-        palm_sha256_digest(&store->nativeHash, large, lengths[i], actualBlock);
-        CHECK(digest_equal(actualBlock, expected), 84);
-        palm_sha256_digest(&portableOnly, large, lengths[i], actualBlock);
-        CHECK(digest_equal(actualBlock, expected), 85);
+    for (UInt16 skew = 0; skew < 4; ++skew) {
+        for (UInt16 i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+            sha256_init(&portable);
+            sha256_update(&portable, data + skew, lengths[i]);
+            sha256_final(&portable, expected);
+            palm_sha256_digest(&store->nativeHash, data + skew, lengths[i], actualBlock);
+            CHECK(digest_equal(actualBlock, expected), 84);
+            palm_sha256_digest(&portableOnly, data + skew, lengths[i], actualBlock);
+            CHECK(digest_equal(actualBlock, expected), 85);
+        }
     }
     MemSet(version, sizeof(version), 15);
     CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);

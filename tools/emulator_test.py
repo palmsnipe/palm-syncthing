@@ -290,9 +290,11 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     card = work / "send-receive.img"
     emulator.require(f"save-sd {cli_path(card)}", "wrote SD image to")
     payload = random.Random(31).randbytes(300000)
+    fragmented = payload[:24577]
     with mount_card(card, work / "mount"):
         local = work / "mount" / destination
         (local / "from-palm.bin").write_bytes(payload)
+        (local / "fragmented.bin").write_bytes(fragmented)
         (local / "same.txt").write_bytes(b"edited on Palm\n")
         (local / "empty.txt").write_bytes(b"")
         for sidecar in local.glob("._*"):
@@ -319,14 +321,17 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     tap(emulator, 31, 149)
     def uploaded():
         file = shares[folder] / "from-palm.bin"
+        partial = shares[folder] / "fragmented.bin"
         empty = shares[folder] / "empty.txt"
         return (file.is_file() and file.read_bytes() == payload and
+                partial.is_file() and partial.read_bytes() == fragmented and
                 empty.is_file() and empty.stat().st_size == 0 and
                 (shares[folder] / "same.txt").read_bytes() == b"edited on Palm\n")
     until(uploaded, args.timeout, "Stock Syncthing did not receive the new and edited Palm files")
     if (shares[folder] / "._same.txt").exists():
         raise RuntimeError("The Palm published a Finder sidecar")
     files["from-palm.bin"] = payload
+    files["fragmented.bin"] = fragmented
     files["same.txt"] = b"edited on Palm\n"
     files["empty.txt"] = b""
     screenshot(emulator, args.output, "send-receive-complete")

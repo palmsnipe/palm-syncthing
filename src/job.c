@@ -1130,17 +1130,16 @@ static int64_t PalmUnixTime(void)
     return seconds > 0 ? seconds : 1;
 }
 
-static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock)
+static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 digest[32])
 {
     FolderTransfer *transfer = &job->transfer;
     LocalScan *scan = &transfer->local;
     ManifestEntry local, remote;
     Boolean hasLocal, hasRemote, hasBaseline;
-    UInt8 digest[32], baselineDigest[32], baselineVersion[32], blockVersion[32];
+    UInt8 baselineDigest[32], baselineVersion[32], blockVersion[32];
     const SyncFolder *folder = &job->folders[job->active];
     VFSFileClose(scan->input);
     scan->input = vfsInvalidFileRef;
-    sha256_final(&scan->content, digest);
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 indexStarted = TimGetTicks();
 #endif
@@ -1164,7 +1163,7 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock)
     Sha256 blocks;
     if (singleBlock) {
         sha256_init(&blocks);
-        sha256_update(&blocks, digest, sizeof(digest));
+        sha256_update(&blocks, digest, STORAGE_DIGEST_SIZE);
     } else {
         blocks = scan->manifest.version;
     }
@@ -1240,6 +1239,8 @@ static Boolean ScanLocal(SyncJob *job)
     PalmStorage *storage = &transfer->storage;
     if (scan->input) {
         Boolean singleBlock = scan->size <= BEP_BLOCK_MIN;
+        Boolean digestReady = false;
+        UInt8 digest[STORAGE_DIGEST_SIZE];
         EnsureRecordBuffer(job);
         UInt8 *buffer = job->recordRx ? job->recordRx : job->rx;
         UInt16 capacity = job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx);
@@ -1259,7 +1260,9 @@ static Boolean ScanLocal(SyncJob *job)
             ++transfer->scanReads;
             transfer->scanBytes += size;
 #endif
-            if (singleBlock) palm_sha256_update(&storage->nativeHash, &scan->content, buffer, size);
+            digestReady = singleBlock && size == scan->size;
+            if (digestReady) palm_sha256_digest(&storage->nativeHash, buffer, size, digest);
+            else if (singleBlock) palm_sha256_update(&storage->nativeHash, &scan->content, buffer, size);
             else palm_sha256_update_pair(&storage->nativeHash, &scan->hash, &scan->content, buffer, size);
 #ifdef PALMSYNCTHING_BENCHMARK
             transfer->scanHashTicks += TimGetTicks() - readDone;
@@ -1285,10 +1288,19 @@ static Boolean ScanLocal(SyncJob *job)
         if (scan->offset == scan->size) {
             UInt32 end = singleBlock ? scan->manifest.end : scan->manifest.begin;
             uint64_t sequence = scan->sequence;
+            if (!digestReady) {
+#ifdef PALMSYNCTHING_BENCHMARK
+                UInt32 started = TimGetTicks();
+#endif
+                sha256_final(&scan->content, digest);
+#ifdef PALMSYNCTHING_BENCHMARK
+                transfer->scanHashTicks += TimGetTicks() - started;
+#endif
+            }
 #ifdef PALMSYNCTHING_BENCHMARK
             UInt32 started = TimGetTicks();
 #endif
-            Boolean result = FinishLocalFile(job, singleBlock);
+            Boolean result = FinishLocalFile(job, singleBlock, digest);
             ++scan->scannedFiles;
 #ifdef PALMSYNCTHING_BENCHMARK
             transfer->scanCompareTicks += TimGetTicks() - started;

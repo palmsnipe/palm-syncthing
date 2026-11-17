@@ -216,3 +216,37 @@ Times are median Palm seconds across three runs per build. The
 file comparison. The baseline CSV contains the fresh seed sync as run 0.
 [Baseline CSV](flat-files-before-index-cache.csv) and
 [optimized CSV](flat-files-after-index-cache.csv).
+
+## File hashing
+
+An instrumented baseline pass spent 3.42 seconds updating file digests,
+2.55 seconds looking up catalog records, 1.97 seconds looking up indexes,
+and 1.93 seconds reading file contents. Digest finalization was included in
+the comparison stage in that profile.
+
+The SHA-256 ARM resource now uses word loads for aligned input and byte
+loads for other addresses. Files that fit in one read can compute and
+finalize the digest in one ARM call. That call compresses complete blocks
+directly from the read buffer. Larger files continue to hash streamed
+reads, and the portable SHA-256 path handles a missing ARM resource.
+The updated SHA-256 resource is built with `-O3` and occupies 12,276 bytes,
+up from 6,864 bytes.
+
+The comparison used the same 512 files in one directory, 300 MIPS Palm TX
+emulator, FAT16 image, and stock Syncthing peer. Each build ran three
+unchanged passes from copies of the same populated card and session. The
+baseline used `feb31c5` with digest finalization included in the hash
+counter for both builds. All runs verified every file byte-for-byte and
+downloaded zero blocks.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| File hashing during the local scan | 4.48 s | 3.66 s |
+| Local scan | 11.89 s | 11.20 s |
+| Full unchanged sync | 25.26 s | 24.72 s |
+
+Times are median Palm seconds across three runs per build. Local scans
+ranged from 11.38 to 12.35 seconds before and from 11.09 to 11.21 seconds
+after. Total sync ranges overlapped. The baseline CSV contains the fresh
+seed sync as run 0. [Baseline CSV](flat-files-before-file-hashing.csv)
+and [optimized CSV](flat-files-after-file-hashing.csv).
