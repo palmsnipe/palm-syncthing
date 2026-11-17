@@ -97,7 +97,7 @@ struct SyncJob {
     Boolean stop, finish, configured, presence, keepOpen;
     Boolean waitingForTls;
     UInt16 offerCount;
-    Char offers[SYNC_MAX_OFFERS][SYNC_FOLDER_MAX + 1];
+    SyncFolderOffer *offers;
     const SyncFolder *folders;
     UInt16 count, active;
     RemoteFolder remote[SYNC_MAX_FOLDERS];
@@ -510,14 +510,16 @@ static Boolean RequestBlock(SyncJob *job)
 
 static int ReceiveFolder(SyncJob *job, const BepSharedFolder *shared)
 {
-    if (job->presence && !job->configured && FolderOffered(&shared->folder) &&
+    if (job->offers && !job->configured && FolderOffered(&shared->folder) &&
         StrLen(shared->id) <= SYNC_FOLDER_MAX && job->offerCount < SYNC_MAX_OFFERS) {
         UInt16 position = job->offerCount;
-        while (position && StrCompare(job->offers[position - 1], shared->id) > 0) --position;
-        if (!position || StrCompare(job->offers[position - 1], shared->id) != 0) {
-            MemMove(job->offers[position + 1], job->offers[position],
-                (job->offerCount - position) * sizeof(job->offers[0]));
-            StrCopy(job->offers[position], shared->id);
+        while (position && StrCompare(job->offers[position - 1].id, shared->id) > 0) --position;
+        if (!position || StrCompare(job->offers[position - 1].id, shared->id) != 0) {
+            if (position < job->offerCount)
+                MemMove(job->offers + position + 1, job->offers + position,
+                    (job->offerCount - position) * sizeof(job->offers[0]));
+            StrCopy(job->offers[position].id, shared->id);
+            StrCopy(job->offers[position].label, shared->label);
             ++job->offerCount;
         }
     }
@@ -1629,6 +1631,14 @@ SyncJob *sync_presence_start(const SyncSettings *settings, const SyncIdentity *i
     return Start(settings, identity, NULL, 0, error);
 }
 
+SyncJob *sync_browse_start(const SyncSettings *settings, const SyncIdentity *identity,
+                           SyncFolderOffer *offers, const Char **error)
+{
+    SyncJob *job = sync_presence_start(settings, identity, error);
+    if (job) job->offers = offers;
+    return job;
+}
+
 static Boolean Connect(SyncJob *job)
 {
     Err error = errNone;
@@ -1863,9 +1873,8 @@ Boolean sync_peer_connected(const SyncJob *job)
     return job->configured && !job->finish;
 }
 
-UInt16 sync_offered_folders(const SyncJob *job, Char ids[][SYNC_FOLDER_MAX + 1])
+UInt16 sync_offer_count(const SyncJob *job)
 {
-    MemMove(ids, job->offers, job->offerCount * sizeof(job->offers[0]));
     return job->offerCount;
 }
 

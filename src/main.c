@@ -93,7 +93,7 @@ typedef struct {
     Char presenceError[152];
     SyncJob *offersJob;
     SyncSettings offersSettings;
-    Char offers[SYNC_MAX_OFFERS][SYNC_FOLDER_MAX + 1];
+    SyncFolderOffer offers[SYNC_MAX_OFFERS];
     Char *offerChoices[SYNC_MAX_OFFERS];
     Char offeredFolder[SYNC_FOLDER_MAX + 1];
     Boolean autoSync, autoSyncPaused, autoSyncWait;
@@ -2077,7 +2077,7 @@ static void StepOffers(App *app)
     if (!app->offersJob) return;
     Boolean running = sync_step(app->offersJob);
     if (running && !sync_peer_connected(app->offersJob)) return;
-    UInt16 count = running ? sync_offered_folders(app->offersJob, app->offers) : 0;
+    UInt16 count = running ? sync_offer_count(app->offersJob) : 0;
     Char status[152];
     if (!running) sync_status(app->offersJob, status);
     sync_free(app->offersJob);
@@ -2087,7 +2087,10 @@ static void StepOffers(App *app)
         TextLine(running ? "No supported folders offered." : status, 5, 39, 150, stdFont);
         return;
     }
-    for (UInt16 i = 0; i < count; ++i) app->offerChoices[i] = app->offers[i];
+    for (UInt16 i = 0; i < count; ++i) {
+        SyncFolderOffer *offer = &app->offers[i];
+        app->offerChoices[i] = offer->label[0] ? offer->label : offer->id;
+    }
     LstSetListChoices(Object(OffersList), app->offerChoices, count);
     ShowObject(FrmGetActiveForm(), OffersList, true);
 }
@@ -2100,14 +2103,15 @@ static Boolean OffersEvent(App *app, EventPtr event)
         ClosePresence(app);
         const Char *error = LoadPeer(app, app->chosenPeer, &app->offersSettings);
         if (!error)
-            app->offersJob = sync_presence_start(&app->offersSettings, &app->identity, &error);
+            app->offersJob = sync_browse_start(&app->offersSettings, &app->identity,
+                                              app->offers, &error);
         TextLine(error ? error : "Looking for shared folders...", 5, 39, 150, stdFont);
         return true;
     }
     case lstSelectEvent:
         if (event->data.lstSelect.listID != OffersList || event->data.lstSelect.selection < 0)
             return false;
-        StrCopy(app->offeredFolder, app->offers[event->data.lstSelect.selection]);
+        StrCopy(app->offeredFolder, app->offers[event->data.lstSelect.selection].id);
         break;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID != OffersBackButton) return false;

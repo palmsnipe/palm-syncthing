@@ -16,7 +16,7 @@ enum { LZ4_NONE, LZ4_TOKEN, LZ4_LITERAL_EXT, LZ4_LITERALS,
 enum { S_HELLO, S_HEADER, S_CLUSTER, S_FOLDER, S_DEVICE, S_INDEX,
        S_FILE, S_BLOCK, S_RESPONSE, S_REQUEST, S_PING, S_CLOSE, S_PROGRESS };
 enum { KEY, VALUE, LENGTH, BYTES };
-enum { SKIP, HELLO_NAME, FOLDER_ID, DEVICE_ID, INDEX_FOLDER, FILE_NAME, BLOCK_HASH,
+enum { SKIP, HELLO_NAME, FOLDER_ID, FOLDER_LABEL, DEVICE_ID, INDEX_FOLDER, FILE_NAME, BLOCK_HASH,
        RESPONSE_DATA, CLOSE_REASON, REQUEST_FOLDER, REQUEST_NAME, REQUEST_HASH, FILE_VERSION };
 
 static BepStatus fail(BepParser *p, BepStatus status)
@@ -382,7 +382,10 @@ static BepStatus read_length(BepParser *p, uint64_t value)
             kind = string_kind(p->message.cluster.shared.id,
                                &p->message.cluster.folder_valid, length,
                                BEP_FOLDER_MAX, FOLDER_ID);
-        else if (p->field == 16) {
+        else if (p->field == 2) {
+            p->message.cluster.shared.label[0] = '\0';
+            kind = FOLDER_LABEL;
+        } else if (p->field == 16) {
             p->message.cluster.device_id_valid = 0;
             p->message.cluster.device_encrypted = 0;
             p->message.cluster.device_index_id = 0;
@@ -575,6 +578,18 @@ static void copy_string(char *output, uint8_t *valid, uint32_t offset,
     output[offset + length] = '\0';
 }
 
+static void copy_display_text(char *output, uint32_t offset, const uint8_t *input,
+                              uint16_t length, uint16_t maximum)
+{
+    if (offset >= maximum) return;
+    if (length > maximum - offset) length = maximum - offset;
+    for (uint16_t i = 0; i < length; ++i) {
+        uint8_t ch = input[i];
+        output[offset + i] = ch >= 32 && ch <= 126 ? (char)ch : '?';
+    }
+    output[offset + length] = '\0';
+}
+
 static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
 {
     uint32_t offset = p->bytes_used;
@@ -584,15 +599,15 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
         p->step = KEY;
     switch (p->bytes_kind) {
     case HELLO_NAME:
-        for (uint16_t i = 0; i < length; ++i) {
-            uint8_t ch = input[i];
-            p->message.hello.name[offset + i] = ch >= 32 && ch <= 126 ? (char)ch : '?';
-        }
-        p->message.hello.name[offset + length] = '\0';
+        copy_display_text(p->message.hello.name, offset, input, length, BEP_DEVICE_NAME_MAX);
         break;
     case FOLDER_ID:
         copy_string(p->message.cluster.shared.id, &p->message.cluster.folder_valid,
                     offset, input, length);
+        break;
+    case FOLDER_LABEL:
+        copy_display_text(p->message.cluster.shared.label, offset, input, length,
+                          BEP_FOLDER_LABEL_MAX);
         break;
     case DEVICE_ID:
         memcpy(p->message.cluster.device_id + offset, input, length);

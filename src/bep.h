@@ -5,6 +5,7 @@
 
 #define BEP_PATH_MAX 191
 #define BEP_FOLDER_MAX 127
+#define BEP_FOLDER_LABEL_MAX 63
 #define BEP_CLOSE_MAX 127
 #define BEP_DEVICE_NAME_MAX 63
 #define BEP_ID_SIZE 32
@@ -61,6 +62,7 @@ typedef struct {
 
 typedef struct {
     char id[BEP_FOLDER_MAX + 1];
+    char label[BEP_FOLDER_LABEL_MAX + 1];
     BepClusterFolder folder;
 } BepSharedFolder;
 

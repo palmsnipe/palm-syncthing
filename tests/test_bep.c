@@ -144,6 +144,22 @@ static void test_cluster(void)
     assert(e.clusters == 3 && e.shared_count == 3);
     assert(strcmp(e.shared[1].id, "share") == 0);
     assert(strcmp(e.shared[2].id, "other") == 0);
+
+    /* A label longer than the display buffer must not change the folder ID. */
+    hello(&p, &e, 2);
+    const uint8_t label_length = BEP_FOLDER_LABEL_MAX + 1;
+    const uint8_t labeled[] = {0, 0, 0, 0, 0, 7 + label_length,
+                              0x0a, 5 + label_length, 0x12, label_length};
+    memcpy(wire, labeled, sizeof(labeled));
+    memset(wire + sizeof(labeled), 'X', label_length);
+    memcpy(wire + sizeof(labeled), "Books", 5);
+    wire[sizeof(labeled) + 5] = '\n';
+    memcpy(wire + sizeof(labeled) + label_length, "\x0a\x01" "a", 3);
+    one_byte_at_a_time(&p, wire, sizeof(labeled) + label_length + 3);
+    assert(e.clusters == 1 && e.shared_count == 1);
+    assert(strcmp(e.shared[0].id, "a") == 0);
+    assert(strncmp(e.shared[0].label, "Books?", 6) == 0);
+    assert(strlen(e.shared[0].label) == BEP_FOLDER_LABEL_MAX);
 }
 
 static void test_frames(void)
