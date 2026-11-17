@@ -250,3 +250,41 @@ ranged from 11.38 to 12.35 seconds before and from 11.09 to 11.21 seconds
 after. Total sync ranges overlapped. The baseline CSV contains the fresh
 seed sync as run 0. [Baseline CSV](flat-files-before-file-hashing.csv)
 and [optimized CSV](flat-files-after-file-hashing.csv).
+
+## Catalog bucket reads
+
+A separate instrumented pair measured catalog lookups during the local
+scan. Opening the buckets accounted for about 90% of the baseline
+catalog time and remained the largest cost. This pair did not show
+a catalog speedup.
+
+| Catalog profile, one pass per build | Before | After |
+| --- | ---: | ---: |
+| Open bucket files | 2.42 s | 2.38 s |
+| Read bucket contents and query size when needed | 0.10 s | 0.14 s |
+| Hash records for checksum validation | 0.05 s | 0.11 s |
+| Entire catalog lookup | 2.66 s | 2.76 s |
+
+Catalog lookups use the read's end-of-file result in place of a separate
+size query. When the scan cache is available, a read can fill a buffer of
+up to eight rows. Every complete row still passes checksum and path
+validation before the bucket enters the cache. An incomplete append at
+EOF is ignored. The 48 KiB cache reserves an additional 1,152 bytes for
+the larger read buffer.
+
+The baseline was `1c5bac9`. Both builds ran three unchanged passes on the
+300 MIPS Palm TX emulator, with the same 512 files in one directory
+(8 MiB) and copies of the same seeded FAT16 card and session. All six
+passes verified every file byte-for-byte and transferred zero blocks.
+
+| Median time | Before | After |
+| --- | ---: | ---: |
+| Local scan | 10.95 s | 10.65 s |
+| Compare local files with indexes and catalog | 4.99 s | 4.86 s |
+| Full unchanged sync | 24.26 s | 23.71 s |
+
+Local scans ranged from 10.90 to 11.12 seconds before and from 10.56 to
+11.05 seconds after. Full sync ranges also overlapped. The baseline CSV
+contains the fresh seed sync as run 0.
+[Baseline CSV](flat-files-before-catalog-streaming.csv) and
+[optimized CSV](flat-files-after-catalog-streaming.csv).

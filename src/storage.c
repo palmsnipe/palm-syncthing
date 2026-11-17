@@ -53,7 +53,7 @@ typedef struct {
 
 typedef struct StorageScanCache {
     UInt16 used, heads[256];
-    CatalogRow batch[4];
+    CatalogRow batch[8];
     UInt8 records[];
 } StorageScanCache;
 
@@ -483,7 +483,6 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     Char bucket[INTERNAL_PATH_SIZE];
     UInt8 computedHash[STORAGE_DIGEST_SIZE];
     FileRef file = vfsInvalidFileRef;
-    UInt32 size = 0;
     CatalogRow single;
     Err error;
     const UInt8 number = catalog_bucket(path);
@@ -513,16 +512,29 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
         return errNone;
     }
     if (error != errNone) return error;
-    error = VFSFileSize(file, &size);
     CatalogRow *row = NULL;
     UInt16 pending = 0;
-    while (error == errNone && size >= sizeof(single)) {
+    Boolean eof = false;
+    const UInt16 capacity = cache ? sizeof(cache->batch) : sizeof(single);
+    while (error == errNone) {
         if (!pending) {
+            if (eof) break;
             row = cache ? cache->batch : &single;
-            pending = cache ? (size >= sizeof(cache->batch) ?
-                sizeof(cache->batch) / sizeof(single) : size / sizeof(single)) : 1;
-            error = read_exact(file, row, pending * sizeof(single));
-            if (error != errNone) break;
+            UInt32 received = 0;
+            do {
+                UInt32 count = 0;
+                error = VFSFileRead(file, capacity - received, (UInt8 *)row + received, &count);
+                if (error == errNone && !count) {
+                    error = VFSFileEOF(file);
+                    if (error == errNone) error = vfsErrBadData;
+                }
+                received += count;
+            } while (error == errNone && received < capacity);
+            if (error != errNone && error != vfsErrFileEOF) break;
+            eof = error == vfsErrFileEOF;
+            error = errNone;
+            pending = received / sizeof(single);
+            if (!pending) break;
         }
         palm_sha256_digest(&store->nativeHash, &row->item, sizeof(row->item), computedHash);
         if (!digest_equal(row->hash, computedHash) || row->item.path[STORAGE_PATH_MAX] != 0 ||
@@ -549,7 +561,6 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
         }
         ++row;
         --pending;
-        size -= sizeof(single);
     }
     error = finish_handle(file, error);
     if (cache) {

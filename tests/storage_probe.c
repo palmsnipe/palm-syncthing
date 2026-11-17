@@ -302,7 +302,7 @@ static UInt16 exercise(void)
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && !found, 76);
     CHECK(storage_track_local(store, neighbor, version, expected) == storageOk &&
           storage_track_local(store, cached, version, expected) == storageOk, 77);
-    for (UInt16 i = 0; i < 4; ++i)
+    for (UInt16 i = 0; i < 6; ++i)
         CHECK(storage_track_local(store, cached, version, expected) == storageOk, 86);
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 78);
@@ -316,6 +316,31 @@ static UInt16 exercise(void)
     store->scanCache->used = STORAGE_SCAN_CACHE_SIZE - sizeof(*store->scanCache);
     CHECK(catalog_read(store, "checked.txt", &installed, &found) == errNone && found &&
           !store->scanCache->heads[catalog_bucket("checked.txt")], 82);
+
+    /* Keep complete records before a torn append, then reject a full bad row. */
+    Char bucket[INTERNAL_PATH_SIZE];
+    catalog_path(store, bucket, catalog_bucket(cached));
+    UInt32 end = 9 * sizeof(CatalogRow), position;
+    CatalogRow bad;
+    CHECK(VFSFileOpen(cards[0], bucket, vfsModeReadWrite, &fd) == errNone &&
+          read_exact(fd, &bad, sizeof(bad)) == errNone, 100);
+    bad.hash[0] ^= 1;
+    Err seek = VFSFileSeek(fd, vfsOriginBeginning, end);
+    CHECK((seek == errNone || seek == vfsErrFileEOF) &&
+          VFSFileTell(fd, &position) == errNone && position == end, 101);
+    CHECK(finish_handle(fd, write_exact(fd, &bad, sizeof(bad) - 1)) == errNone, 102);
+    storage_cache_catalog(store, false);
+    CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
+          installed.version[0] == 17, 103);
+    storage_cache_catalog(store, true);
+    CHECK(store->scanCache && catalog_read(store, cached, &installed, &found) == errNone &&
+          found && installed.version[0] == 17, 104);
+    CHECK(VFSFileOpen(cards[0], bucket, vfsModeWrite, &fd) == errNone &&
+          VFSFileSeek(fd, vfsOriginBeginning, end) == errNone, 105);
+    CHECK(finish_handle(fd, write_exact(fd, &bad, sizeof(bad))) == errNone, 106);
+    storage_cache_catalog(store, true);
+    CHECK(store->scanCache && catalog_read(store, cached, &installed, &found) == vfsErrBadData &&
+          !store->scanCache->used && !store->scanCache->heads[catalog_bucket(cached)], 107);
 
     scope[0] = 42;
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &second) == storageConflict, 25);
