@@ -1,6 +1,7 @@
 /* Palm OS integration probe. Run only with a disposable SD image. */
 #include <PalmOS.h>
 #include <VFSMgr.h>
+#include "../src/manifest.h"
 
 /* Inject a failure at the VFS boundary that would otherwise need a device
  * reset during the tiny interval between two rename traps. */
@@ -58,6 +59,64 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
            MemCmp(data, expected, length) == 0;
 }
 
+#define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
+
+static UInt16 check_index_cache(PalmStorage *store)
+{
+    UInt16 error = 0;
+    FileRef file = vfsInvalidFileRef;
+    ManifestLink *links = MemPtrNew(MANIFEST_CACHE_SLOTS * sizeof(*links));
+    Manifest index;
+    ManifestEntry entry;
+    BepFile item = {.name_valid = 1, .type = BEP_DIRECTORY, .sequence = 1};
+    uint64_t sequence;
+    UInt32 entries;
+    Boolean found;
+
+    CHECK(links, 87);
+    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    CHECK(storage_local_index(store, &file) == storageOk &&
+          manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links), 88);
+    StrCopy(item.name, "notes");
+    CHECK(manifest_begin_file(&index) && manifest_end_file(&index, &item) &&
+          manifest_checkpoint(&index, 1, item.sequence), 89);
+    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
+          entries == 1 && sequence == 1, 90);
+    UInt16 warmed = 0;
+    for (UInt16 i = 0; i < MANIFEST_CACHE_SLOTS; ++i)
+        warmed += links[i].offset != 0;
+    CHECK(warmed == 1 && manifest_find_checked(&index, "notes", &entry, &found) && found, 99);
+
+    StrCopy(item.name, "NOTES");
+    ++item.sequence;
+    CHECK(manifest_begin_file(&index) && manifest_end_file(&index, &item) &&
+          manifest_checkpoint(&index, 1, item.sequence), 91);
+    CHECK(!manifest_find_checked(&index, "notes", &entry, &found), 92);
+    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
+          entries == 2 && !manifest_find_checked(&index, "notes", &entry, &found), 93);
+
+    CHECK(manifest_next(&index, &entry) == manifestCollision, 94);
+    UInt32 offset = index.next + offsetof(ManifestEntry, checksum);
+    UInt16 checksum;
+    CHECK(VFSFileSeek(file, vfsOriginBeginning, offset) == errNone &&
+          read_exact(file, &checksum, sizeof(checksum)) == errNone, 96);
+    checksum ^= 1;
+    CHECK(VFSFileSeek(file, vfsOriginBeginning, offset) == errNone &&
+          write_exact(file, &checksum, sizeof(checksum)) == errNone, 97);
+    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
+          !entries && !sequence, 98);
+    for (UInt16 i = 0; i < MANIFEST_CACHE_SLOTS; ++i)
+        CHECK(!links[i].offset, 95);
+
+done:
+    if (file) VFSFileClose(file);
+    if (links) MemPtrFree(links);
+    return error;
+}
+
 static UInt16 exercise(void)
 {
     static const Char file[] = "Mixed Parent/Long File Name.txt";
@@ -79,11 +138,12 @@ static UInt16 exercise(void)
     storage_init(store);
     MemSet(scope, sizeof(scope), 29);
 
-#define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
     count = storage_list_cards(cards, 2);
     CHECK(count == 1, 3);
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &binding) == storageOk, 4);
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 5);
+    error = check_index_cache(store);
+    if (error) goto done;
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&
         (processor & sysFtrNumProcessorMask) == sysFtrNumProcessorXscale)

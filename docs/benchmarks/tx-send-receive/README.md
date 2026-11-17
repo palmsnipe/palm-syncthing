@@ -185,3 +185,34 @@ Times are medians. Local scan runs ranged from 14.90 to 15.09 seconds before
 and from 14.33 to 15.06 seconds after. The baseline CSV contains the
 fresh seed sync as run 0. [Baseline CSV](flat-files-before-catalog-batch.csv)
 and [optimized CSV](flat-files-after-catalog-batch.csv).
+
+## Index lookups
+
+The Palm and peer indexes now seed the existing 24 KiB link cache as they
+validate saved records. Each cache lookup probes up to four slots. A cache
+miss reads the index on the card, and a matching hash still requires the
+record checksum and exact path checks. The cache is optional. Early allocation
+reserves space for compressed peer indexes and scan buffers, with a later
+allocation attempt once the peer index has arrived.
+
+The benchmark repeated the flat 512-file, 8 MiB workload on the 300 MIPS Palm
+TX emulator against stock Syncthing. Both builds started each unchanged pass
+from copies of the same populated FAT16 card and session. The baseline used
+`647e835` with the same benchmark instrumentation, compiler flags, and
+linker layout. All six unchanged passes verified every file byte-for-byte
+and downloaded zero blocks.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Index lookups during the local scan | 3.50 s | 2.13 s |
+| Local scan | 14.59 s | 11.78 s |
+| Check Palm deletions | 4.33 s | 3.60 s |
+| Replay the Palm index | 2.12 s | 1.45 s |
+| Walk the peer index | 5.65 s | 4.33 s |
+| Total unchanged sync | 31.38 s | 25.43 s |
+
+Times are median Palm seconds across three runs per build. The
+`scan_index_ticks` counter measures the two index lookups during each local
+file comparison. The baseline CSV contains the fresh seed sync as run 0.
+[Baseline CSV](flat-files-before-index-cache.csv) and
+[optimized CSV](flat-files-after-index-cache.csv).

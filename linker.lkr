@@ -37,7 +37,7 @@ SECTIONS
         *storage.o(.text.write_journal .text.hash_handle)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         /* Keep index lookups within PC16 reach of libc and libgcc. */
-        *manifest.o(.text.manifest_next .text.manifest_open .text.ReadLink .text.PathHash .text.manifest_end_file .text.manifest_find_checked)
+        *manifest.o(.text.manifest_next .text.manifest_open .text.ReadLink .text.LinkSlot* .text.PathHash .text.manifest_end_file .text.manifest_find_checked .text.manifest_begin_file .text.manifest_add_block)
         /* Keep storage calls to the hash helpers and each other within PC16 reach. */
         *storage.o(.text.catalog_read .text.catalog_append .text.recover .text.archive_find .text.read_journal)
         *storage.o(.text.rooted_path .text.catalog_path .text.catalog_bucket .text.archive_directory .text.copy_verified)

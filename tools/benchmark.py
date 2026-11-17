@@ -35,6 +35,7 @@ SCAN_FIELDS = ("scan_ticks", "scan_read_ticks", "scan_hash_ticks", "scan_stage_t
                "scan_compare_ticks", "scan_reads", "scan_bytes", "scanned_files",
                "local_open_ticks", "delete_ticks", "replay_ticks", "apply_ticks",
                "file_begin_ticks", "uploads")
+SCHEMAS = {7: FIELDS, 8: FIELDS + SCAN_FIELDS, 9: FIELDS + SCAN_FIELDS + ("scan_index_ticks",)}
 
 
 def digest(path):
@@ -174,8 +175,8 @@ def read_card(image, mount, share, sizes):
         dest = mount / "PalmSyncthing"
         record = (dest / RECORD).read_text().strip()
         values = [int(value) for value in record.split(",")]
-        fields = FIELDS + SCAN_FIELDS if len(values) == len(FIELDS) + len(SCAN_FIELDS) else FIELDS
-        if len(values) != len(fields):
+        fields = next((fields for fields in SCHEMAS.values() if len(fields) == len(values)), None)
+        if fields is None:
             raise ValueError(f"unexpected benchmark record: {record!r}")
         for name in sizes:
             if digest(dest / name) != digest(share / name):
@@ -276,7 +277,8 @@ def run(args):
                         for phase in ("fresh", "unchanged"):
                             row = measure(args, emulator, phase, work, share, sizes, server_log)
                             if not rows:
-                                metadata["schema"] = 8 if "scan_ticks" in row else 7
+                                metadata["schema"] = next(schema for schema, fields in SCHEMAS.items()
+                                                          if len(fields) + 2 == len(row))
                                 (args.output / "metadata.json").write_text(
                                     json.dumps(metadata, indent=2) + "\n")
                             row = {"run": run_number, **row}

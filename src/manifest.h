@@ -45,8 +45,9 @@ typedef enum {
     manifestFile, manifestSkip, manifestCollision, manifestDone, manifestIo
 } ManifestResult;
 
+/* links is NULL or a zeroed array of MANIFEST_CACHE_SLOTS entries. */
 Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
-                      uint64_t *sequence, UInt32 *entries);
+                      uint64_t *sequence, UInt32 *entries, ManifestLink *links);
 Boolean manifest_checkpoint(Manifest *manifest, uint64_t indexId, uint64_t sequence);
 void manifest_discard_checkpoint(Manifest *manifest);
 Boolean manifest_begin_file(Manifest *manifest);

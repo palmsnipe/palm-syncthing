@@ -74,10 +74,12 @@ fetch-palm-tls:
 
 # Keep the main code resource small enough for HotSync.
 $(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions -fno-guess-branch-probability \
-	-fno-reorder-blocks -fno-thread-jumps
+	-fno-reorder-blocks -fno-thread-jumps -fno-optimize-sibling-calls
 $(BUILD_DIR)/main.o $(BUILD_DIR)/job.o: CFLAGS += -fno-tree-forwprop
 $(BUILD_DIR)/job.o $(BUILD_DIR)/storage.o: CFLAGS += -fno-optimize-sibling-calls
+$(BUILD_DIR)/job.o: CFLAGS += -fno-tree-dce
 $(BUILD_DIR)/storage.o: CFLAGS += -fno-guess-branch-probability -fno-tree-tail-merge
+$(BUILD_DIR)/manifest.o: CFLAGS += -fno-reorder-blocks
 $(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -213,9 +215,9 @@ $(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
-		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
+		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o manifest.o)"
 
-$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h | $(BUILD_DIR)
+$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h src/manifest.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

@@ -76,6 +76,16 @@ static Boolean ReadEntry(FileRef file, UInt32 offset, ManifestEntry *entry)
         !entry->file.name[BEP_PATH_MAX];
 }
 
+static ManifestLink *LinkSlot(Manifest *manifest, UInt32 offset)
+{
+    ManifestLink *links = manifest->links;
+    if (!links) return NULL;
+    UInt16 slot = (offset * 2654435761UL) >> (32 - MANIFEST_CACHE_BITS);
+    for (UInt16 i = 1; i < 4 && links[slot].offset && links[slot].offset != offset; ++i)
+        slot = (slot + 1) & (MANIFEST_CACHE_SLOTS - 1);
+    return &links[slot];
+}
+
 /* The append-only manifest keeps earlier links stable. Remember validated
  * links so unrelated names in the same bucket don't require a VFS read.
  * Matching hashes still require the complete entry and exact name checks. */
@@ -83,8 +93,7 @@ static Boolean ReadLink(Manifest *manifest, UInt32 offset, UInt32 pathHash,
                         ManifestEntry *entry, UInt32 *older, Boolean *possible)
 {
     if (offset >= manifest->end || manifest->end - offset < sizeof(*entry)) return false;
-    ManifestLink *cached = manifest->links ?
-        &manifest->links[(offset * 2654435761UL) >> (32 - MANIFEST_CACHE_BITS)] : NULL;
+    ManifestLink *cached = LinkSlot(manifest, offset);
     if (cached && cached->offset == offset && cached->pathHash != pathHash) {
         *older = cached->older;
         *possible = false;
@@ -115,10 +124,11 @@ static Boolean ValidCheckpoint(const ManifestCheckpoint *checkpoint, UInt32 size
 }
 
 Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
-                      uint64_t *sequence, UInt32 *entries)
+                      uint64_t *sequence, UInt32 *entries, ManifestLink *links)
 {
     MemSet(manifest, sizeof(*manifest), 0);
     manifest->file = file;
+    manifest->links = links;
     manifest->end = START_OFFSET;
     manifest->next = START_OFFSET;
     ManifestCheckpoint checkpoint[2];
@@ -143,9 +153,12 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
                 entry.blocks > (saved->end - offset - sizeof(entry)) / sizeof(BepBlock))
                 break;
             if (entry.file.name_valid) {
-                UInt16 bucket = Bucket(entry.file.name);
+                UInt32 hash = PathHash(entry.file.name);
+                UInt16 bucket = hash & (MANIFEST_BUCKETS - 1);
                 if (entry.older != manifest->buckets[bucket]) break;
                 manifest->buckets[bucket] = offset;
+                ManifestLink *cached = LinkSlot(manifest, offset);
+                if (cached) *cached = (ManifestLink){offset, entry.older, hash};
             }
             previous = entry.file.sequence;
             offset += sizeof(entry) + entry.blocks * sizeof(BepBlock);
@@ -160,6 +173,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
         *entries = 0;
     }
 reset:
+    if (links) MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
     if (VFSFileResize(file, 0) != errNone) return false;
     manifest->checkpointSlot = 0;
     MemSet(checkpoint, sizeof(checkpoint), 0);

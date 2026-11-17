@@ -73,7 +73,7 @@ typedef struct {
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     UInt32 downloadReadCalls;
     UInt32 scanTicks, scanReadTicks, scanHashTicks, scanStageTicks, scanCompareTicks;
-    UInt32 scanReads, scanBytes;
+    UInt32 scanReads, scanBytes, scanIndexTicks;
     UInt32 localOpenTicks, deleteTicks, replayTicks, applyTicks, fileBeginTicks;
     uint64_t bytes;
 #endif
@@ -389,7 +389,7 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
             ready = storage_open(storage, folder->destination, folder->binding) == storageOk &&
                 storage_spool_open(storage, &file) == storageOk &&
                 manifest_open(manifest, file, remote->peerIndexId, remote->peerSequence,
-                    &sequence, &entries) && sequence == remote->peerSequence;
+                    &sequence, &entries, NULL) && sequence == remote->peerSequence;
         }
         ManifestEntry entry;
         BepBlock block;
@@ -403,7 +403,7 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
                 local = &localManifest;
                 if (storage_local_index(storage, &localFile) != storageOk ||
                     !manifest_open(local, localFile, LOCAL_INDEX_ID, INT64_MAX,
-                                   &sequence, &entries))
+                                   &sequence, &entries, NULL))
                     local = NULL;
             }
             UInt32 previous = local ? local->current : 0;
@@ -577,7 +577,7 @@ static int IndexFolder(SyncJob *job, const BepIndex *index)
             if (storage_open(&job->indexStorage, folder->destination, folder->binding) != storageOk ||
                 storage_spool_open(&job->indexStorage, &file) != storageOk ||
                 !manifest_open(&job->indexManifest, file, remote->peerIndexId,
-                               remote->peerSequence, &saved, &count) ||
+                               remote->peerSequence, &saved, &count, NULL) ||
                 saved != remote->peerSequence)
                 return !Fail(job, "Could not open the SD index for an update.", 0);
             job->incoming = &job->indexManifest;
@@ -737,14 +737,16 @@ index_error:
     return !Fail(job, "Could not write the SD index.", job->incoming->error);
 }
 
+static Boolean BufferSpace(SyncJob *job, UInt32 size)
+{
+    UInt32 freeBytes, largest;
+    return MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+        freeBytes >= size + RX_HEAP_RESERVE && largest >= size;
+}
+
 static UInt8 *AllocateHistory(void *context, UInt16 slot)
 {
-    SyncJob *job = context;
-    UInt32 freeBytes, largest;
-    if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) != errNone ||
-        freeBytes < BEP_LZ4_CHUNK + RX_HEAP_RESERVE || largest < BEP_LZ4_CHUNK)
-        return NULL;
-    return MemPtrNew(BEP_LZ4_CHUNK);
+    return BufferSpace(context, BEP_LZ4_CHUNK) ? MemPtrNew(BEP_LZ4_CHUNK) : NULL;
 }
 
 static Boolean BeginBep(SyncJob *job)
@@ -877,12 +879,10 @@ static Boolean WriteTls(SyncJob *job)
 static void EnsureRecordBuffer(SyncJob *job)
 {
     if (!job->triedRecordRx) {
-        UInt32 freeBytes, largest;
         job->triedRecordRx = true;
         /* Allocate after the handshake and index, when PalmTLS already has
          * its receive buffer. Keep room for VFS and UI allocations. */
-        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
-            freeBytes >= RX_RECORD_SIZE + RX_HEAP_RESERVE && largest >= RX_RECORD_SIZE)
+        if (BufferSpace(job, RX_RECORD_SIZE))
             job->recordRx = MemPtrNew(RX_RECORD_SIZE);
     }
 }
@@ -1081,6 +1081,14 @@ static Boolean NextFile(SyncJob *job)
     return true;
 }
 
+static void AllocateManifestLinks(SyncJob *job, UInt32 reserve)
+{
+    const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
+    if (BufferSpace(job, size + reserve))
+        job->manifestLinks = MemPtrNew(size);
+    if (job->manifestLinks) MemSet(job->manifestLinks, size, 0);
+}
+
 static Boolean StartLocal(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
@@ -1088,32 +1096,24 @@ static Boolean StartLocal(SyncJob *job)
     UInt32 entries;
     StorageResult result = storage_local_index(&transfer->storage, &scan->file);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
+    if (job->scanLocal) {
+        EnsureRecordBuffer(job);
+        const UInt32 size = SCANNED_SLOTS * sizeof(UInt32);
+        if (BufferSpace(job, size))
+            scan->scannedUnchanged = MemPtrNew(size);
+        if (scan->scannedUnchanged) MemSet(scan->scannedUnchanged, size, 0);
+        if (!job->manifestLinks) {
+            AllocateManifestLinks(job, 0);
+            transfer->manifest.links = job->manifestLinks;
+        }
+    }
+    ManifestLink *links = job->manifestLinks ? job->manifestLinks + MANIFEST_CACHE_SLOTS : NULL;
     if (!manifest_open(&scan->manifest, scan->file, LOCAL_INDEX_ID, INT64_MAX,
-                      &scan->sequence, &entries))
+                      &scan->sequence, &entries, links))
         return FolderFail(job, "Could not open the Palm file index.", 0);
     if (!job->scanLocal) return true;
-    /* Reserve the I/O buffer before spending optional heap on scan matches. */
-    EnsureRecordBuffer(job);
-    UInt32 freeBytes, largest;
-    const UInt32 scannedSize = SCANNED_SLOTS * sizeof(UInt32);
-    if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
-        freeBytes >= scannedSize + RX_HEAP_RESERVE && largest >= scannedSize)
-        scan->scannedUnchanged = MemPtrNew(scannedSize);
-    if (scan->scannedUnchanged) MemSet(scan->scannedUnchanged, scannedSize, 0);
-    if (transfer->entries + entries >= 64) {
-        const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
-        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
-            freeBytes >= size + RX_HEAP_RESERVE && largest >= size)
-            job->manifestLinks = MemPtrNew(size);
-        if (job->manifestLinks) {
-            MemSet(job->manifestLinks, size, 0);
-            transfer->manifest.links = job->manifestLinks;
-            scan->manifest.links = job->manifestLinks + MANIFEST_CACHE_SLOTS;
-        }
-        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
-            freeBytes >= STORAGE_SCAN_CACHE_SIZE + RX_HEAP_RESERVE && largest >= STORAGE_SCAN_CACHE_SIZE)
-            storage_cache_catalog(&transfer->storage, true);
-    }
+    if (transfer->entries + entries >= 64 && BufferSpace(job, STORAGE_SCAN_CACHE_SIZE))
+        storage_cache_catalog(&transfer->storage, true);
     result = storage_open_directory(&transfer->storage, "", &scan->directories[0]);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
     scan->depth = 1;
@@ -1141,9 +1141,15 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock)
     VFSFileClose(scan->input);
     scan->input = vfsInvalidFileRef;
     sha256_final(&scan->content, digest);
+#ifdef PALMSYNCTHING_BENCHMARK
+    UInt32 indexStarted = TimGetTicks();
+#endif
     if (!manifest_find_checked(&scan->manifest, scan->path, &local, &hasLocal) ||
         !manifest_find_checked(&transfer->manifest, scan->path, &remote, &hasRemote))
         return FolderFail(job, "Could not compare the Palm and peer indexes.", 0);
+#ifdef PALMSYNCTHING_BENCHMARK
+    transfer->scanIndexTicks += TimGetTicks() - indexStarted;
+#endif
     StorageResult result = storage_local_baseline(&transfer->storage, scan->path,
         baselineVersion, baselineDigest, &hasBaseline);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
@@ -1453,10 +1459,15 @@ static Boolean BeginFolder(SyncJob *job)
     FileRef spool;
     result = storage_spool_open(&transfer->storage, &spool);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
+    /* A peer can still send a compressed index. Give its history and the
+     * scan's I/O buffers priority over preloading the optional link cache. */
+    if (job->scanLocal && folder->direction != SYNC_RECEIVE_ONLY)
+        AllocateManifestLinks(job, BEP_LZ4_CHUNKS * BEP_LZ4_CHUNK + RX_RECORD_SIZE +
+                              SCANNED_SLOTS * sizeof(UInt32));
     uint64_t saved;
     uint64_t target = remote->shared ? remote->peerSequence : remote->info.max_sequence;
     if (!manifest_open(&transfer->manifest, spool, remote->info.index_id, target,
-                       &saved, &transfer->entries))
+                       &saved, &transfer->entries, job->manifestLinks))
         return FolderFail(job, "Could not open the SD index.", 0);
     if (remote->shared && saved != target)
         return Fail(job, "Saved SD index changed. Reconnecting.", 0);
@@ -2020,7 +2031,7 @@ static void SaveBenchmark(const SyncJob *job)
     PalmTlsSessionProfile profile = { .structSize = PALM_TLS_SESSION_PROFILE_SIZE };
     if (PalmTlsLibGetSessionProfile(job->tls.ref, job->session, &profile) != errNone ||
         !profile.handshake.complete) return;
-    Char record[620];
+    Char record[640];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
@@ -2043,12 +2054,12 @@ static void SaveBenchmark(const SyncJob *job)
         profile.postHandshake.ticks[palmTlsHsRecord] - job->beforeFolder.postHandshake.ticks[palmTlsHsRecord],
         profile.postHandshake.calls[palmTlsHsRecord] - job->beforeFolder.postHandshake.calls[palmTlsHsRecord],
         profile.postHandshake.ticks[palmTlsHsOther] - job->beforeFolder.postHandshake.ticks[palmTlsHsOther]);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
         transfer->scanTicks, transfer->scanReadTicks, transfer->scanHashTicks,
         transfer->scanStageTicks, transfer->scanCompareTicks, transfer->scanReads,
         transfer->scanBytes, transfer->local.scannedFiles, transfer->localOpenTicks,
         transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
-        transfer->fileBeginTicks, transfer->uploads);
+        transfer->fileBeginTicks, transfer->uploads, transfer->scanIndexTicks);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;
