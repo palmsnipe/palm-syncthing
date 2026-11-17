@@ -35,6 +35,7 @@ typedef struct {
 
 typedef struct {
     const Char *id;
+    Char *label; /* Writable display label, BEP_FOLDER_LABEL_MAX + 1 bytes. */
     const Char *destination;
     const StorageBinding *binding;
     VersioningMode versioning;
@@ -54,7 +55,7 @@ typedef struct {
     const Char *lastDownloaded;
     UInt32 checked, total;
     UInt32 fileBytes, fileSize;
-    Boolean authenticated, hasTotal, transferring, completed, partial;
+    Boolean authenticated, labelsChanged, hasTotal, transferring, completed, partial;
 } SyncProgress;
 
 typedef struct {

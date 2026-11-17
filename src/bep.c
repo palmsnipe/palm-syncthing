@@ -383,7 +383,7 @@ static BepStatus read_length(BepParser *p, uint64_t value)
                                &p->message.cluster.folder_valid, length,
                                BEP_FOLDER_MAX, FOLDER_ID);
         else if (p->field == 2) {
-            p->message.cluster.shared.label[0] = '\0';
+            p->message.cluster.shared.folder.label[0] = '\0';
             kind = FOLDER_LABEL;
         } else if (p->field == 16) {
             p->message.cluster.device_id_valid = 0;
@@ -606,7 +606,7 @@ static BepStatus read_bytes(BepParser *p, const uint8_t *input, uint16_t length)
                     offset, input, length);
         break;
     case FOLDER_LABEL:
-        copy_display_text(p->message.cluster.shared.label, offset, input, length,
+        copy_display_text(p->message.cluster.shared.folder.label, offset, input, length,
                           BEP_FOLDER_LABEL_MAX);
         break;
     case DEVICE_ID:

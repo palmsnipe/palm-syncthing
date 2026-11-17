@@ -119,6 +119,8 @@ Collect a seed as described above before syncing with the normal build.
    Device ID, saving a new address updates the entry and keeps its folder assignments.
 4. Under **Folders → Add**, select the **Source** device, then tap **Browse**
    to choose a folder it offers, or enter the exact **Folder ID** shown in Syncthing.
+   The Folders tab shows the name learned from Browse or sync, with the ID as
+   a fallback.
    Choose a mounted FAT SD card and enter a directory name, such as `Books`.
    The app creates that directory at the top of the card. Each folder has its own
    destination and can reuse a directory already bound to that same folder.

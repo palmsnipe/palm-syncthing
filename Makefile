@@ -72,8 +72,8 @@ check-palm-tls:
 fetch-palm-tls:
 	@python3 tools/fetch_palm_tls.py
 
-# Avoid duplicating small UI helpers to keep code0001 within the HotSync limit.
-$(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions
+# Keep the UI resource small enough for HotSync.
+$(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions -fno-guess-branch-probability
 $(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@

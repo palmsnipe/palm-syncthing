@@ -58,11 +58,11 @@ typedef struct {
     uint8_t has_peer;
     uint8_t paused;
     uint8_t encrypted;
+    char label[BEP_FOLDER_LABEL_MAX + 1];
 } BepClusterFolder;
 
 typedef struct {
     char id[BEP_FOLDER_MAX + 1];
-    char label[BEP_FOLDER_LABEL_MAX + 1];
     BepClusterFolder folder;
 } BepSharedFolder;
 

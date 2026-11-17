@@ -17,14 +17,17 @@
 #define IDENTITY_PREF 102
 #define PRESENCE_PREF 103
 #define NAMES_PREF 104
+#define FOLDER_LABELS_PREF 105
 #else
 #define SETTINGS_PREF 1
 #define IDENTITY_PREF 2
 #define PRESENCE_PREF 3
 #define NAMES_PREF 4
+#define FOLDER_LABELS_PREF 5
 #endif
 #define PRESENCE_PREF_VERSION 1
 #define NAMES_PREF_VERSION 1
+#define FOLDER_LABELS_PREF_VERSION 1
 #define IDENTITY_PREF_VERSION 2
 #define PREF_VERSION 6
 #define MAX_PEERS 6
@@ -69,6 +72,11 @@ typedef struct {
 } AppPrefs;
 
 typedef struct {
+    UInt8 scope[sizeof(((FolderDestination *)0)->bindingScope)];
+    Char name[BEP_FOLDER_LABEL_MAX + 1];
+} FolderLabel;
+
+typedef struct {
     Char local[SYNC_DEVICE_NAME_MAX + 1];
     struct {
         Char learned[SYNC_DEVICE_NAME_MAX + 1];
@@ -78,6 +86,7 @@ typedef struct {
 
 typedef struct {
     AppPrefs prefs;
+    FolderLabel folderLabels[SYNC_MAX_FOLDERS];
     SyncIdentity identity;
     DeviceQrRequest deviceQr;
     SyncSettings settings;
@@ -95,7 +104,9 @@ typedef struct {
     SyncSettings offersSettings;
     SyncFolderOffer offers[SYNC_MAX_OFFERS];
     Char *offerChoices[SYNC_MAX_OFFERS];
-    Char offeredFolder[SYNC_FOLDER_MAX + 1];
+    SyncFolderOffer offeredFolder;
+    Int16 offeredPeer;
+    Boolean applyOffer;
     Boolean autoSync, autoSyncPaused, autoSyncWait;
     Boolean wokeUp, cardMounted;
     UInt32 autoSyncSince;
@@ -175,11 +186,21 @@ static const Char *PeerName(const App *app, UInt16 peer)
         app->names.peers[peer].learned;
 }
 
+static void SaveFolderLabels(App *app)
+{
+    for (UInt16 i = 0; i < app->prefs.count; ++i)
+        MemMove(app->folderLabels[i].scope, app->prefs.folders[i].saved.bindingScope,
+                sizeof(app->folderLabels[i].scope));
+    PrefSetAppPreferences(APP_CREATOR, FOLDER_LABELS_PREF, FOLDER_LABELS_PREF_VERSION,
+                          app->folderLabels, sizeof(app->folderLabels), true);
+}
+
 static void NotePeerConnection(App *app, UInt16 peer, SyncJob *job)
 {
     SyncProgress progress;
     sync_progress(job, &progress);
     app->peerLastConnected[peer] = TimGetSeconds();
+    if (progress.labelsChanged) SaveFolderLabels(app);
     if (progress.peerName[0] &&
         StrCompare(progress.peerName, app->names.peers[peer].learned) != 0) {
         Copy(app->names.peers[peer].learned, progress.peerName,
@@ -287,7 +308,16 @@ static void LoadPrefs(App *app)
         MemSet(&app->prefs, sizeof(app->prefs), 0);
         return;
     }
+    size = sizeof(app->folderLabels);
+    Boolean labelsValid = PrefGetAppPreferences(APP_CREATOR, FOLDER_LABELS_PREF,
+        app->folderLabels, &size, true) == FOLDER_LABELS_PREF_VERSION &&
+        size == sizeof(app->folderLabels);
     for (UInt16 i = 0; i < app->prefs.count; ++i) {
+        FolderLabel *label = &app->folderLabels[i];
+        if (!labelsValid || MemCmp(label->scope, app->prefs.folders[i].saved.bindingScope,
+                                   sizeof(label->scope)) != 0)
+            label->name[0] = 0;
+        label->name[BEP_FOLDER_LABEL_MAX] = 0;
         if (app->prefs.folderOptions[i].direction > SYNC_SEND_RECEIVE)
             app->prefs.folderOptions[i].direction = SYNC_RECEIVE_ONLY;
     }
@@ -583,6 +613,8 @@ static Boolean SaveFolder(App *app)
     }
 
     if (original) {
+        if (original->peer != app->chosenPeer)
+            app->folderLabels[app->editingFolder].name[0] = 0;
         original->saved = folder;
         original->peer = app->chosenPeer;
         app->selectedFolder = app->editingFolder;
@@ -591,6 +623,10 @@ static Boolean SaveFolder(App *app)
         FolderPrefs *added = &app->prefs.folders[app->prefs.count++];
         added->saved = folder;
         added->peer = app->chosenPeer;
+        Char *label = app->folderLabels[app->selectedFolder].name;
+        label[0] = 0;
+        if (app->offeredPeer == app->chosenPeer && StrCompare(folder.id, app->offeredFolder.id) == 0)
+            StrCopy(label, app->offeredFolder.label);
     }
     app->folderStatus[app->selectedFolder][0] = 0;
     app->folderReport[app->selectedFolder][0] = 0;
@@ -608,6 +644,7 @@ static Boolean SaveFolder(App *app)
     if (app->presencePeer == (UInt16)(app->chosenPeer + 1))
         app->autoSyncWait = false;
     SavePrefs(app);
+    SaveFolderLabels(app);
     return true;
 }
 
@@ -778,6 +815,12 @@ static void DrawAutoSyncSchedule(const App *app)
     }
 }
 
+static const Char *FolderName(const App *app, UInt16 index)
+{
+    const Char *label = app->folderLabels[index].name;
+    return *label ? label : app->prefs.folders[index].saved.id;
+}
+
 static void DrawDashboard(App *app)
 {
     FormType *form = FrmGetActiveForm();
@@ -835,7 +878,7 @@ static void DrawDashboard(App *app)
         TextLine(app->autoSync ? "Auto sync" : "Sync progress", 5, 42, 82, boldFont);
     }
     if (app->prefs.count)
-        TextLine(app->prefs.folders[app->activeFolder].saved.id, 87, 42, 68, stdFont);
+        TextLine(FolderName(app, app->activeFolder), 87, 42, 68, stdFont);
 
     UInt16 percent = app->completed ? 100 : 0;
     if (app->job && progress.hasTotal) {
@@ -933,9 +976,9 @@ static void UpdateControls(App *app)
     WinEraseRectangle(&content, 0);
     if (folders) {
         for (UInt16 i = 0; i < app->prefs.count; ++i) {
-            const Char *id = app->prefs.folders[i].saved.id;
-            Copy(app->folderRows[i], id, sizeof(app->folderRows[i]));
-            if (StrLen(id) >= sizeof(app->folderRows[i]))
+            const Char *name = FolderName(app, i);
+            Copy(app->folderRows[i], name, sizeof(app->folderRows[i]));
+            if (StrLen(name) >= sizeof(app->folderRows[i]))
                 StrCopy(app->folderRows[i] + sizeof(app->folderRows[i]) - 4, "...");
             app->folderChoices[i] = app->folderRows[i];
         }
@@ -1028,6 +1071,7 @@ static void StartPeerGroup(App *app)
                 BindingScope(app, folder->id, scope);
                 SyncFolder *entry = &app->queue[pos - app->nextFolder];
                 entry->id = folder->id;
+                entry->label = app->folderLabels[app->order[pos]].name;
                 entry->versioning = app->prefs.folderOptions[app->order[pos]].versioning;
                 entry->direction = app->prefs.folderOptions[app->order[pos]].direction;
                 entry->destination = folder->destination;
@@ -1194,6 +1238,8 @@ static void RemoveFolder(App *app, UInt16 index)
     MemMove(&app->prefs.folderOptions[index], &app->prefs.folderOptions[index + 1],
             count * sizeof(FolderOptions));
     MemSet(&app->prefs.folderOptions[app->prefs.count], sizeof(FolderOptions), 0);
+    MemMove(&app->folderLabels[index], &app->folderLabels[index + 1],
+            count * sizeof(app->folderLabels[0]));
     MemMove(&app->folderStatus[index], &app->folderStatus[index + 1],
             count * sizeof(app->folderStatus[0]));
     MemMove(&app->folderReport[index], &app->folderReport[index + 1],
@@ -1230,6 +1276,7 @@ static void ForgetPeer(App *app, UInt16 index)
     app->peerLastConnected[app->prefs.peerCount] = 0;
     app->selectedPeer = app->prefs.peerCount ? 0 : noListSelection;
     SavePrefs(app);
+    SaveFolderLabels(app);
     SaveNames(app);
     app->redraw = true;
 }
@@ -1358,6 +1405,7 @@ static Boolean MainEvent(App *app, EventPtr event)
                 return true;
             }
             app->editingFolder = noListSelection;
+            app->offeredPeer = noListSelection;
             app->chosenPeer = app->prefs.peerCount == 1 ? 0 : noListSelection;
             app->chosenCard = vfsInvalidVolRef;
             FrmGotoForm(FolderForm);
@@ -2021,9 +2069,9 @@ static Boolean FolderEvent(App *app, EventPtr event)
         FrmDrawForm(FrmGetActiveForm());
         return true;
     case frmUpdateEvent:
-        if (app->offeredFolder[0]) {
-            SetField(FolderField, app->offeredFolder);
-            app->offeredFolder[0] = 0;
+        if (app->applyOffer) {
+            SetField(FolderField, app->offeredFolder.id);
+            app->applyOffer = false;
         }
         ShowCards(app);
         ShowFolderPeers(app);
@@ -2056,6 +2104,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             if (FrmAlert(RemoveFolderAlert) == 0) {
                 RemoveFolder(app, app->editingFolder);
                 SavePrefs(app);
+                SaveFolderLabels(app);
                 FrmGotoForm(MainForm);
             }
             return true;
@@ -2111,7 +2160,9 @@ static Boolean OffersEvent(App *app, EventPtr event)
     case lstSelectEvent:
         if (event->data.lstSelect.listID != OffersList || event->data.lstSelect.selection < 0)
             return false;
-        StrCopy(app->offeredFolder, app->offers[event->data.lstSelect.selection].id);
+        app->offeredFolder = app->offers[event->data.lstSelect.selection];
+        app->offeredPeer = app->chosenPeer;
+        app->applyOffer = true;
         break;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID != OffersBackButton) return false;

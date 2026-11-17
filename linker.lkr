@@ -32,6 +32,10 @@ SECTIONS
         *storage.o(.text.storage_path_valid .text.from_vfs)
         *libgcc.a:_umodsi3.o(.text)
         *job.o(.text .text.*)
+        /* Keep storage calls to the hash helpers and each other within PC16 reach. */
+        *storage.o(.text.catalog_read .text.recover .text.archive_find .text.read_journal)
+        *storage.o(.text.rooted_path .text.catalog_path .text.archive_directory .text.copy_verified)
+        *storage.o(.text.prune_archive .text.check_directories)
         *storage.o(.text.storage_file_begin .text.storage_file_prefix_digest .text.storage_file_prepare_step .text.prepare_temporary .text.storage_file_abort .text.storage_delete_received .text.read_marker .text.exact_existing .text.storage_spool_close .text.write_new .text.has_vfs .text.supported_volume)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *manifest.o(.text .text.*)

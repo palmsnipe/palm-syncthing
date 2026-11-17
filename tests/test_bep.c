@@ -158,8 +158,8 @@ static void test_cluster(void)
     one_byte_at_a_time(&p, wire, sizeof(labeled) + label_length + 3);
     assert(e.clusters == 1 && e.shared_count == 1);
     assert(strcmp(e.shared[0].id, "a") == 0);
-    assert(strncmp(e.shared[0].label, "Books?", 6) == 0);
-    assert(strlen(e.shared[0].label) == BEP_FOLDER_LABEL_MAX);
+    assert(strncmp(e.shared[0].folder.label, "Books?", 6) == 0);
+    assert(strlen(e.shared[0].folder.label) == BEP_FOLDER_LABEL_MAX);
 }
 
 static void test_frames(void)

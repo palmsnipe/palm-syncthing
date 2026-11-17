@@ -97,7 +97,7 @@ struct SyncJob {
     UInt16 tlsNetError;
     UInt32 tcpTicks, tlsStartDelay, tlsOpenTicks, tlsLoadTicks, tlsElapsedTicks;
     Boolean stop, finish, configured, presence, keepOpen;
-    Boolean waitingForTls;
+    Boolean waitingForTls, labelsChanged;
     UInt16 offerCount;
     SyncFolderOffer *offers;
     const SyncFolder *folders;
@@ -521,7 +521,7 @@ static int ReceiveFolder(SyncJob *job, const BepSharedFolder *shared)
                 MemMove(job->offers + position + 1, job->offers + position,
                     (job->offerCount - position) * sizeof(job->offers[0]));
             StrCopy(job->offers[position].id, shared->id);
-            StrCopy(job->offers[position].label, shared->label);
+            StrCopy(job->offers[position].label, shared->folder.label);
             ++job->offerCount;
         }
     }
@@ -548,6 +548,11 @@ static int ReceiveCluster(SyncJob *job, const BepCluster *cluster)
         remote->seen = false;
         if (remote->shared && !remote->offered)
             return !Fail(job, "Folder is no longer shared with this Palm.", 0);
+        Char *label = job->folders[i].label;
+        if (remote->offered && StrCompare(label, remote->info.label) != 0) {
+            StrCopy(label, remote->info.label);
+            job->labelsChanged = true;
+        }
     }
     job->configured = true;
     return 0;
@@ -1901,6 +1906,7 @@ void sync_progress(const SyncJob *job, SyncProgress *progress)
     MemSet(progress, sizeof(*progress), 0);
     progress->peerName = job->peerName;
     progress->authenticated = sync_peer_connected(job);
+    progress->labelsChanged = job->labelsChanged;
     progress->hasTotal = transfer->indexed;
     progress->completed = transfer->done && !transfer->error && !job->error && !job->stop;
     progress->partial = transfer->skipped || transfer->conflicts;
