@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/github-release")
     parser.add_argument("--tag", help="require this Git tag to match the app version")
     parser.add_argument("--source-revision", default=None, help="app commit (defaults to HEAD)")
+    parser.add_argument("--include-source", action="store_true",
+                        help="bundle the source commit for sharing before publication")
     parser.add_argument("--toolchain-image", help="toolchain image including its digest")
     args = parser.parse_args()
 
@@ -52,20 +54,36 @@ def main():
     ).strip()
     tls_release = f"{TLS_REPO}/releases/tag/{tls['tag']}"
     tls_download = f"{TLS_REPO}/releases/download/{tls['tag']}/{tls['asset']}"
+    changes_path = ROOT / "docs" / "releases" / f"{version}.md"
+    changes = changes_path.read_text().strip() + "\n\n" if changes_path.is_file() else ""
+    source_name = f"PalmSyncthing-{version}-source.tar.gz"
+    if args.include_source:
+        source = subprocess.check_output(
+            ["git", "-C", ROOT, "archive", "--format=tar.gz",
+             f"--prefix=PalmSyncthing-{version}/", app_revision]
+        )
+        setup = f"See `README.md` in the bundled `{source_name}` for setup.\n\n"
+        app_source = f"{source_name} (Git commit {app_revision})"
+        app_source_link = ""
+    else:
+        setup = ("See the [setup instructions]"
+                 f"({APP_REPO}/blob/{app_revision}/README.md#pairing) for pairing and folder setup.\n\n")
+        app_source = f"{APP_REPO}/tree/{app_revision}"
+        app_source_link = f"[PalmSyncthing corresponding source]({app_source}) · "
     notes = (
         f"# PalmSyncthing {version}\n\n"
         "PalmSyncthing is an independent Syncthing client for Palm OS 5. "
         "Pairing with a stylus-generated seed is experimental.\n\n"
-        "Install `PalmSyncthing.prc` into internal memory. Download it directly from the assets "
-        "below or extract it from the ZIP, which also includes the license and third-party notices. "
+        "Install `PalmSyncthing.prc` into internal memory. Use the standalone PRC or extract "
+        "it from the ZIP, which also includes the license and third-party notices. "
         f"Also install [`{tls['asset']}` (official PalmTLS {tls['tag']})]({tls_download}) "
-        "if that version is not already installed. See the [setup instructions]"
-        f"({APP_REPO}/blob/{app_revision}/README.md#pairing) for pairing and folder setup.\n\n"
-        f"[PalmSyncthing corresponding source]({APP_REPO}/tree/{app_revision}) · "
+        f"if that version is not already installed. {setup}"
+        f"{changes}"
+        f"{app_source_link}"
         f"[PalmTLS source used by the app]({TLS_REPO}/tree/{tls_revision})\n"
     )
     provenance = (
-        f"PalmSyncthing source: {APP_REPO}/tree/{app_revision}\n"
+        f"PalmSyncthing source: {app_source}\n"
         f"PalmTLS build source: {TLS_REPO}/tree/{tls_revision}\n"
         f"PalmTLS runtime: {tls_download}\n"
         f"PalmTLS release and notices: {tls_release}\n"
@@ -82,6 +100,8 @@ def main():
         bundle.writestr(binary.name, prc)
         bundle.writestr("INSTALL.md", notes)
         bundle.writestr("BUILD-INFO.txt", provenance)
+        if args.include_source:
+            bundle.writestr(source_name, source)
         for name in ("LICENSE", "THIRD_PARTY.md"):
             bundle.write(ROOT / name, name)
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):

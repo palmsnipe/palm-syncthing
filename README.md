@@ -7,7 +7,7 @@ publish Palm changes.
 
 ## Download
 
-- [PalmSyncthing.prc](https://github.com/palmsnipe/palm-syncthing/releases/download/v0.2.0/PalmSyncthing.prc) — PalmSyncthing 0.2.0.
+- [PalmSyncthing.prc](https://github.com/palmsnipe/palm-syncthing/releases/latest/download/PalmSyncthing.prc) — latest published PalmSyncthing release.
 - [PalmTLSArm-TLS13.prc](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.8/PalmTLSArm-TLS13.prc) — required PalmTLS library (0.1.8).
 
 Install both PRCs into the Palm's **internal memory**. If this PalmTLS version

@@ -43,11 +43,13 @@ create a release:
 
 ```sh
 make test
-python3 tools/package_release.py --tag v0.2.0
+python3 tools/package_release.py --tag v0.3.0
 (cd build/github-release && shasum -a 256 -c SHA256SUMS)
 ```
 
-Use the current app version in place of `v0.2.0` after a version bump.
+Use the current app version in place of `v0.3.0` after a version bump.
+Add `--include-source` when sharing the ZIP before the matching source commit
+is public. The ZIP then includes a source archive from that commit.
 
 ## Source and notices
 
