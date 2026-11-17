@@ -11,7 +11,9 @@
 #define PALM_UNIX_EPOCH 2082844800UL
 #define LOCAL_INDEX_ID UINT64_C(0x5053594e434c4f43)
 #define LOCAL_SCAN_DEPTH ((STORAGE_PATH_MAX + 1) / 2)
-#define SCANNED_SLOTS 1024U
+#define SCANNED_SLOTS 2048U
+/* Manifest offsets fit in a signed VFS seek. */
+#define SCANNED_LOCAL_KEY 0x80000000UL
 
 _Static_assert(BEP_BLOCK_MIN % RX_RECORD_SIZE == 0 && BEP_BLOCK_MIN % RX_SIZE == 0,
     "SD read slices must not cross local index block boundaries");
@@ -43,7 +45,7 @@ typedef struct {
     UInt32 hashed;
     Sha256 content;
     Char path[STORAGE_PATH_MAX + 1];
-    UInt32 *scannedUnchanged;
+    UInt32 *scanOffsets;
 } LocalScan;
 
 typedef struct {
@@ -139,8 +141,8 @@ static void CloseLocal(LocalScan *scan)
     if (scan->input) VFSFileClose(scan->input);
     while (scan->depth) VFSFileClose(scan->directories[--scan->depth]);
     if (scan->file) VFSFileClose(scan->file);
-    if (scan->scannedUnchanged) MemPtrFree(scan->scannedUnchanged);
-    scan->scannedUnchanged = NULL;
+    if (scan->scanOffsets) MemPtrFree(scan->scanOffsets);
+    scan->scanOffsets = NULL;
     scan->input = scan->file = vfsInvalidFileRef;
 }
 
@@ -259,7 +261,7 @@ static Boolean Fail(SyncJob *job, const Char *error, Int16 detail)
 
 /* A folder failure leaves TLS usable. Finish the folder after any outstanding
  * response has been consumed, with no further writes to its files. */
-static Boolean FolderFail(SyncJob *job, const Char *error, Int16 detail)
+static Boolean __attribute__((noinline)) FolderFail(SyncJob *job, const Char *error, Int16 detail)
 {
     if (!job->transfer.error) {
         job->transfer.error = error;
@@ -960,15 +962,14 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
     return true;
 }
 
-/* A peer update appends a new entry with a different offset. Probe a few
- * nearby slots so collisions rarely force another full check. */
-static UInt32 *ScannedSlot(LocalScan *scan, UInt32 offset)
+/* Appended manifest entries have different offsets. A cache collision
+ * falls back to checking the file normally. */
+static UInt32 *ScannedSlot(UInt32 *slots, UInt32 offset)
 {
-    UInt16 slot = (offset * 2654435761UL) >> 22;
-    for (UInt16 i = 1; i < 4 && scan->scannedUnchanged[slot] &&
-            scan->scannedUnchanged[slot] != offset; ++i)
+    UInt16 slot = (offset * 2654435761UL) >> 21;
+    for (UInt16 i = 1; i < 4 && slots[slot] && slots[slot] != offset; ++i)
         slot = (slot + 1) & (SCANNED_SLOTS - 1);
-    return &scan->scannedUnchanged[slot];
+    return &slots[slot];
 }
 
 static Boolean NextFile(SyncJob *job)
@@ -1045,8 +1046,8 @@ static Boolean NextFile(SyncJob *job)
     }
     if (file->type == BEP_REGULAR) {
         UInt32 offset = transfer->manifest.current;
-        Boolean scanned = transfer->local.scannedUnchanged &&
-            *ScannedSlot(&transfer->local, offset) == offset;
+        Boolean scanned = transfer->local.scanOffsets &&
+            *ScannedSlot(transfer->local.scanOffsets, offset) == offset;
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
@@ -1098,10 +1099,10 @@ static Boolean StartLocal(SyncJob *job)
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
     if (job->scanLocal) {
         EnsureRecordBuffer(job);
-        const UInt32 size = SCANNED_SLOTS * sizeof(UInt32);
+        const UInt32 size = (UInt32)SCANNED_SLOTS * sizeof(UInt32);
         if (BufferSpace(job, size))
-            scan->scannedUnchanged = MemPtrNew(size);
-        if (scan->scannedUnchanged) MemSet(scan->scannedUnchanged, size, 0);
+            scan->scanOffsets = MemPtrNew(size);
+        if (scan->scanOffsets) MemSet(scan->scanOffsets, size, 0);
         if (!job->manifestLinks) {
             AllocateManifestLinks(job, 0);
             transfer->manifest.links = job->manifestLinks;
@@ -1146,6 +1147,10 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (!manifest_find_checked(&scan->manifest, scan->path, &local, &hasLocal) ||
         !manifest_find_checked(&transfer->manifest, scan->path, &remote, &hasRemote))
         return FolderFail(job, "Could not compare the Palm and peer indexes.", 0);
+    if (hasLocal && scan->scanOffsets) {
+        UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
+        *ScannedSlot(scan->scanOffsets, key) = key;
+    }
 #ifdef PALMSYNCTHING_BENCHMARK
     transfer->scanIndexTicks += TimGetTicks() - indexStarted;
 #endif
@@ -1154,10 +1159,10 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
     Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
-    if (scan->scannedUnchanged && matchesBaseline && hasRemote && remote.file.size == scan->size &&
+    if (scan->scanOffsets && matchesBaseline && hasRemote && remote.file.size == scan->size &&
         MemCmp(remote.version, baselineVersion, 32) == 0) {
         UInt32 offset = transfer->manifest.current;
-        *ScannedSlot(scan, offset) = offset;
+        *ScannedSlot(scan->scanOffsets, offset) = offset;
     }
     if (matchesBaseline) return true;
     Sha256 blocks;
@@ -1426,6 +1431,8 @@ static Boolean DetectLocalDeletes(SyncJob *job)
     if (kind != manifestFile) return FolderFail(job, "Could not check Palm deletions.", 0);
     BepFile file = transfer->entry.file;
     if (file.deleted || file.type != BEP_REGULAR) return true;
+    UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
+    if (scan->scanOffsets && *ScannedSlot(scan->scanOffsets, key) == key) return true;
     FileRef existing;
     StorageResult result = storage_open_local(&transfer->storage, file.name, &existing);
     if (result == storageOk) {
