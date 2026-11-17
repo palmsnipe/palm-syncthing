@@ -189,6 +189,7 @@ static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings
     settings->port = port;
     MemMove(settings->peer, peer->id, sizeof(settings->peer));
     settings->deviceName = app->names.local;
+    settings->qualifiedRandomOnly = app->scheduledRun && app->schedule.qualifiedRandomOnly;
     return NULL;
 }
 

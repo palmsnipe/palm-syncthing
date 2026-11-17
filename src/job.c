@@ -176,18 +176,37 @@ static const Char *TlsOpen(SyncRandom *tls, UInt32 *caps)
     return NULL;
 }
 
-static const Char *OpenForPairing(SyncRandom *tls)
+static const Char *RandomError(Boolean qualifiedOnly)
+{
+    return qualifiedOnly ? "No alternate TLS random source.\nAllow stylus seed in Schedule." :
+        syncRandomNeeded;
+}
+
+static const Char *StylusLibraryError(UInt32 caps)
+{
+    if (caps & PALM_TLS_CAP_BROWSER_STYLUS_SEED)
+        return "Install PalmTLSArm-TLS13.prc to use stylus seeding with Syncthing.";
+#ifndef PALMSYNCTHING_EMULATOR_TEST
+    if (caps & PALM_TLS_CAP_TEST_RANDOM)
+        return "Replace the PalmTLS test library with PalmTLSArm-TLS13.prc.";
+#endif
+    return NULL;
+}
+
+static const Char *OpenForPairing(SyncRandom *tls, Boolean qualifiedOnly)
 {
     UInt32 caps = 0;
     const Char *error = TlsOpen(tls, &caps);
     if (error) return error;
-    UInt32 randomCaps = PALM_TLS_CAP_QUALIFIED_RANDOM | PALM_TLS_CAP_STYLUS_RANDOM;
+    UInt32 randomCaps = PALM_TLS_CAP_QUALIFIED_RANDOM;
+    if (!qualifiedOnly) randomCaps |= PALM_TLS_CAP_STYLUS_RANDOM;
 #ifdef PALMSYNCTHING_EMULATOR_TEST
     randomCaps |= PALM_TLS_CAP_TEST_RANDOM;
 #endif
     if (!(caps & randomCaps)) {
         sync_close_random(tls);
-        return syncRandomNeeded;
+        error = StylusLibraryError(caps);
+        return error ? error : RandomError(qualifiedOnly);
     }
     return NULL;
 }
@@ -206,14 +225,20 @@ const Char *sync_seed_random(SyncRandom *tls, const PalmTlsStylusSample *samples
         const Char *error = TlsOpen(tls, &caps);
         if (error) return error;
     }
-    const Char *error = NULL;
-    if (!(caps & PALM_TLS_CAP_STYLUS_SEED)) {
-        error = "Install PalmTLS with stylus support.";
-    } else {
+    const Char *error = StylusLibraryError(caps);
+    if (!error) {
         UInt16 status;
-        if (PalmTlsLibSeedFromStylus(tls->ref, samples, count, &status) != errNone ||
-            status != palmTlsStatusOk)
+        if (!(caps & PALM_TLS_CAP_STYLUS_SEED))
+            error = "Install PalmTLS with stylus support.";
+        else if (PalmTlsLibSeedFromStylus(tls->ref, samples, count, &status) != errNone)
+            error = "PalmTLS could not accept the seed.";
+        else if (status == palmTlsStatusRandomUnavailable)
+            error = "PalmTLS could not keep the stylus seed.";
+        else if (status != palmTlsStatusOk)
             error = "Try again and vary your drawing.";
+        else if (PalmTlsLibGetCapabilities(tls->ref, &caps) != errNone ||
+                 !(caps & PALM_TLS_CAP_STYLUS_RANDOM))
+            error = "PalmTLS did not make the seed available for sync.";
     }
     if (error && !wasOpen) sync_close_random(tls);
     return error;
@@ -222,7 +247,7 @@ const Char *sync_seed_random(SyncRandom *tls, const PalmTlsStylusSample *samples
 const Char *sync_generate_identity(SyncIdentity *identity)
 {
     SyncRandom tls = {0};
-    const Char *error = OpenForPairing(&tls);
+    const Char *error = OpenForPairing(&tls, false);
     if (error) return error;
     PalmTlsIdentityParams params = {
         .structSize = sizeof(params), .commonNameP = "syncthing",
@@ -820,7 +845,7 @@ static __attribute__((noinline)) Boolean TlsHandshake(SyncJob *job, Boolean firs
     if (result.status == palmTlsStatusPeerMismatch)
         return Fail(job, "Peer certificate does not match its Device ID.", 0);
     if (result.status == palmTlsStatusRandomUnavailable)
-        return Fail(job, syncRandomNeeded, 0);
+        return Fail(job, RandomError(job->settings->qualifiedRandomOnly), 0);
     return Fail(job, "TLS handshake failed.", error ? (Int16)error : result.tlsError);
 }
 
@@ -1688,7 +1713,7 @@ static SyncJob *Start(const SyncSettings *settings, const SyncIdentity *identity
         goto fail;
     }
 
-    *error = OpenForPairing(&job->tls);
+    *error = OpenForPairing(&job->tls, settings->qualifiedRandomOnly);
     if (*error) goto fail;
     if (SysLibFind("Net.lib", &job->net) != errNone) {
         if (SysLibLoad(netLibType, netCreator, &job->net) != errNone) {

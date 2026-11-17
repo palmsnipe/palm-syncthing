@@ -32,6 +32,7 @@ typedef struct {
     UInt16 port;
     UInt8 peer[32];
     const Char *deviceName;
+    Boolean qualifiedRandomOnly;
 } SyncSettings;
 
 typedef struct {

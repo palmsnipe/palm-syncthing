@@ -1,4 +1,5 @@
 #include <UIColor.h>
+#include <stddef.h>
 #include "app.h"
 #include "resource.h"
 
@@ -10,6 +11,7 @@
 #define SCHEDULE_PREF 7
 #endif
 #define ACTIVITY_PREF_VERSION 1
+#define SCHEDULE_PREF_VERSION 2
 #define SCHEDULE_ALARM_REF 'PSch'
 #define HISTORY_PAGE_SIZE 5
 
@@ -33,9 +35,11 @@ static void *FormObject(UInt16 id)
 static void ReadSchedule(SyncSchedule *schedule)
 {
     UInt16 size = sizeof(*schedule);
-    if (PrefGetAppPreferences(APP_CREATOR, SCHEDULE_PREF, schedule, &size, true) !=
-            ACTIVITY_PREF_VERSION || size != sizeof(*schedule) ||
-            !schedule->minutes || schedule->minutes > 240) {
+    MemSet(schedule, size, 0);
+    Int16 version = PrefGetAppPreferences(APP_CREATOR, SCHEDULE_PREF, schedule, &size, true);
+    Boolean legacy = version == 1 && size == offsetof(SyncSchedule, qualifiedRandomOnly);
+    if ((!legacy && (version != SCHEDULE_PREF_VERSION || size != sizeof(*schedule))) ||
+        !schedule->minutes || schedule->minutes > 240) {
         *schedule = (SyncSchedule){.minutes = 15};
     }
 }
@@ -59,7 +63,7 @@ static Err SetAlarm(SyncSchedule *schedule, UInt32 when)
 
 static void SaveSchedule(const SyncSchedule *schedule)
 {
-    PrefSetAppPreferences(APP_CREATOR, SCHEDULE_PREF, ACTIVITY_PREF_VERSION,
+    PrefSetAppPreferences(APP_CREATOR, SCHEDULE_PREF, SCHEDULE_PREF_VERSION,
                           schedule, sizeof(*schedule), true);
 }
 
@@ -222,6 +226,7 @@ static Boolean ScheduleEvent(App *app, EventPtr event)
         for (UInt16 i = 0; i < sizeof(intervals) / sizeof(intervals[0]); ++i)
             if (intervals[i] == app->schedule.minutes) selection = i;
         CtlSetValue(FormObject(ScheduleEnableCheckbox), app->schedule.enabled);
+        CtlSetValue(FormObject(ScheduleStylusCheckbox), !app->schedule.qualifiedRandomOnly);
         LstSetSelection(FormObject(ScheduleIntervalList), selection);
         CtlSetLabel(FormObject(ScheduleIntervalTrigger),
                     LstGetSelectionText(FormObject(ScheduleIntervalList), selection));
@@ -245,7 +250,8 @@ static Boolean ScheduleEvent(App *app, EventPtr event)
             if (selection < 0 || (UInt16)selection >= sizeof(intervals) / sizeof(intervals[0]))
                 return true;
             SyncSchedule schedule = {.minutes = intervals[selection],
-                .enabled = CtlGetValue(FormObject(ScheduleEnableCheckbox)) != 0};
+                .enabled = CtlGetValue(FormObject(ScheduleEnableCheckbox)) != 0,
+                .qualifiedRandomOnly = !CtlGetValue(FormObject(ScheduleStylusCheckbox))};
             UInt32 next = schedule.enabled ? TimGetSeconds() + (UInt32)schedule.minutes * 60 : 0;
             if (SetAlarm(&schedule, next) != errNone) {
                 FrmCustomAlert(SetupAlert, "Could not set the sync alarm.", "", "");

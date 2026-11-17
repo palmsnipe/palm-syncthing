@@ -108,4 +108,5 @@
 #define ScheduleIntervalList 1193
 #define ScheduleSaveButton 1194
 #define ScheduleCancelButton 1195
+#define ScheduleStylusCheckbox 1196
 #endif

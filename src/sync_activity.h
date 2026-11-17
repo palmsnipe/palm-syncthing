@@ -30,6 +30,7 @@ typedef struct {
     UInt32 next;
     UInt16 minutes;
     Boolean enabled, pending;
+    Boolean qualifiedRandomOnly;
 } SyncSchedule;
 
 #endif
