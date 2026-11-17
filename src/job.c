@@ -1660,16 +1660,6 @@ static __attribute__((noinline)) Boolean Connect(SyncJob *job)
         if (NetLibSocketOptionSet(job->net, job->socket, netSocketOptLevelSocket,
                 netSocketOptSockNonBlocking, &enabled, sizeof(enabled), job->timeout, &error) < 0)
             return Fail(job, "Could not configure TCP socket.", error);
-
-        NetSocketAddrINType address = { netSocketAddrINET, job->settings->port,
-                                        job->settings->address };
-        if (NetLibSocketConnect(job->net, job->socket, (NetSocketAddrType *)&address,
-                               sizeof(address), job->timeout, &error) < 0) {
-            if (error != netErrWouldBlock && error != netErrAlreadyInProgress)
-                return Fail(job, "Could not connect to the peer.", error);
-            job->state = JOB_CONNECTING;
-            return true;
-        }
     } else {
         NetFDSetType writes, exceptions;
         netFDZero(&writes);
@@ -1689,6 +1679,21 @@ static __attribute__((noinline)) Boolean Connect(SyncJob *job)
                 netSocketOptSockErrorStatus, &socketError, &size, job->timeout, &error) < 0 ||
             socketError)
             return Fail(job, "Could not connect to the peer.", error ? error : socketError);
+    }
+
+    /* A writable socket with no pending error can still need NetLib to
+     * finish the connect before we change the socket mode or send TLS. */
+    NetSocketAddrINType address = { netSocketAddrINET, job->settings->port,
+                                    job->settings->address };
+    if (NetLibSocketConnect(job->net, job->socket, (NetSocketAddrType *)&address,
+                           sizeof(address), job->timeout, &error) < 0 &&
+        error != netErrSocketAlreadyConnected) {
+        if (error != netErrWouldBlock && error != netErrAlreadyInProgress &&
+            error != netErrSocketBusy)
+            return Fail(job, "Could not connect to the peer.", error);
+        if (Expired(job->since, 15)) return Fail(job, "TCP connect timed out or failed.", error);
+        job->state = JOB_CONNECTING;
+        return true;
     }
     UInt32 connectedAt = TimGetTicks();
     job->tcpTicks = connectedAt - job->since;
