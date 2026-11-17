@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch or verify the official PalmTLS release binary pinned by PalmSyncthing."""
+"""Fetch the default PalmTLS binary or verify a supported release binary."""
 
 import argparse
 import hashlib
@@ -21,6 +21,7 @@ def main():
     args = parser.parse_args()
     release = json.loads((ROOT / "palm-tls.release.json").read_text())
     tag, asset, expected = (release[key] for key in ("tag", "asset", "sha256"))
+    supported = {asset: expected, **release["compatible_assets"]}
     path = args.prc or ROOT / "build" / "deps" / "palm-tls" / tag / asset
     try:
         if args.prc is not None or path.exists():
@@ -37,7 +38,12 @@ def main():
                     downloaded.replace(path)
     except OSError as error:
         parser.exit(1, f"PalmTLS {tag}: {error}\n")
-    if actual != expected:
+    if args.prc is not None:
+        if actual not in supported.values():
+            names = ", ".join(supported)
+            parser.exit(1, f"{path} does not match a supported PalmTLS {tag} release PRC.\n"
+                           f"Supported assets: {names}.\n")
+    elif actual != expected:
         parser.exit(1, f"{path} does not match the official PalmTLS {tag} SHA-256.\n"
                        f"Expected {expected}; got {actual}.\n")
     print(path.resolve() if args.print_path else f"Verified PalmTLS {tag}: {path.resolve()}")

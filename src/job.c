@@ -185,10 +185,10 @@ static const Char *RandomError(Boolean qualifiedOnly)
 static const Char *StylusLibraryError(UInt32 caps)
 {
     if (caps & PALM_TLS_CAP_BROWSER_STYLUS_SEED)
-        return "Install PalmTLSArm-TLS13.prc to use stylus seeding with Syncthing.";
+        return "Use PalmTLS Modern or Full.";
 #ifndef PALMSYNCTHING_EMULATOR_TEST
     if (caps & PALM_TLS_CAP_TEST_RANDOM)
-        return "Replace the PalmTLS test library with PalmTLSArm-TLS13.prc.";
+        return "Install a release PalmTLS build.";
 #endif
     return NULL;
 }

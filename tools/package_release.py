@@ -53,7 +53,11 @@ def main():
         ["git", "-C", ROOT, "rev-parse", "HEAD"], text=True
     ).strip()
     tls_release = f"{TLS_REPO}/releases/tag/{tls['tag']}"
-    tls_download = f"{TLS_REPO}/releases/download/{tls['tag']}/{tls['asset']}"
+    tls_downloads = f"{TLS_REPO}/releases/download/{tls['tag']}"
+    tls_download = f"{tls_downloads}/{tls['asset']}"
+    tls_alternatives = " or ".join(
+        f"[`{asset}`]({tls_downloads}/{asset})" for asset in tls["compatible_assets"]
+    )
     changes_path = ROOT / "docs" / "releases" / f"{version}.md"
     changes = changes_path.read_text(encoding="utf-8").strip() if changes_path.is_file() else ""
     if args.tag and not changes:
@@ -80,8 +84,10 @@ def main():
         "Pairing with a stylus-generated seed is experimental.\n\n"
         "Install `PalmSyncthing.prc` into internal memory. Use the standalone PRC or extract "
         "it from the ZIP, which also includes the license and third-party notices. "
-        f"Also install [`{tls['asset']}` (official PalmTLS {tls['tag']})]({tls_download}) "
-        f"if that version is not already installed. {setup}"
+        f"Use one of the [PalmTLS {tls['tag']} ARM packages]({tls_release}). "
+        f"Choose [`{tls['asset']}`]({tls_download}) for TLS 1.3, "
+        f"or {tls_alternatives} if your other Palm apps need TLS 1.2. "
+        f"Keep your existing PalmTLS installation if it is one of these packages. {setup}"
         f"{changes}"
         f"{app_source_link}"
         f"[PalmTLS source used by the app]({TLS_REPO}/tree/{tls_revision})\n"
