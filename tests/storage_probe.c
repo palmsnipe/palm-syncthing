@@ -153,10 +153,22 @@ static UInt16 exercise(void)
     Char *large = data + 1;
     UInt8 version[32], expected[32], actualBlock[32];
     Sha256 portable, block;
-    CatalogRecord installed;
+    CatalogBaseline installed;
     Boolean found;
     for (UInt16 i = 0; i < sizeof(data) - 2; ++i) large[i] = 'a' + i % 26;
     large[sizeof(data) - 2] = '\0';
+    const UInt16 lengths[] = {0, 55, 56, 63, 64, 257};
+    PalmSha256 portableOnly = {0};
+    CHECK(store->nativeHash.entry, 83);
+    for (UInt16 i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        sha256_init(&portable);
+        sha256_update(&portable, large, lengths[i]);
+        sha256_final(&portable, expected);
+        palm_sha256_digest(&store->nativeHash, large, lengths[i], actualBlock);
+        CHECK(digest_equal(actualBlock, expected), 84);
+        palm_sha256_digest(&portableOnly, large, lengths[i], actualBlock);
+        CHECK(digest_equal(actualBlock, expected), 85);
+    }
     MemSet(version, sizeof(version), 15);
     CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);
     /* Start the block digest after an earlier 64-byte write. Its buffer
@@ -227,14 +239,17 @@ static UInt16 exercise(void)
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && !found, 76);
     CHECK(storage_track_local(store, neighbor, version, expected) == storageOk &&
           storage_track_local(store, cached, version, expected) == storageOk, 77);
+    for (UInt16 i = 0; i < 4; ++i)
+        CHECK(storage_track_local(store, cached, version, expected) == storageOk, 86);
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 78);
-    CHECK(catalog_read(store, neighbor, &installed, &found) == errNone && found &&
-          StrCompare(installed.path, neighbor) == 0, 79);
     MemSet(version, sizeof(version), 17);
     CHECK(storage_track_local(store, cached, version, expected) == storageOk, 80);
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 81);
+    MemSet(version, sizeof(version), 16);
+    CHECK(catalog_read(store, neighbor, &installed, &found) == errNone && found &&
+          digest_equal(installed.version, version), 79);
     store->scanCache->used = STORAGE_SCAN_CACHE_SIZE - sizeof(*store->scanCache);
     CHECK(catalog_read(store, "checked.txt", &installed, &found) == errNone && found &&
           !store->scanCache->heads[catalog_bucket("checked.txt")], 82);

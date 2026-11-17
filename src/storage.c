@@ -26,19 +26,34 @@ typedef struct {
 } CardMarker;
 
 typedef struct {
-    Char path[STORAGE_PATH_MAX + 1];
     UInt8 version[STORAGE_DIGEST_SIZE];
     UInt8 digest[STORAGE_DIGEST_SIZE];
+} CatalogBaseline;
+
+typedef struct {
+    Char path[STORAGE_PATH_MAX + 1];
+    CatalogBaseline baseline;
 } CatalogRecord;
 
 typedef struct {
+    CatalogRecord item;
+    UInt8 hash[STORAGE_DIGEST_SIZE];
+} CatalogRow;
+
+_Static_assert(sizeof(CatalogRow) == sizeof(CatalogRecord) + STORAGE_DIGEST_SIZE,
+               "Catalog rows must match the existing on-card format");
+_Static_assert(sizeof(CatalogRecord) == STORAGE_PATH_MAX + 1 + 2 * STORAGE_DIGEST_SIZE,
+               "The catalog path and digests must be packed");
+
+typedef struct {
     UInt16 older;
-    UInt8 version[STORAGE_DIGEST_SIZE], digest[STORAGE_DIGEST_SIZE];
+    CatalogBaseline baseline;
     Char path[];
 } CachedCatalogRecord;
 
 typedef struct StorageScanCache {
     UInt16 used, heads[256];
+    CatalogRow batch[4];
     UInt8 records[];
 } StorageScanCache;
 
@@ -438,7 +453,7 @@ static StorageResult read_path_digest(UInt16 volume, Char *path, PathDigest *res
     return status == storageOk ? from_vfs(error) : status;
 }
 
-static UInt8 catalog_bucket(const Char *path)
+static UInt8 __attribute__((noinline)) catalog_bucket(const Char *path)
 {
     UInt32 hash = 2166136261UL;
     while (*path) hash = (hash ^ (UInt8)*path++) * 16777619UL;
@@ -448,33 +463,28 @@ static UInt8 catalog_bucket(const Char *path)
 static void catalog_path(const PalmStorage *store, Char *output, UInt8 bucket)
 {
     static const Char hex[] = "0123456789ABCDEF";
-    full_path(store, output, CATALOG);
-    UInt16 length = StrLen(store->root) + sizeof(CATALOG);
-    output[length - 2] = hex[bucket >> 4];
-    output[length - 1] = hex[bucket & 15];
+    Char name[] = CATALOG;
+    name[sizeof(name) - 3] = hex[bucket >> 4];
+    name[sizeof(name) - 2] = hex[bucket & 15];
+    full_path(store, output, name);
 }
 
 void storage_cache_catalog(PalmStorage *store, Boolean enable)
 {
     if (store->scanCache) MemPtrFree(store->scanCache);
     store->scanCache = enable ? MemPtrNew(STORAGE_SCAN_CACHE_SIZE) : NULL;
-    if (store->scanCache) MemSet(store->scanCache, sizeof(*store->scanCache), 0);
+    if (store->scanCache) MemSet(store->scanCache, offsetof(StorageScanCache, batch), 0);
 }
 
 /* Bucketed append logs keep per-file lookups short with bounded memory. Each
  * record has a checksum. Readers ignore an incomplete append at the tail. */
-static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecord *record, Boolean *found)
+static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBaseline *baseline, Boolean *found)
 {
     Char bucket[INTERNAL_PATH_SIZE];
     UInt8 computedHash[STORAGE_DIGEST_SIZE];
     FileRef file = vfsInvalidFileRef;
     UInt32 size = 0;
-    struct {
-        CatalogRecord item;
-        UInt8 hash[STORAGE_DIGEST_SIZE];
-    } row;
-    _Static_assert(sizeof(row) == sizeof(row.item) + sizeof(row.hash),
-                   "Catalog rows must match the existing on-card format");
+    CatalogRow single;
     Err error;
     const UInt8 number = catalog_bucket(path);
     StorageScanCache *cache = store->scanCache;
@@ -484,9 +494,7 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecor
         while (head > 1) {
             const CachedCatalogRecord *item = (const void *)(cache->records + head - 2);
             if (StrCompare(path, item->path) == 0) {
-                StrCopy(record->path, item->path);
-                MemMove(record->version, item->version, sizeof(record->version));
-                MemMove(record->digest, item->digest, sizeof(record->digest));
+                MemMove(baseline, &item->baseline, sizeof(*baseline));
                 *found = true;
                 break;
             }
@@ -506,37 +514,42 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecor
     }
     if (error != errNone) return error;
     error = VFSFileSize(file, &size);
-    while (error == errNone && size >= sizeof(row)) {
-        Sha256 hash;
-        error = read_exact(file, &row, sizeof(row));
-        if (error != errNone) break;
-        sha256_init(&hash);
-        palm_sha256_update(&store->nativeHash, &hash, &row.item, sizeof(row.item));
-        sha256_final(&hash, computedHash);
-        if (!digest_equal(row.hash, computedHash) || row.item.path[STORAGE_PATH_MAX] != 0 ||
-            !storage_path_valid(row.item.path)) {
+    CatalogRow *row = NULL;
+    UInt16 pending = 0;
+    while (error == errNone && size >= sizeof(single)) {
+        if (!pending) {
+            row = cache ? cache->batch : &single;
+            pending = cache ? (size >= sizeof(cache->batch) ?
+                sizeof(cache->batch) / sizeof(single) : size / sizeof(single)) : 1;
+            error = read_exact(file, row, pending * sizeof(single));
+            if (error != errNone) break;
+        }
+        palm_sha256_digest(&store->nativeHash, &row->item, sizeof(row->item), computedHash);
+        if (!digest_equal(row->hash, computedHash) || row->item.path[STORAGE_PATH_MAX] != 0 ||
+            !storage_path_valid(row->item.path)) {
             error = vfsErrBadData;
             break;
         }
-        if (StrCompare(path, row.item.path) == 0) {
-            MemMove(record, &row.item, sizeof(*record));
+        if (StrCompare(path, row->item.path) == 0) {
+            MemMove(baseline, &row->item.baseline, sizeof(*baseline));
             *found = true;
         }
         if (head) {
-            UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(row.item.path) + 2) & ~1U;
+            UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(row->item.path) + 2) & ~1U;
             if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) {
                 head = 0;
             } else {
                 CachedCatalogRecord *item = (void *)(cache->records + cache->used);
                 item->older = head;
-                MemMove(item->version, row.item.version, sizeof(item->version));
-                MemMove(item->digest, row.item.digest, sizeof(item->digest));
-                StrCopy(item->path, row.item.path);
+                MemMove(&item->baseline, &row->item.baseline, sizeof(item->baseline));
+                StrCopy(item->path, row->item.path);
                 head = cache->used + 2;
                 cache->used += bytes;
             }
         }
-        size -= sizeof(row);
+        ++row;
+        --pending;
+        size -= sizeof(single);
     }
     error = finish_handle(file, error);
     if (cache) {
@@ -553,16 +566,13 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     const UInt32 recordSize = sizeof(*record) + sizeof(digest);
     FileRef file = vfsInvalidFileRef;
     UInt32 size = 0, end;
-    Sha256 hash;
     Err error;
     const UInt8 number = catalog_bucket(record->path);
     if (store->scanCache) store->scanCache->heads[number] = 0;
     catalog_path(store, bucket, number);
     error = VFSFileOpen(store->volume, bucket, vfsModeReadWrite | vfsModeCreate, &file);
     if (error != errNone) return error;
-    sha256_init(&hash);
-    sha256_update(&hash, record, sizeof(*record));
-    sha256_final(&hash, digest);
+    palm_sha256_digest(&store->nativeHash, record, sizeof(*record), digest);
     error = VFSFileSize(file, &size);
     end = size - (size % recordSize);
     if (error == errNone && end > FILE_SIZE_MAX - recordSize) error = vfsErrVolumeFull;
@@ -584,14 +594,11 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
 static Err read_journal(const PalmStorage *store, const Char *name, JournalRecord *record)
 {
     UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE], digest[STORAGE_DIGEST_SIZE];
-    Sha256 hash;
     Char path[INTERNAL_PATH_SIZE];
     full_path(store, path, name);
     Err error = read_fixed(store->volume, path, buffer, sizeof(buffer));
     if (error != errNone) return error;
-    sha256_init(&hash);
-    sha256_update(&hash, buffer, sizeof(*record));
-    sha256_final(&hash, digest);
+    palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), digest);
     if (!digest_equal(buffer + sizeof(*record), digest)) return vfsErrBadData;
     MemMove(record, buffer, sizeof(*record));
     if (record->installed.path[STORAGE_PATH_MAX] != 0 || !storage_path_valid(record->installed.path) ||
@@ -603,11 +610,8 @@ static Err read_journal(const PalmStorage *store, const Char *name, JournalRecor
 static Err write_journal(const PalmStorage *store, const Char *name, const JournalRecord *record)
 {
     UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE];
-    Sha256 hash;
     MemMove(buffer, record, sizeof(*record));
-    sha256_init(&hash);
-    sha256_update(&hash, buffer, sizeof(*record));
-    sha256_final(&hash, buffer + sizeof(*record));
+    palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), buffer + sizeof(*record));
     Char path[INTERNAL_PATH_SIZE];
     full_path(store, path, name);
     return write_new(store->volume, path, buffer, sizeof(buffer));
@@ -668,7 +672,7 @@ static StorageResult recover(PalmStorage *store)
     if (old.exists && (!record.replacing || !digest_equal(old.digest, record.previousDigest)))
         return storageRecoveryNeeded;
 
-    if (current.exists && digest_equal(current.digest, record.installed.digest)) {
+    if (current.exists && digest_equal(current.digest, record.installed.baseline.digest)) {
         /* The full verified new file reached its destination. */
         error = catalog_append(store, &record.installed);
         if (error == errNone && old.exists) error = remove_owned(store->volume, backup);
@@ -797,7 +801,7 @@ Boolean storage_scanned_unchanged(PalmStorage *store, const Char *path, UInt32 s
 StorageResult storage_local_baseline(PalmStorage *store, const Char *path, UInt8 version[32],
                                      UInt8 digest[32], Boolean *found)
 {
-    CatalogRecord record;
+    CatalogBaseline record;
     Err error = catalog_read(store, path, &record, found);
     if (error == errNone && *found) {
         MemMove(version, record.version, sizeof(record.version));
@@ -812,8 +816,8 @@ StorageResult storage_track_local(PalmStorage *store, const Char *path, const UI
     CatalogRecord record;
     MemSet(&record, sizeof(record), 0);
     StrCopy(record.path, path);
-    MemMove(record.version, version, sizeof(record.version));
-    MemMove(record.digest, digest, sizeof(record.digest));
+    MemMove(record.baseline.version, version, sizeof(record.baseline.version));
+    MemMove(record.baseline.digest, digest, sizeof(record.baseline.digest));
     return from_vfs(catalog_append(store, &record));
 }
 
@@ -1092,7 +1096,7 @@ static StorageResult prepare_temporary(PalmStorage *store)
 
     MemSet(&journal, sizeof(journal), 0);
     StrCopy(journal.installed.path, store->path);
-    MemMove(journal.installed.version, store->version, sizeof(store->version));
+    MemMove(journal.installed.baseline.version, store->version, sizeof(store->version));
     MemMove(journal.previousDigest, store->previousDigest, sizeof(store->previousDigest));
     journal.stage = JOURNAL_STARTED;
     journal.replacing = store->replacing;
@@ -1122,7 +1126,7 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
                                  const UInt8 version[STORAGE_DIGEST_SIZE])
 {
     Char final[FULL_PATH_SIZE];
-    CatalogRecord record;
+    CatalogBaseline record;
     Boolean found, exists;
     UInt32 attributes;
     StorageResult status;
@@ -1261,8 +1265,8 @@ StorageResult storage_file_finish(PalmStorage *store)
     }
     MemSet(&journal, sizeof(journal), 0);
     StrCopy(journal.installed.path, store->path);
-    MemMove(journal.installed.version, store->version, sizeof(store->version));
-    sha256_final(&store->digest, journal.installed.digest);
+    MemMove(journal.installed.baseline.version, store->version, sizeof(store->version));
+    sha256_final(&store->digest, journal.installed.baseline.digest);
     MemMove(journal.previousDigest, store->previousDigest, sizeof(store->previousDigest));
     journal.replacing = store->replacing;
     journal.stage = JOURNAL_READY;

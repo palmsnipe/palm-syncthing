@@ -199,7 +199,8 @@ static void transform(uint32_t state[8], const uint8_t input[64])
 
 #ifdef PALMSYNCTHING_SHA256_ARMLET
 /* Big-endian request words: input address, block count (with the pair flag),
- * optional prefix block addresses, then one or two chaining states. */
+ * optional prefix block addresses, then one or two chaining states.
+ * A digest request instead carries a flagged byte count and an output address. */
 uint32_t __attribute__((section(".text.entry")))
 sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback)
 {
@@ -207,6 +208,13 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
     (void)callback;
     const uint8_t *input = (const uint8_t *)(uintptr_t)get_u32(request);
     uint32_t blocks = get_u32(request + 4);
+    if (blocks & SHA256_ARMLET_DIGEST) {
+        Sha256 hash;
+        sha256_init(&hash);
+        sha256_update(&hash, input, blocks & ~SHA256_ARMLET_DIGEST);
+        sha256_final(&hash, (uint8_t *)(uintptr_t)get_u32(request + 8));
+        return 1;
+    }
     const uint8_t *prefix = (const uint8_t *)(uintptr_t)get_u32(request + 8);
     uint32_t state[8];
     for (unsigned i = 0; i < 8; ++i)
@@ -248,7 +256,8 @@ sha256_armlet_entry(const void *emulator, uint8_t *request, const void *callback
         put_u32(request + 16 + i * 4, state[i]);
     return 1;
 }
-#else
+#endif
+
 void sha256_init(Sha256 *hash)
 {
     hash->state[0] = 0x6a09e667UL;
@@ -302,4 +311,3 @@ void sha256_final(Sha256 *hash, uint8_t digest[32])
     transform(hash->state, hash->buffer);
     for (i = 0; i < 8; ++i) put_u32(digest + 4 * i, hash->state[i]);
 }
-#endif

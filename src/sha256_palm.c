@@ -1,6 +1,5 @@
 #include "sha256_palm.h"
-
-#define SHA256_ARMLET_ID 1
+#include "resource.h"
 
 static Boolean NativeSupported(void)
 {
@@ -93,6 +92,19 @@ void palm_sha256_update_pair(const PalmSha256 *native, Sha256 *first, Sha256 *se
     palm_sha256_update(native, second, data, length);
 }
 
+void palm_sha256_digest(const PalmSha256 *native, const void *data, UInt16 length,
+                        UInt8 digest[32])
+{
+    if (native->entry) {
+        UInt32 request[] = {(UInt32)data, length | SHA256_ARMLET_DIGEST, (UInt32)digest};
+        if (PceNativeCall(native->entry, request) == 1) return;
+    }
+    Sha256 hash;
+    sha256_init(&hash);
+    sha256_update(&hash, data, length);
+    sha256_final(&hash, digest);
+}
+
 void palm_sha256_close(PalmSha256 *native)
 {
     if (!native->resource) return;
@@ -107,7 +119,7 @@ void palm_sha256_open(PalmSha256 *native)
     if (!NativeSupported()) return;
     /* PalmTLS also has an armc/1. Use our own resource type so opening the
      * shared library cannot hide the SHA-256 code behind its resource DB. */
-    native->resource = DmGetResource('psha', SHA256_ARMLET_ID);
+    native->resource = DmGetResource('psha', Sha256ArmletID);
     if (!native->resource) return;
     native->entry = (NativeFuncType *)MemHandleLock(native->resource);
     if (!native->entry) {

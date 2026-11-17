@@ -157,3 +157,31 @@ Times are median Palm seconds. Scan substeps are included in the scan
 total. The baseline CSV includes the fresh sync used to seed the card
 as run 0. [Baseline CSV](flat-files-before-local-scan.csv) and
 [optimized CSV](flat-files-after-local-scan.csv).
+
+## Catalog reads
+
+A separate timed pass attributed 4.85 seconds of the local scan to catalog
+lookups, 3.79 seconds to local and peer index lookups, and 3.74 seconds to
+hashing file contents. The catalog now reads up to four complete records per
+VFS call using space within the existing 48 KiB scan cache. It computes
+each record's SHA-256 in one ARM call and uses portable SHA-256 if the native
+resource is unavailable. The instrumented catalog lookup time fell to
+3.88 seconds.
+
+The same 512 files in one directory were benchmarked on the same 300 MIPS
+Palm TX emulator. Each build ran three unchanged passes from copies of the
+same populated session and FAT16 card. The baseline was `42884d9`. Every
+pass scanned 8 MiB, verified all 512 files byte-for-byte, and downloaded zero
+blocks.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Total sync | 31.47 s | 31.29 s |
+| File checking | 30.12 s | 29.63 s |
+| ↳ Scan Palm files | 14.92 s | 14.41 s |
+| ↳ Compare with indexes and catalog | 9.08 s | 8.44 s |
+
+Times are medians. Local scan runs ranged from 14.90 to 15.09 seconds before
+and from 14.33 to 15.06 seconds after. The baseline CSV contains the
+fresh seed sync as run 0. [Baseline CSV](flat-files-before-catalog-batch.csv)
+and [optimized CSV](flat-files-after-catalog-batch.csv).

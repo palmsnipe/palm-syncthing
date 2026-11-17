@@ -1102,8 +1102,7 @@ static Boolean StartLocal(SyncJob *job)
     if (scan->scannedUnchanged) MemSet(scan->scannedUnchanged, scannedSize, 0);
     if (transfer->entries + entries >= 64) {
         const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
-        if (!job->manifestLinks &&
-            MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
             freeBytes >= size + RX_HEAP_RESERVE && largest >= size)
             job->manifestLinks = MemPtrNew(size);
         if (job->manifestLinks) {
@@ -1170,11 +1169,10 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock)
         return true;
     if (hasRemote && remote.file.deleted)
         return true; /* A kept copy from the receive-only era. */
-    if (hasRemote && !remote.file.deleted &&
-        (remote.file.type != BEP_REGULAR || !remote.usable || remote.file.invalid))
+    if (hasRemote && (remote.file.type != BEP_REGULAR || !remote.usable || remote.file.invalid))
         return true;
     if (!hasLocal && hasRemote && !hasBaseline) {
-        if (remote.file.deleted || MemCmp(remote.version, blockVersion, 32) == 0) return true;
+        if (MemCmp(remote.version, blockVersion, 32) == 0) return true;
         transfer->entry.file = remote.file;
         ++transfer->conflicts;
         NoteIssue(transfer, "Different untracked copies:");

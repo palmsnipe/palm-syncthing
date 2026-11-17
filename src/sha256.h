@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define SHA256_ARMLET_PAIR UINT32_C(0x80000000)
+#define SHA256_ARMLET_DIGEST UINT32_C(0x40000000)
 
 typedef struct {
     uint32_t state[8];
