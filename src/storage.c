@@ -32,6 +32,17 @@ typedef struct {
 } CatalogRecord;
 
 typedef struct {
+    UInt16 older;
+    UInt8 version[STORAGE_DIGEST_SIZE], digest[STORAGE_DIGEST_SIZE];
+    Char path[];
+} CachedCatalogRecord;
+
+typedef struct StorageScanCache {
+    UInt16 used, heads[256];
+    UInt8 records[];
+} StorageScanCache;
+
+typedef struct {
     CatalogRecord installed;
     UInt8 previousDigest[STORAGE_DIGEST_SIZE];
     UInt8 stage;
@@ -427,15 +438,27 @@ static StorageResult read_path_digest(UInt16 volume, Char *path, PathDigest *res
     return status == storageOk ? from_vfs(error) : status;
 }
 
-static void catalog_path(const PalmStorage *store, Char *output, const Char *path)
+static UInt8 catalog_bucket(const Char *path)
 {
-    static const Char hex[] = "0123456789ABCDEF";
     UInt32 hash = 2166136261UL;
     while (*path) hash = (hash ^ (UInt8)*path++) * 16777619UL;
+    return hash >> 24;
+}
+
+static void catalog_path(const PalmStorage *store, Char *output, UInt8 bucket)
+{
+    static const Char hex[] = "0123456789ABCDEF";
     full_path(store, output, CATALOG);
     UInt16 length = StrLen(store->root) + sizeof(CATALOG);
-    output[length - 2] = hex[(hash >> 28) & 15];
-    output[length - 1] = hex[(hash >> 24) & 15];
+    output[length - 2] = hex[bucket >> 4];
+    output[length - 1] = hex[bucket & 15];
+}
+
+void storage_cache_catalog(PalmStorage *store, Boolean enable)
+{
+    if (store->scanCache) MemPtrFree(store->scanCache);
+    store->scanCache = enable ? MemPtrNew(STORAGE_SCAN_CACHE_SIZE) : NULL;
+    if (store->scanCache) MemSet(store->scanCache, sizeof(*store->scanCache), 0);
 }
 
 /* Bucketed append logs keep per-file lookups short with bounded memory. Each
@@ -453,10 +476,34 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecor
     _Static_assert(sizeof(row) == sizeof(row.item) + sizeof(row.hash),
                    "Catalog rows must match the existing on-card format");
     Err error;
-    catalog_path(store, bucket, path);
-    error = VFSFileOpen(store->volume, bucket, vfsModeRead, &file);
+    const UInt8 number = catalog_bucket(path);
+    StorageScanCache *cache = store->scanCache;
+    UInt16 head = cache ? cache->heads[number] : 0;
     *found = false;
-    if (missing(error)) return errNone;
+    if (head) {
+        while (head > 1) {
+            const CachedCatalogRecord *item = (const void *)(cache->records + head - 2);
+            if (StrCompare(path, item->path) == 0) {
+                StrCopy(record->path, item->path);
+                MemMove(record->version, item->version, sizeof(record->version));
+                MemMove(record->digest, item->digest, sizeof(record->digest));
+                *found = true;
+                break;
+            }
+            head = item->older;
+        }
+        return errNone;
+    }
+    /* A bucket can be reused only after every complete row is validated.
+     * Offset 0 means uncached, and 1 is the end of the list. */
+    UInt16 start = cache ? cache->used : 0;
+    head = cache ? 1 : 0;
+    catalog_path(store, bucket, number);
+    error = VFSFileOpen(store->volume, bucket, vfsModeRead, &file);
+    if (missing(error)) {
+        if (cache) cache->heads[number] = 1;
+        return errNone;
+    }
     if (error != errNone) return error;
     error = VFSFileSize(file, &size);
     while (error == errNone && size >= sizeof(row)) {
@@ -475,9 +522,28 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogRecor
             MemMove(record, &row.item, sizeof(*record));
             *found = true;
         }
+        if (head) {
+            UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(row.item.path) + 2) & ~1U;
+            if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) {
+                head = 0;
+            } else {
+                CachedCatalogRecord *item = (void *)(cache->records + cache->used);
+                item->older = head;
+                MemMove(item->version, row.item.version, sizeof(item->version));
+                MemMove(item->digest, row.item.digest, sizeof(item->digest));
+                StrCopy(item->path, row.item.path);
+                head = cache->used + 2;
+                cache->used += bytes;
+            }
+        }
         size -= sizeof(row);
     }
-    return finish_handle(file, error);
+    error = finish_handle(file, error);
+    if (cache) {
+        if (!head || error != errNone) cache->used = start;
+        else cache->heads[number] = head;
+    }
+    return error;
 }
 
 static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
@@ -489,7 +555,9 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     UInt32 size = 0, end;
     Sha256 hash;
     Err error;
-    catalog_path(store, bucket, record->path);
+    const UInt8 number = catalog_bucket(record->path);
+    if (store->scanCache) store->scanCache->heads[number] = 0;
+    catalog_path(store, bucket, number);
     error = VFSFileOpen(store->volume, bucket, vfsModeReadWrite | vfsModeCreate, &file);
     if (error != errNone) return error;
     sha256_init(&hash);
@@ -658,6 +726,7 @@ void storage_on_unmount(PalmStorage *store, UInt16 volume)
 {
     /* The notification is sent after VFS has invalidated every opened handle. */
     if (store->volume == volume) {
+        storage_cache_catalog(store, false);
         palm_sha256_close(&store->nativeHash);
         storage_init(store);
     }
@@ -1249,6 +1318,7 @@ void storage_file_abort(PalmStorage *store)
 
 void storage_close(PalmStorage *store)
 {
+    storage_cache_catalog(store, false);
     storage_file_abort(store);
     storage_spool_close(store);
     palm_sha256_close(&store->nativeHash);

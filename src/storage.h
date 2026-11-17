@@ -12,6 +12,7 @@
 #define STORAGE_ROOT_MAX (STORAGE_DEST_MAX + 1)
 #define STORAGE_BINDING_SIZE 16
 #define STORAGE_DIGEST_SIZE 32
+#define STORAGE_SCAN_CACHE_SIZE (48UL * 1024)
 
 typedef enum {
     storageOk,
@@ -50,6 +51,7 @@ typedef struct {
     VersioningMode versioning;
     Sha256 digest;
     PalmSha256 nativeHash;
+    struct StorageScanCache *scanCache;
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 readTicks, hashTicks, readCalls;
     UInt32 writeTicks, writeHashTicks;
@@ -75,6 +77,8 @@ void storage_spool_close(PalmStorage *store);
 StorageResult storage_local_index(PalmStorage *store, FileRef *file);
 StorageResult storage_open_directory(PalmStorage *store, const Char *relative, FileRef *file);
 StorageResult storage_open_local(PalmStorage *store, const Char *relative, FileRef *file);
+/* Optional cache for the local scan. A miss or allocation failure reads the card. */
+void storage_cache_catalog(PalmStorage *store, Boolean enable);
 StorageResult storage_local_baseline(PalmStorage *store, const Char *path, UInt8 version[32],
                                      UInt8 digest[32], Boolean *found);
 StorageResult storage_track_local(PalmStorage *store, const Char *path, const UInt8 version[32],

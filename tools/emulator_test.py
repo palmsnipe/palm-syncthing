@@ -294,6 +294,7 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         local = work / "mount" / destination
         (local / "from-palm.bin").write_bytes(payload)
         (local / "same.txt").write_bytes(b"edited on Palm\n")
+        (local / "empty.txt").write_bytes(b"")
         for sidecar in local.glob("._*"):
             sidecar.unlink()
     launch_app(emulator, "Launcher")
@@ -318,13 +319,16 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     tap(emulator, 31, 149)
     def uploaded():
         file = shares[folder] / "from-palm.bin"
-        return file.is_file() and file.read_bytes() == payload and (
-            shares[folder] / "same.txt").read_bytes() == b"edited on Palm\n"
+        empty = shares[folder] / "empty.txt"
+        return (file.is_file() and file.read_bytes() == payload and
+                empty.is_file() and empty.stat().st_size == 0 and
+                (shares[folder] / "same.txt").read_bytes() == b"edited on Palm\n")
     until(uploaded, args.timeout, "Stock Syncthing did not receive the new and edited Palm files")
     if (shares[folder] / "._same.txt").exists():
         raise RuntimeError("The Palm published a Finder sidecar")
     files["from-palm.bin"] = payload
     files["same.txt"] = b"edited on Palm\n"
+    files["empty.txt"] = b""
     screenshot(emulator, args.output, "send-receive-complete")
     # Edit the on-card copy after Syncthing accepted the preceding local version.
     changed_card = work / "renamed.img"

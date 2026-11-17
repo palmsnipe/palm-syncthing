@@ -1111,6 +1111,9 @@ static Boolean StartLocal(SyncJob *job)
             transfer->manifest.links = job->manifestLinks;
             scan->manifest.links = job->manifestLinks + MANIFEST_CACHE_SLOTS;
         }
+        if (MemHeapFreeBytes(MemPtrHeapID(job), &freeBytes, &largest) == errNone &&
+            freeBytes >= STORAGE_SCAN_CACHE_SIZE + RX_HEAP_RESERVE && largest >= STORAGE_SCAN_CACHE_SIZE)
+            storage_cache_catalog(&transfer->storage, true);
     }
     result = storage_open_directory(&transfer->storage, "", &scan->directories[0]);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
@@ -1128,7 +1131,7 @@ static int64_t PalmUnixTime(void)
     return seconds > 0 ? seconds : 1;
 }
 
-static Boolean FinishLocalFile(SyncJob *job)
+static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock)
 {
     FolderTransfer *transfer = &job->transfer;
     LocalScan *scan = &transfer->local;
@@ -1139,8 +1142,6 @@ static Boolean FinishLocalFile(SyncJob *job)
     VFSFileClose(scan->input);
     scan->input = vfsInvalidFileRef;
     sha256_final(&scan->content, digest);
-    Sha256 blocks = scan->manifest.version;
-    sha256_final(&blocks, blockVersion);
     if (!manifest_find_checked(&scan->manifest, scan->path, &local, &hasLocal) ||
         !manifest_find_checked(&transfer->manifest, scan->path, &remote, &hasRemote))
         return FolderFail(job, "Could not compare the Palm and peer indexes.", 0);
@@ -1154,11 +1155,19 @@ static Boolean FinishLocalFile(SyncJob *job)
         UInt32 offset = transfer->manifest.current;
         *ScannedSlot(scan, offset) = offset;
     }
+    if (matchesBaseline) return true;
+    Sha256 blocks;
+    if (singleBlock) {
+        sha256_init(&blocks);
+        sha256_update(&blocks, digest, sizeof(digest));
+    } else {
+        blocks = scan->manifest.version;
+    }
+    sha256_final(&blocks, blockVersion);
     BepFile next = {0};
     if (hasLocal && !local.file.invalid && !local.file.deleted &&
         MemCmp(local.version, blockVersion, 32) == 0)
         return true;
-    if (matchesBaseline) return true;
     if (hasRemote && remote.file.deleted)
         return true; /* A kept copy from the receive-only era. */
     if (hasRemote && !remote.file.deleted &&
@@ -1204,7 +1213,13 @@ static Boolean FinishLocalFile(SyncJob *job)
         NoteIssue(transfer, "Would send:");
         return true;
     }
-    /* Lookup changed the current read cursor, but the write cursor still holds the staged blocks. */
+    /* A single block is the whole-file digest. Stage it only when publishing. */
+    if (singleBlock) {
+        BepBlock block = {.size = scan->size, .hash_valid = 1};
+        MemMove(block.hash, digest, sizeof(block.hash));
+        if (!manifest_begin_file(&scan->manifest) || !manifest_add_block(&scan->manifest, &block))
+            return FolderFail(job, "Could not stage Palm file blocks.", 0);
+    }
     if (!manifest_end_file(&scan->manifest, &next) ||
         !manifest_checkpoint(&scan->manifest, LOCAL_INDEX_ID, next.sequence))
         return FolderFail(job, "Could not save the Palm file index.", 0);
@@ -1220,6 +1235,7 @@ static Boolean ScanLocal(SyncJob *job)
     LocalScan *scan = &transfer->local;
     PalmStorage *storage = &transfer->storage;
     if (scan->input) {
+        Boolean singleBlock = scan->size <= BEP_BLOCK_MIN;
         EnsureRecordBuffer(job);
         UInt8 *buffer = job->recordRx ? job->recordRx : job->rx;
         UInt16 capacity = job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx);
@@ -1239,14 +1255,15 @@ static Boolean ScanLocal(SyncJob *job)
             ++transfer->scanReads;
             transfer->scanBytes += size;
 #endif
-            palm_sha256_update_pair(&storage->nativeHash, &scan->hash, &scan->content, buffer, size);
+            if (singleBlock) palm_sha256_update(&storage->nativeHash, &scan->content, buffer, size);
+            else palm_sha256_update_pair(&storage->nativeHash, &scan->hash, &scan->content, buffer, size);
 #ifdef PALMSYNCTHING_BENCHMARK
             transfer->scanHashTicks += TimGetTicks() - readDone;
 #endif
             scan->offset += size;
             scan->hashed += size;
         }
-        if (scan->hashed == BEP_BLOCK_MIN || scan->offset == scan->size) {
+        if (!singleBlock && (scan->hashed == BEP_BLOCK_MIN || scan->offset == scan->size)) {
             BepBlock block = {.offset = scan->offset - scan->hashed,
                               .size = scan->hashed, .hash_valid = 1};
 #ifdef PALMSYNCTHING_BENCHMARK
@@ -1260,24 +1277,28 @@ static Boolean ScanLocal(SyncJob *job)
 #ifdef PALMSYNCTHING_BENCHMARK
             transfer->scanStageTicks += TimGetTicks() - started;
 #endif
-            if (scan->offset == scan->size) {
-                UInt32 end = scan->manifest.begin;
-                uint64_t sequence = scan->sequence;
+        }
+        if (scan->offset == scan->size) {
+            UInt32 end = singleBlock ? scan->manifest.end : scan->manifest.begin;
+            uint64_t sequence = scan->sequence;
 #ifdef PALMSYNCTHING_BENCHMARK
-                started = TimGetTicks();
+            UInt32 started = TimGetTicks();
 #endif
-                Boolean result = FinishLocalFile(job);
-                ++scan->scannedFiles;
+            Boolean result = FinishLocalFile(job, singleBlock);
+            ++scan->scannedFiles;
 #ifdef PALMSYNCTHING_BENCHMARK
-                transfer->scanCompareTicks += TimGetTicks() - started;
+            transfer->scanCompareTicks += TimGetTicks() - started;
 #endif
-                if (scan->sequence == sequence) scan->manifest.end = end;
-                return result;
-            }
+            if (scan->sequence == sequence) scan->manifest.end = end;
+            return result;
         }
         return true;
     }
-    if (!scan->depth) { scan->done = true; return true; }
+    if (!scan->depth) {
+        storage_cache_catalog(storage, false);
+        scan->done = true;
+        return true;
+    }
     UInt16 parent = scan->depth - 1;
     if (scan->iterators[parent] == vfsIteratorStop) {
         if (VFSFileClose(scan->directories[--scan->depth]) != errNone)
@@ -1307,13 +1328,11 @@ static Boolean ScanLocal(SyncJob *job)
     }
     StorageResult result = storage_open_local(storage, scan->path, &scan->input);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
-    if (VFSFileSize(scan->input, &scan->size) != errNone ||
-        !manifest_begin_file(&scan->manifest))
+    if (VFSFileSize(scan->input, &scan->size) != errNone)
         return FolderFail(job, "Could not index the Palm file.", 0);
     if (scan->size > INT32_MAX) {
         VFSFileClose(scan->input);
         scan->input = vfsInvalidFileRef;
-        scan->manifest.end = scan->manifest.begin;
         StrCopy(transfer->entry.file.name, scan->path);
         transfer->entry.file.name_valid = 1;
         ++transfer->skipped;
@@ -1322,7 +1341,11 @@ static Boolean ScanLocal(SyncJob *job)
         return true;
     }
     scan->offset = scan->hashed = 0;
-    sha256_init(&scan->hash);
+    if (scan->size > BEP_BLOCK_MIN) {
+        if (!manifest_begin_file(&scan->manifest))
+            return FolderFail(job, "Could not index the Palm file.", 0);
+        sha256_init(&scan->hash);
+    }
     sha256_init(&scan->content);
     return true;
 }

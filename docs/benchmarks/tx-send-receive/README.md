@@ -122,3 +122,38 @@ Each baseline CSV includes the fresh sync used to seed the card as run 0.
 [flat optimized](flat-files-after-path-reuse.csv),
 [eight-directory baseline](many-files-before-path-reuse.csv), and
 [eight-directory optimized](many-files-after-path-reuse.csv).
+
+## Local scan
+
+The scan caches validated catalog buckets in up to 48 KiB of optional
+memory. The first lookup in a bucket validates the complete rows on the
+card. Later lookups compare the exact stored path in memory. Appending a
+record invalidates its bucket, and an unavailable or full cache falls
+back to the on-card lookup. The cache is released when the scan ends.
+
+For files that fit in one Syncthing block, the block and whole-file
+digests are the same SHA-256. The scan computes it once and stages the
+block in the local index only when publishing a change. Larger files
+stream their block hashes to the index.
+
+The benchmark repeated the flat 512-file workload on the same 300 MIPS
+Palm TX emulator, FAT16 card fixture, and stock Syncthing peer. It
+restored a copy of the same session and populated card for each of
+three unchanged runs per build. The baseline used the app source from
+`c1ef5d5`, compiled with the same flags and linker layout as the new
+build. All runs scanned 8 MiB, verified all 512 files byte-for-byte, and
+downloaded zero blocks.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Total sync | 37.59 s | 32.01 s |
+| File checking | 35.92 s | 30.40 s |
+| ↳ Scan Palm files | 20.52 s | 15.19 s |
+| ↳ Hash file contents | 5.18 s | 3.63 s |
+| ↳ Stage block hashes | 1.12 s | 0.00 s |
+| ↳ Compare with indexes and catalog | 11.78 s | 9.38 s |
+
+Times are median Palm seconds. Scan substeps are included in the scan
+total. The baseline CSV includes the fresh sync used to seed the card
+as run 0. [Baseline CSV](flat-files-before-local-scan.csv) and
+[optimized CSV](flat-files-after-local-scan.csv).

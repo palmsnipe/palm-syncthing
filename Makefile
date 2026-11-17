@@ -73,9 +73,11 @@ fetch-palm-tls:
 	@python3 tools/fetch_palm_tls.py
 
 # Keep the main code resource small enough for HotSync.
-$(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions -fno-guess-branch-probability
+$(BUILD_DIR)/main.o: CFLAGS += -fno-inline-small-functions -fno-guess-branch-probability \
+	-fno-reorder-blocks -fno-thread-jumps
 $(BUILD_DIR)/main.o $(BUILD_DIR)/job.o: CFLAGS += -fno-tree-forwprop
-$(BUILD_DIR)/storage.o: CFLAGS += -fno-optimize-sibling-calls
+$(BUILD_DIR)/job.o $(BUILD_DIR)/storage.o: CFLAGS += -fno-optimize-sibling-calls
+$(BUILD_DIR)/storage.o: CFLAGS += -fno-guess-branch-probability -fno-tree-tail-merge
 $(BUILD_DIR)/%.o: src/%.c resources/resource.h Makefile palm-tls.rev | $(BUILD_DIR) check-palm-tls
 	@test -x "$(CC)" || { echo "Missing Palm compiler; run 'make bootstrap' from $(TOOLCHAIN_ROOT)" >&2; exit 1; }
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -220,6 +220,25 @@ static UInt16 exercise(void)
     CHECK(storage_file_prepare_step(store, checkBuffer, sizeof(checkBuffer)) ==
           storageConflict && !store->stageStarted, 73);
 
+    storage_cache_catalog(store, true);
+    CHECK(store->scanCache, 74);
+    const Char *cached = "cached.txt", *neighbor = "cached-173.txt";
+    CHECK(catalog_bucket(cached) == catalog_bucket(neighbor), 75);
+    CHECK(catalog_read(store, cached, &installed, &found) == errNone && !found, 76);
+    CHECK(storage_track_local(store, neighbor, version, expected) == storageOk &&
+          storage_track_local(store, cached, version, expected) == storageOk, 77);
+    CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
+          digest_equal(installed.version, version), 78);
+    CHECK(catalog_read(store, neighbor, &installed, &found) == errNone && found &&
+          StrCompare(installed.path, neighbor) == 0, 79);
+    MemSet(version, sizeof(version), 17);
+    CHECK(storage_track_local(store, cached, version, expected) == storageOk, 80);
+    CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
+          digest_equal(installed.version, version), 81);
+    store->scanCache->used = STORAGE_SCAN_CACHE_SIZE - sizeof(*store->scanCache);
+    CHECK(catalog_read(store, "checked.txt", &installed, &found) == errNone && found &&
+          !store->scanCache->heads[catalog_bucket("checked.txt")], 82);
+
     scope[0] = 42;
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &second) == storageConflict, 25);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 26);
@@ -227,7 +246,7 @@ static UInt16 exercise(void)
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 27);
     storage_file_abort(store);
     storage_on_unmount(store, cards[0]);
-    CHECK(storage_spool_open(store, &fd) == storageNoCard, 28);
+    CHECK(storage_spool_open(store, &fd) == storageNoCard && !store->scanCache, 28);
 
     /* The same relative file can have its own catalog entry in another root. */
     CHECK(storage_bind(cards[0], "Other Share", scope, &second) == storageOk, 52);
