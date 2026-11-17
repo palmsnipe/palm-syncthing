@@ -2009,6 +2009,16 @@ void sync_progress(const SyncJob *job, SyncProgress *progress)
     }
 }
 
+SyncPhase sync_phase(const SyncJob *job)
+{
+    if (job->state <= JOB_HANDSHAKE || job->state == JOB_CLOSING)
+        return syncPhaseConnect;
+    if (!job->transfer.indexed) return syncPhaseIndex;
+    if (job->transfer.downloading || job->responseSize || job->transfer.local.sendingLocal)
+        return syncPhaseTransfer;
+    return syncPhaseCheck;
+}
+
 Boolean sync_report(const SyncJob *job, Char *out)
 {
     const FolderTransfer *transfer = &job->transfer;
@@ -2112,7 +2122,7 @@ static void SaveBenchmark(const SyncJob *job)
 }
 #endif
 
-void sync_free(SyncJob *job)
+static void FreeJob(SyncJob *job, Boolean closeNetwork)
 {
     if (job->protocol) MemHandleUnlock(job->protocolResource);
     if (job->protocolResource) DmReleaseResource(job->protocolResource);
@@ -2128,7 +2138,7 @@ void sync_free(SyncJob *job)
         Err error = errNone;
         NetLibSocketClose(job->net, job->socket, job->timeout, &error);
     }
-    if (job->netOpen) NetLibClose(job->net, false);
+    if (job->netOpen) NetLibClose(job->net, closeNetwork);
     if (job->netLoaded) SysLibRemove(job->net);
     sync_close_random(&job->tls);
     storage_close(&job->transfer.storage);
@@ -2139,4 +2149,14 @@ void sync_free(SyncJob *job)
         if (job->parser.history[i]) MemPtrFree(job->parser.history[i]);
     if (job->responseFile) VFSFileClose(job->responseFile);
     MemPtrFree(job);
+}
+
+void sync_free(SyncJob *job)
+{
+    FreeJob(job, false);
+}
+
+void sync_free_scheduled(SyncJob *job)
+{
+    FreeJob(job, true);
 }

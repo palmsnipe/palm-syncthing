@@ -6,6 +6,7 @@
 #include <palm_tls.h>
 #include "bep.h"
 #include "storage.h"
+#include "sync_activity.h"
 
 #define SYNC_FOLDER_MAX 64
 #define SYNC_MAX_FOLDERS 8
@@ -95,10 +96,12 @@ void sync_stop(SyncJob *job);
 void sync_card_removed(SyncJob *job, UInt16 volume);
 void sync_status(const SyncJob *job, Char *out);
 void sync_progress(const SyncJob *job, SyncProgress *progress);
+SyncPhase sync_phase(const SyncJob *job);
 Boolean sync_report(const SyncJob *job, Char *out);
 #ifdef PALMSYNCTHING_BENCHMARK
 void sync_benchmark_event_wait(SyncJob *job, UInt32 ticks);
 #endif
 void sync_free(SyncJob *job);
+void sync_free_scheduled(SyncJob *job);
 
 #endif

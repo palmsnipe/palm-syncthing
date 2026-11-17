@@ -41,7 +41,31 @@ BEGIN
         MENUITEM "Settings..." ID SettingsMenuItem "S"
         MENUITEM "My Device Name..." ID MyNameMenuItem
         MENUITEM "About PalmSyncthing..." ID AboutMenuItem
+        MENUITEM "Sync History..." ID HistoryMenuItem
+        MENUITEM "Schedule..." ID ScheduleMenuItem
     END
+END
+
+FORM ID HistoryForm AT (0 0 160 160)
+BEGIN
+    TITLE "Sync History"
+    BUTTON "Back" ID HistoryBackButton AT (5 142 39 14)
+    BUTTON "Newer" ID HistoryNewerButton AT (63 142 41 14)
+    BUTTON "Older" ID HistoryOlderButton AT (111 142 44 14)
+END
+
+FORM ID ScheduleForm AT (0 0 160 160)
+BEGIN
+    TITLE "Sync Schedule"
+    CHECKBOX "Scheduled sync" ID ScheduleEnableCheckbox AT (5 21 144 15)
+    LABEL "Run every" AUTOID AT (5 46)
+    POPUPTRIGGER "15 minutes" ID ScheduleIntervalTrigger AT (68 43 86 15) LEFTANCHOR
+    LIST "1 minute" "5 minutes" "15 minutes" "30 minutes" "1 hour" "2 hours" "4 hours" ID ScheduleIntervalList AT (54 45 100 85) VISIBLEITEMS 7 NONUSABLE
+    POPUPLIST ID ScheduleIntervalTrigger ScheduleIntervalList
+    LABEL "Uses folders with Auto sync on." AUTOID AT (5 104)
+    LABEL "The screen turns off afterward." AUTOID AT (5 116)
+    BUTTON "Save" ID ScheduleSaveButton AT (5 142 38 14)
+    BUTTON "Cancel" ID ScheduleCancelButton AT (50 142 46 14)
 END
 
 FORM ID AboutForm AT (4 5 152 150) MODAL

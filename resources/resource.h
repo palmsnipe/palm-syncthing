@@ -96,4 +96,16 @@
 #define AboutGitHubButton 1182
 #define AboutGitHubAlert 1183
 #define AboutGitHubProject "palmsnipe/palm-syncthing"
+#define HistoryMenuItem 1184
+#define ScheduleMenuItem 1185
+#define HistoryForm 1186
+#define HistoryBackButton 1187
+#define HistoryNewerButton 1188
+#define HistoryOlderButton 1189
+#define ScheduleForm 1190
+#define ScheduleEnableCheckbox 1191
+#define ScheduleIntervalTrigger 1192
+#define ScheduleIntervalList 1193
+#define ScheduleSaveButton 1194
+#define ScheduleCancelButton 1195
 #endif

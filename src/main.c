@@ -1,4 +1,5 @@
 #include <PalmOS.h>
+#include <Chars.h>
 #include <NotifyMgr.h>
 #include <PceNativeCall.h>
 #include <UIColor.h>
@@ -10,156 +11,7 @@
 #include "resource.h"
 #include "qr_armlet.h"
 
-#define APP_CREATOR 'PSyn'
-#define APP_STATE 1
-#ifdef PALMSYNCTHING_EMULATOR_TEST
-#define SETTINGS_PREF 101
-#define IDENTITY_PREF 102
-#define PRESENCE_PREF 103
-#define NAMES_PREF 104
-#define FOLDER_LABELS_PREF 105
-#else
-#define SETTINGS_PREF 1
-#define IDENTITY_PREF 2
-#define PRESENCE_PREF 3
-#define NAMES_PREF 4
-#define FOLDER_LABELS_PREF 5
-#endif
-#define PRESENCE_PREF_VERSION 1
-#define NAMES_PREF_VERSION 1
-#define FOLDER_LABELS_PREF_VERSION 1
-#define IDENTITY_PREF_VERSION 2
-#define PREF_VERSION 6
-#define MAX_PEERS 6
-#define NO_PEER 255
-#define MAX_CARDS 4
-#define PEER_FILE "/PALMSYNC.TXT"
-#define PEER_FILE_HEADER "PalmSyncthing Peer 1"
-#define PEER_FILE_MAX 128
-#define MAX_DISCOVERED_PEERS 6
-#define AUTO_SYNC_INTERVAL 300UL
-
-typedef struct {
-    Char id[SYNC_FOLDER_MAX + 1];
-    Char destination[STORAGE_DEST_MAX + 1];
-    Boolean bound;
-    StorageBinding binding;
-    UInt8 bindingScope[16];
-} FolderDestination;
-
-typedef struct {
-    FolderDestination saved;
-    UInt8 peer;
-} FolderPrefs;
-
-typedef struct {
-    UInt8 id[32];
-    Char address[PEER_ADDRESS_SIZE];
-} PairedPeer;
-
-typedef struct {
-    UInt32 lastSuccess;
-    Boolean manualOnly;
-    UInt8 versioning : 2;
-    UInt8 direction : 2;
-} FolderOptions;
-
-typedef struct {
-    UInt16 count, peerCount;
-    PairedPeer peers[MAX_PEERS];
-    FolderPrefs folders[SYNC_MAX_FOLDERS];
-    FolderOptions folderOptions[SYNC_MAX_FOLDERS];
-} AppPrefs;
-
-typedef struct {
-    UInt8 scope[sizeof(((FolderDestination *)0)->bindingScope)];
-    Char name[BEP_FOLDER_LABEL_MAX + 1];
-} FolderLabel;
-
-typedef struct {
-    Char local[SYNC_DEVICE_NAME_MAX + 1];
-    struct {
-        Char learned[SYNC_DEVICE_NAME_MAX + 1];
-        Char alias[SYNC_DEVICE_NAME_MAX + 1];
-    } peers[MAX_PEERS];
-} DeviceNames;
-
-typedef struct {
-    AppPrefs prefs;
-    FolderLabel folderLabels[SYNC_MAX_FOLDERS];
-    SyncIdentity identity;
-    DeviceQrRequest deviceQr;
-    SyncSettings settings;
-    SyncJob *job;
-    SyncSettings presenceSettings;
-    SyncJob *presence;
-    UInt16 indexGeneration, scanPending, liveCount;
-    UInt16 liveOrder[SYNC_MAX_FOLDERS];
-    Boolean livePass;
-    UInt16 presencePeer; /* Saved slot plus one; zero disables presence. */
-    Boolean presenceWait, presenceConnected;
-    UInt32 presenceSince;
-    Char presenceError[152];
-    SyncJob *offersJob;
-    SyncSettings offersSettings;
-    SyncFolderOffer offers[SYNC_MAX_OFFERS];
-    Char *offerChoices[SYNC_MAX_OFFERS];
-    SyncFolderOffer offeredFolder;
-    Int16 offeredPeer;
-    Boolean applyOffer;
-    Boolean autoSync, autoSyncPaused, autoSyncWait;
-    Boolean wokeUp, cardMounted;
-    UInt32 autoSyncSince;
-    SyncRandom pairingRandom;
-    PalmTlsStylusSample *stylusSamples;
-    MemHandle stylusArmlet;
-    NativeFuncType *readStylus;
-    UInt16 stylusCount, stylusPoints, stylusStrokeStart;
-    Boolean stylusDown;
-    Boolean stylusPoll;
-    Coord stylusX, stylusY;
-    Boolean discoveryLoaded, discoveryOpen, discoveryListening;
-    UInt16 discoveryNet;
-    NetSocketRef discoverySocket;
-    UInt32 discoveryStart;
-    const Char *discoveryStatus;
-    UInt16 discoveryCount;
-    DiscoveryPeer discovered[MAX_DISCOVERED_PEERS];
-    Char discoveryRows[MAX_DISCOVERED_PEERS][32];
-    Char *discoveryChoices[MAX_DISCOVERED_PEERS];
-    SyncFolder queue[SYNC_MAX_FOLDERS];
-    Char status[152];
-    Char report[SYNC_REPORT_SIZE];
-    Char *shownReport;
-    DeviceNames names;
-    UInt32 versionStamp;
-    Char versionPath[STORAGE_PATH_MAX + 1];
-    Boolean namingLocal;
-    UInt32 peerLastConnected[MAX_PEERS];
-    Boolean notedPeerConnection;
-    Char peerLabels[MAX_PEERS][32];
-    Char *peerChoices[MAX_PEERS];
-    Int16 editingPeer, chosenPeer, selectedPeer;
-    UInt8 order[SYNC_MAX_FOLDERS];
-    UInt16 nextFolder, groupEnd, activePeer;
-    Char lastFile[STORAGE_PATH_MAX + 1];
-    Boolean completed, redraw;
-    Boolean previewSync;
-    UInt16 tab, activeFolder, endFolder;
-    UInt16 batchDone, batchFailed, batchPartial;
-    Boolean batch, stopped, foldersFinished;
-    Int16 selectedFolder, editingFolder;
-    UInt16 chosenCard;
-    Char folderRows[SYNC_MAX_FOLDERS][32];
-    Char *folderChoices[SYNC_MAX_FOLDERS];
-    Char folderStatus[SYNC_MAX_FOLDERS][152];
-    Char folderReport[SYNC_MAX_FOLDERS][SYNC_REPORT_SIZE];
-    UInt32 paintTick;
-    Char cardLabels[MAX_CARDS][24];
-    Char *cardChoices[MAX_CARDS];
-    UInt16 cardRefs[MAX_CARDS];
-    UInt16 cardCount;
-} App;
+#include "app.h"
 
 static void *Object(UInt16 id)
 {
@@ -354,6 +206,31 @@ static void __attribute__((noinline)) RetryPresence(App *app)
     app->presenceWait = false;
     app->presenceError[0] = 0;
     app->redraw = true;
+}
+
+static void HistoryBegin(App *app)
+{
+    MemSet(&app->historyRun, sizeof(app->historyRun), 0);
+    app->historyRun.started = TimGetSeconds();
+    app->historyRun.ticksPerSecond = SysTicksPerSecond();
+    app->historyRun.scheduled = app->scheduledRun;
+    app->historyTick = TimGetTicks();
+    app->historyPhase = syncPhaseConnect;
+}
+
+static void HistoryPhase(App *app, SyncPhase phase)
+{
+    if (!app->historyRun.started || phase == app->historyPhase) return;
+    UInt32 now = TimGetTicks();
+    app->historyRun.ticks[app->historyPhase] += now - app->historyTick;
+    app->historyTick = now;
+    app->historyPhase = phase;
+}
+
+static void HistoryFinish(App *app, SyncResult result)
+{
+    HistoryPhase(app, syncPhaseCount);
+    UI_CALL(app, activity_finish)(app, result);
 }
 
 static void PresenceFailed(App *app)
@@ -676,25 +553,6 @@ static void DrawBar(Coord y, UInt16 percent, Boolean waiting, UInt32 tick)
     if (fill.extent.x) WinDrawRectangle(&fill, 0);
 }
 
-static void DrawConnectionState(Coord y, Boolean connected, Boolean connecting)
-{
-    const Coord x = 145;
-    RectangleType badge = {{x, y}, {8, 8}};
-
-    WinSetForeColor(UIColorGetTableEntryIndex(connected ? UIObjectSelectedFill : UIObjectFrame));
-    WinDrawRectangleFrame(simpleFrame, &badge);
-    if (connected) {
-        WinDrawLine(x + 1, y + 4, x + 3, y + 6);
-        WinDrawLine(x + 3, y + 6, x + 6, y + 2);
-    } else if (connecting) {
-        WinDrawPixel(x + 1, y + 4);
-        WinDrawPixel(x + 3, y + 4);
-        WinDrawPixel(x + 5, y + 4);
-    } else {
-        WinDrawLine(x + 2, y + 4, x + 5, y + 4);
-    }
-}
-
 static void PeerLabels(App *app, Boolean full)
 {
     for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
@@ -715,106 +573,6 @@ static void PeerLabels(App *app, Boolean full)
     }
 }
 
-static Boolean SelectedPresence(const App *app)
-{
-    return app->selectedPeer >= 0 && app->presencePeer == (UInt16)(app->selectedPeer + 1);
-}
-
-static void DrawDevices(const App *app, const SyncProgress *progress)
-{
-    if (!app->prefs.peerCount) {
-        TextLine("No paired devices", 5, 56, 150, boldFont);
-        TextLine("Tap Add to find a peer.", 5, 72, 150, stdFont);
-        return;
-    }
-    for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
-        Boolean active = app->job && app->activePeer == i;
-        Boolean live = app->presence && app->presencePeer == i + 1;
-        DrawConnectionState(54 + 11 * i,
-            (active && progress->authenticated) || (live && app->presenceConnected), active || live);
-    }
-    if (app->selectedPeer >= 0 && app->selectedPeer < (Int16)app->prefs.peerCount) {
-        UInt32 seen = app->peerLastConnected[app->selectedPeer];
-        if (SelectedPresence(app) && app->presenceError[0]) {
-            TextLine(app->presenceError, 5, 128, 150, stdFont);
-        } else if (seen) {
-            DateTimeType stamp;
-            Char time[timeStringLength];
-            Char label[32];
-            TimSecondsToDateTime(seen, &stamp);
-            TimeToAscii(stamp.hour, stamp.minute,
-                        (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
-            StrPrintF(label, "Last connected: %s", time);
-            TextLine(label, 5, 128, 150, stdFont);
-        } else {
-            TextLine("No connection this session", 5, 128, 150, stdFont);
-        }
-    }
-}
-
-static void DrawFolders(const App *app)
-{
-    if (!app->prefs.count) {
-        TextLine("No folders configured", 5, 65, 150, boldFont);
-        TextLine("Tap Add to enter a shared Folder ID.", 5, 81, 150, stdFont);
-        return;
-    }
-    if (app->selectedFolder < 0) return;
-    const FolderPrefs *folder = &app->prefs.folders[app->selectedFolder];
-    Char path[STORAGE_ROOT_MAX + 11];
-    if (folder->peer < app->prefs.peerCount) {
-        Char id[DEVICE_ID_TEXT_SIZE];
-        FormatId(app->prefs.peers[folder->peer].id, id);
-        id[7] = 0;
-        StrPrintF(path, "%s /%s", id, folder->saved.destination);
-    } else {
-        StrPrintF(path, "/%s", folder->saved.destination);
-    }
-    TextLine(path, 5, 111, 150, boldFont);
-    const FolderOptions *options = &app->prefs.folderOptions[app->selectedFolder];
-    const Char *status = app->folderStatus[app->selectedFolder];
-    if (app->job && app->activeFolder == (UInt16)app->selectedFolder) status = app->status;
-    if (!*status) status = folder->saved.bound ? "Ready to sync" : "Choose an SD card";
-    const Char *end = StrChr(status, '\n');
-    FntSetFont(stdFont);
-    WinDrawTruncChars(status, end ? (Int16)(end - status) : (Int16)StrLen(status),
-                      5, 121, 150);
-    if (options->lastSuccess) {
-        DateTimeType stamp;
-        Char date[dateStringLength], time[timeStringLength], label[64];
-        TimSecondsToDateTime(options->lastSuccess, &stamp);
-        DateToAscii(stamp.month, stamp.day, stamp.year,
-                    (DateFormatType)PrefGetPreference(prefDateFormat), date);
-        TimeToAscii(stamp.hour, stamp.minute, (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
-        StrPrintF(label, "Last OK: %s %s", date, time);
-        TextLine(label, 5, 131, 150, stdFont);
-    }
-}
-
-static void DrawAutoSyncSchedule(const App *app)
-{
-    if (!app->presencePeer || app->job || app->autoSyncPaused) return;
-    for (UInt16 i = 0; i < app->prefs.count; ++i) {
-        if ((UInt16)(app->prefs.folders[i].peer + 1) != app->presencePeer ||
-            !app->prefs.folders[i].saved.bound || app->prefs.folderOptions[i].manualOnly ||
-            app->prefs.folderOptions[i].direction == SYNC_PREVIEW)
-            continue;
-        if (!app->presenceConnected) {
-            TextLine("Auto sync waiting for peer", 5, 128, 150, stdFont);
-        } else if (app->autoSyncWait) {
-            DateTimeType when;
-            Char time[timeStringLength], label[45];
-            TimSecondsToDateTime(app->autoSyncSince + AUTO_SYNC_INTERVAL, &when);
-            TimeToAscii(when.hour, when.minute,
-                        (TimeFormatType)PrefGetPreference(prefTimeFormat), time);
-            if (app->prefs.folderOptions[i].direction != SYNC_SEND_RECEIVE) continue;
-            StrPrintF(label, "Next Palm scan: %s", time);
-            TextLine(label, 5, 128, 150, stdFont);
-        }
-        return;
-    }
-}
-
 static const Char *FolderName(const App *app, UInt16 index)
 {
     const Char *label = app->folderLabels[index].name;
@@ -829,116 +587,10 @@ static void DrawDashboard(App *app)
         app->redraw = true;
         return;
     }
-    UInt32 now = TimGetTicks();
     SyncProgress progress;
     MemSet(&progress, sizeof(progress), 0);
     if (app->job) sync_progress(app->job, &progress);
-    app->paintTick = now;
-    app->redraw = false;
-
-    RectangleType content = app->tab == FoldersTab ?
-        (RectangleType){{3, 110}, {154, 30}} : (RectangleType){{3, 33}, {154, 107}};
-    if (app->tab == FoldersTab && !app->prefs.count)
-        content = (RectangleType){{3, 53}, {154, 86}};
-    Boolean locked = WinScreenLock(winLockCopy) != NULL;
-    RectangleType clip;
-    WinGetClip(&clip);
-    WinPushDrawState();
-    WinSetBackColor(UIColorGetTableEntryIndex(UIFormFill));
-    WinSetTextColor(UIColorGetTableEntryIndex(UIFieldText));
-    if (app->tab == DevicesTab) {
-        if (app->prefs.peerCount) {
-            RectangleType badges = {{139, 53}, {18, 74}};
-            RectangleType notes = {{3, 127}, {154, 13}};
-            WinEraseRectangle(&badges, 0);
-            WinEraseRectangle(&notes, 0);
-        } else {
-            RectangleType empty = {{3, 53}, {154, 87}};
-            WinEraseRectangle(&empty, 0);
-        }
-        DrawDevices(app, &progress);
-        goto done;
-    }
-    /* Keep dashboard text and progress inside the area above the buttons. */
-    WinClipRectangle(&content);
-    WinSetClip(&content);
-    WinEraseRectangle(&content, 0);
-
-    if (app->tab == FoldersTab) {
-        FntSetFont(stdFont);
-        DrawFolders(app);
-        goto done;
-    }
-    Char text[72];
-    if (app->batch) {
-        UInt16 position = app->nextFolder < app->endFolder ? app->nextFolder + 1 : app->endFolder;
-        StrPrintF(text, "Folder %u of %u", position, app->endFolder);
-        TextLine(text, 5, 42, 82, boldFont);
-    } else {
-        TextLine(app->autoSync ? "Auto sync" : "Sync progress", 5, 42, 82, boldFont);
-    }
-    if (app->prefs.count)
-        TextLine(FolderName(app, app->activeFolder), 87, 42, 68, stdFont);
-
-    UInt16 percent = app->completed ? 100 : 0;
-    if (progress.scanning) {
-        StrPrintF(text, "%lu Palm files scanned", progress.scannedFiles);
-    } else if (app->job && progress.hasTotal) {
-        if (progress.total) {
-            uint64_t units = (uint64_t)progress.checked * 100;
-            if (progress.transferring && progress.fileSize)
-                units += Ratio(progress.fileBytes, progress.fileSize, 100);
-            percent = (UInt16)(units / progress.total);
-        } else {
-            percent = 100;
-        }
-        StrPrintF(text, "%lu of %lu entries", progress.checked, progress.total);
-    } else if (app->completed) {
-        StrCopy(text, "100% complete");
-    } else {
-        StrCopy(text, app->job ? "Preparing sync" : "Ready to sync");
-    }
-    TextLine(text, 5, 58, 150, stdFont);
-    DrawBar(73, percent, app->job && (progress.scanning || !progress.hasTotal), now);
-
-    const Char *status = progress.scanning ? "Scanning Palm files..." : app->status;
-    const Char *newline = StrChr(status, '\n');
-    FntSetFont(stdFont);
-    WinDrawTruncChars(status, newline ? (Int16)(newline - status) : (Int16)StrLen(status),
-                      5, 92, 150);
-
-    if (progress.file && *progress.file) {
-        TextLine(progress.file, 5, 108, 149, boldFont);
-        if (progress.transferring) {
-            UInt16 filePercent = progress.fileSize ?
-                Ratio(progress.fileBytes, progress.fileSize, 100) : 100;
-            if (progress.fileSize < 1024) {
-                StrPrintF(text, "%lu / %lu bytes  (%u%%)",
-                    progress.fileBytes, progress.fileSize, filePercent);
-            } else {
-                StrPrintF(text, "%lu / %lu KiB  (%u%%)",
-                    progress.fileBytes / 1024, (progress.fileSize + 1023) / 1024, filePercent);
-            }
-            TextLine(text, 5, 123, 150, stdFont);
-        } else if (!progress.scanning) {
-            TextLine("Checking the SD copy", 5, 123, 150, stdFont);
-        }
-    } else {
-        const Char *recent = progress.lastDownloaded && progress.lastDownloaded[0] ?
-            progress.lastDownloaded : app->lastFile;
-        if (*recent) {
-            if (newline)
-                TextLine(newline + 1, 5, 106, 150, stdFont);
-            TextLine(recent, 5, 117, 150, stdFont);
-        } else if (newline && status != newline + 1) {
-            TextLine(newline + 1, 5, 108, 150, stdFont);
-        }
-    }
-    DrawAutoSyncSchedule(app);
-done:
-    WinSetClip(&clip);
-    WinPopDrawState();
-    if (locked) WinScreenUnlock();
+    UI_CALL(app, dashboard_draw)(app, &progress, TextLine, DrawBar, Ratio, FolderName);
 }
 
 static void ShowObject(FormType *form, UInt16 id, Boolean visible)
@@ -1058,6 +710,7 @@ static void FinishBatch(App *app)
 
 static void StartPeerGroup(App *app)
 {
+    HistoryPhase(app, syncPhaseConnect);
     while (app->nextFolder < app->endFolder) {
         app->activeFolder = app->order[app->nextFolder];
         app->activePeer = app->prefs.folders[app->activeFolder].peer;
@@ -1168,6 +821,8 @@ static void BeginSync(App *app, Int16 folder, Boolean automatic)
             for (UInt16 i = 0; i < app->prefs.count; ++i) {
                 UInt16 source = app->prefs.folders[i].peer;
                 if (app->prefs.folderOptions[i].direction != SYNC_PREVIEW &&
+                    (!app->scheduledRun || (app->prefs.folders[i].saved.bound &&
+                     !app->prefs.folderOptions[i].manualOnly && source < app->prefs.peerCount)) &&
                     (source == peer || (peer == app->prefs.peerCount && source > peer)))
                     app->order[app->endFolder++] = i;
             }
@@ -1179,6 +834,7 @@ static void BeginSync(App *app, Int16 folder, Boolean automatic)
         return;
     }
     app->completed = false;
+    if (!app->previewSync) HistoryBegin(app);
     app->report[0] = 0;
     app->lastFile[0] = 0;
     if (automatic) {
@@ -1226,9 +882,28 @@ static void StepAutoSync(App *app)
     app->groupEnd = app->endFolder = 1;
     app->batch = app->completed = app->stopped = false;
     app->previewSync = false;
+    HistoryBegin(app);
     app->report[0] = app->lastFile[0] = 0;
     SetStatus(app, scan ? "Checking Palm files..." : "Applying peer changes...");
     UpdateControls(app);
+}
+
+static void StepSchedule(App *app)
+{
+    if (!app->scheduleDue || app->job || app->offersJob || app->discoveryListening ||
+        !FrmGetActiveForm()) return;
+    app->scheduleDue = false;
+    if (!app->schedule.enabled) return;
+    ClosePresence(app);
+    app->scheduledRun = true;
+    app->batchFailed = app->batchPartial = 0;
+    app->stopped = false;
+    BeginSync(app, noListSelection, false);
+    if (!app->historyRun.started) {
+        HistoryBegin(app);
+        ++app->batchFailed;
+    }
+    if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
 }
 
 static void RemoveFolder(App *app, UInt16 index)
@@ -1295,6 +970,12 @@ static Boolean MainEvent(App *app, EventPtr event)
         DrawDashboard(app);
         return true;
     case menuEvent:
+        if (event->data.menu.itemID == HistoryMenuItem ||
+            event->data.menu.itemID == ScheduleMenuItem) {
+            app->historyPage = 0;
+            FrmGotoForm(event->data.menu.itemID == HistoryMenuItem ? HistoryForm : ScheduleForm);
+            return true;
+        }
         if (event->data.menu.itemID == AboutMenuItem) {
             FrmPopupForm(AboutForm);
             return true;
@@ -2231,6 +1912,9 @@ static Boolean FormEvent(EventPtr event)
     if (FtrGet(APP_CREATOR, APP_STATE, &state) != errNone) return false;
     App *app = (App *)state;
     switch (FrmGetActiveFormID()) {
+    case HistoryForm:
+    case ScheduleForm:
+        return UI_CALL(app, activity_form)(app, event);
     case AboutForm:
         if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
             FrmDrawForm(FrmGetActiveForm());
@@ -2335,6 +2019,7 @@ static void EventLoop(App *app)
         if (app->job) {
             Char status[152];
             EvtResetAutoOffTimer();
+            HistoryPhase(app, sync_phase(app->job));
             Boolean running = sync_step(app->job);
             if (!app->notedPeerConnection && sync_peer_connected(app->job)) {
                 app->notedPeerConnection = true;
@@ -2385,7 +2070,8 @@ static void EventLoop(App *app)
                 app->redraw = true;
             }
             if (!running) {
-                sync_free(app->job);
+                if (app->scheduledRun) sync_free_scheduled(app->job);
+                else sync_free(app->job);
                 app->job = NULL;
                 UInt16 until = app->stopped ? app->endFolder : app->groupEnd;
                 while (app->nextFolder < until) {
@@ -2411,6 +2097,17 @@ static void EventLoop(App *app)
                 app->redraw = true;
             }
         }
+        if (app->historyRun.started && !app->job) {
+            HistoryFinish(app, app->stopped ? syncResultStopped : app->batchFailed ?
+                          syncResultFailed : app->batchPartial ? syncResultPartial : syncResultComplete);
+            if (app->scheduledRun) {
+                app->scheduledRun = false;
+                ClosePresence(app);
+                EvtEnqueueKey(vchrHardPower, 0, commandKeyMask);
+                continue;
+            }
+        }
+        StepSchedule(app);
         StepPresence(app, event.eType == nilEvent || event.eType == frmOpenEvent);
         if (event.eType == nilEvent) StepAutoSync(app);
         if (app->redraw || (app->job &&
@@ -2421,8 +2118,22 @@ static void EventLoop(App *app)
 
 UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
 {
-    (void)commandPBP;
     (void)launchFlags;
+    if (command == sysAppLaunchCmdAlarmTriggered || command == sysAppLaunchCmdSystemReset ||
+        command == sysAppLaunchCmdTimeChange) {
+        MemHandle handle = DmGetResource('ps68', 1);
+        if (handle) {
+            const UInt8 *ui = MemHandleLock(handle);
+            UInt32 state;
+            if (FtrGet(APP_CREATOR, APP_STATE, &state) != errNone) state = 0;
+            if (ui) {
+                UI_CALL_AT(ui, activity_alarm)((App *)state, command, commandPBP);
+                MemHandleUnlock(handle);
+            }
+            DmReleaseResource(handle);
+        }
+        return errNone;
+    }
     if (command != sysAppLaunchCmdNormalLaunch) return errNone;
     UInt32 version;
     if (FtrGet(sysFtrCreator, sysFtrNumROMVersion, &version) != errNone ||
@@ -2434,7 +2145,15 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     App *app = MemPtrNew(sizeof(*app));
     if (!app) return memErrNotEnoughSpace;
     MemSet(app, sizeof(*app), 0);
+    app->uiHandle = DmGetResource('ps68', 1);
+    if (app->uiHandle) app->ui = MemHandleLock(app->uiHandle);
+    if (!app->ui) {
+        if (app->uiHandle) DmReleaseResource(app->uiHandle);
+        MemPtrFree(app);
+        return dmErrResourceNotFound;
+    }
     LoadPrefs(app);
+    UI_CALL(app, activity_load)(app);
     UInt16 namesSize = sizeof(app->names);
     if (PrefGetAppPreferences(APP_CREATOR, NAMES_PREF, &app->names, &namesSize, true)
             != NAMES_PREF_VERSION || namesSize != sizeof(app->names))
@@ -2474,6 +2193,7 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
+        if (app->historyRun.started) HistoryFinish(app, syncResultStopped);
         if (app->job) sync_free(app->job);
         if (app->offersJob) sync_free(app->offersJob);
         ClosePresence(app);
@@ -2487,6 +2207,8 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     if (unmount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeUnmountedEvent, sysNotifyNormalPriority);
     if (wake) SysNotifyUnregister(cardNo, db, sysNotifyLateWakeupEvent, sysNotifyNormalPriority);
     MemSet(&app->identity, sizeof(app->identity), 0);
+    MemHandleUnlock(app->uiHandle);
+    DmReleaseResource(app->uiHandle);
     MemPtrFree(app);
     return errNone;
 }

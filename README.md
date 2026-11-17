@@ -174,6 +174,17 @@ Clear **Auto sync** in a folder's edit screen to
 run that folder manually. Tapping **Stop** during an automatic run pauses
 automatic sync. Tap **Resume Auto** on the Sync tab to re-enable it.
 **Sync All** is still available for syncing every peer on demand.
+
+**Options > Schedule** sets an interval from one minute to four hours.
+Scheduled runs use the bound folders with **Auto sync** enabled and can
+launch PalmSyncthing through a Palm OS alarm while the handheld is asleep.
+When the run ends, PalmSyncthing releases the connection and requests
+normal power-off. Sleep alarms can run later than the time shown. With
+stylus seeding, a Palm reset requires a new seed before the next sync.
+**Options > Sync History** stores the last 20 runs across launches, with
+each run's duration, outcome, and time spent connecting, reading the peer
+index, checking files, and transferring data.
+
 The selected peer's connection can stay open after transfers and closes when
 you quit. The Palm advertises verified copies from that session so Syncthing
 can report them as up to date. If the peer requests a block, the Palm reads it

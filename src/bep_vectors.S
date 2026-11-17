@@ -19,3 +19,8 @@ bep_vectors:
     bra.w device_id_parse
     bra.w peer_parse_address
     bra.w discovery_parse
+    bra.w dashboard_draw
+    bra.w activity_load
+    bra.w activity_finish
+    bra.w activity_form
+    bra.w activity_alarm
