@@ -810,7 +810,8 @@ static void DrawDashboard(App *app)
             WinEraseRectangle(&badges, 0);
             WinEraseRectangle(&notes, 0);
         } else {
-            WinEraseRectangle(&content, 0);
+            RectangleType empty = {{3, 53}, {154, 87}};
+            WinEraseRectangle(&empty, 0);
         }
         DrawDevices(app, &progress);
         goto done;
