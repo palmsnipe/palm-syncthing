@@ -208,6 +208,10 @@ it tracked in this mode, after scanning the bound SD card successfully. The Palm
 publishes files and their contents. Empty directories created on the Palm are skipped,
 and a remote folder removal can leave an empty directory on the card.
 
+New folder bindings use a compact catalog with up to 64 bucket files.
+Existing bindings continue to use their original catalog layout. A folder
+bound with the compact layout requires a PalmSyncthing build that supports it.
+
 The folder editor also offers **Trash Can** (one previous copy per path), **Simple**
 (three), and **Staggered** (thins older copies and expires them after a year). These
 archive files before the Palm applies a remote replacement. The Palm also archives a

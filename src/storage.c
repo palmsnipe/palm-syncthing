@@ -8,6 +8,8 @@
 #define JOURNAL_B "PSYNC.J1"
 #define TEMP_NAME "PSYNC.NEW"
 #define BACKUP_NAME "PSYNC.OLD"
+/* PSYNC02 combines four legacy buckets in each catalog file. */
+#define CATALOG_COMPACT_MASK 0x3f
 #define COMPONENT_MAX STORAGE_DEST_MAX
 #define INTERNAL_PATH_SIZE (STORAGE_ROOT_MAX + sizeof("/PSYNC.C00"))
 #define FULL_PATH_SIZE (STORAGE_ROOT_MAX + 1 + STORAGE_PATH_MAX + sizeof(TEMP_NAME))
@@ -293,7 +295,8 @@ static Err read_marker(UInt16 volume, const Char *root, CardMarker *marker)
     Char path[INTERNAL_PATH_SIZE];
     rooted_path(path, root, MARKER);
     Err error = read_fixed(volume, path, marker, sizeof(*marker));
-    if (error == errNone && !bytes_equal(marker->magic, "PSYNC01", sizeof(marker->magic)))
+    if (error == errNone && (!bytes_equal(marker->magic, "PSYNC0", 6) ||
+        (marker->magic[6] != '1' && marker->magic[6] != '2') || marker->magic[7]))
         return vfsErrBadData;
     return error;
 }
@@ -337,7 +340,7 @@ StorageResult storage_bind(UInt16 volume, const Char *destination,
     sha256_update(&hash, &volume, sizeof(volume));
     sha256_update(&hash, root, StrLen(root));
     sha256_final(&hash, digest);
-    MemMove(marker.magic, "PSYNC01", sizeof(marker.magic));
+    MemMove(marker.magic, "PSYNC02", sizeof(marker.magic));
     MemMove(marker.scope, proposedId, sizeof(marker.scope));
     MemMove(marker.binding.id, digest, sizeof(marker.binding.id));
     rooted_path(path, root, MARKER);
@@ -453,11 +456,11 @@ static StorageResult read_path_digest(UInt16 volume, Char *path, PathDigest *res
     return status == storageOk ? from_vfs(error) : status;
 }
 
-static UInt8 __attribute__((noinline)) catalog_bucket(const Char *path)
+static UInt8 __attribute__((noinline)) catalog_bucket(const PalmStorage *store, const Char *path)
 {
     UInt32 hash = 2166136261UL;
     while (*path) hash = (hash ^ (UInt8)*path++) * 16777619UL;
-    return hash >> 24;
+    return (hash >> 24) & store->catalogMask;
 }
 
 static void catalog_path(const PalmStorage *store, Char *output, UInt8 bucket)
@@ -485,7 +488,7 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     FileRef file = vfsInvalidFileRef;
     CatalogRow single;
     Err error;
-    const UInt8 number = catalog_bucket(path);
+    const UInt8 number = catalog_bucket(store, path);
     StorageScanCache *cache = store->scanCache;
     UInt16 head = cache ? cache->heads[number] : 0;
     *found = false;
@@ -578,7 +581,7 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     FileRef file = vfsInvalidFileRef;
     UInt32 size = 0, end;
     Err error;
-    const UInt8 number = catalog_bucket(record->path);
+    const UInt8 number = catalog_bucket(store, record->path);
     if (store->scanCache) store->scanCache->heads[number] = 0;
     catalog_path(store, bucket, number);
     error = VFSFileOpen(store->volume, bucket, vfsModeReadWrite | vfsModeCreate, &file);
@@ -728,6 +731,7 @@ StorageResult storage_open(PalmStorage *store, const Char *destination,
         if (!exists || !(attributes & vfsFileAttrDirectory) ||
             match != vfsInvalidVolRef) return storageConflict;
         match = volume;
+        store->catalogMask = marker.magic[6] == '2' ? CATALOG_COMPACT_MASK : 0xff;
     }
     if (match == vfsInvalidVolRef) return storageNoCard;
     store->volume = match;

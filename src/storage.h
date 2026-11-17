@@ -48,6 +48,7 @@ typedef struct {
     Boolean stageStarted;
     Boolean ownsTemporary;
     Boolean allowMissing;
+    UInt8 catalogMask;
     VersioningMode versioning;
     Sha256 digest;
     PalmSha256 nativeHash;
