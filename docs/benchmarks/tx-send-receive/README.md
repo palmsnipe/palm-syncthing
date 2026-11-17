@@ -288,3 +288,70 @@ Local scans ranged from 10.90 to 11.12 seconds before and from 10.56 to
 contains the fresh seed sync as run 0.
 [Baseline CSV](flat-files-before-catalog-streaming.csv) and
 [optimized CSV](flat-files-after-catalog-streaming.csv).
+
+## Reusing scans across the sync passes
+
+The deletion pass reuses exact Palm index offsets for files found during
+the directory scan. Entries outside that cache still get an existence
+check before a deletion is recorded. The peer index pass can reuse the
+scan's version comparison when the Palm index has the same end offset.
+It still reopens the file and checks its size and attributes before using
+the unchanged path.
+
+The Palm skips replay when its validated local index contains only
+private installation records. For an index with local changes, it can
+reuse the scan's replay decisions while the peer index stays at the same
+end offset. A peer update or a cache miss uses the ordinary replay checks.
+
+New bindings use a compact catalog with up to 64 bucket files. Existing
+bindings retain the legacy 256-bucket layout. Compact and legacy catalogs
+use the same checksummed records and interrupted-append handling.
+
+The combined comparison used the same 512 files in one folder, the 300 MIPS
+Palm TX emulator, and a stock Syncthing peer. Each build ran three unchanged
+passes from copies of the same FAT16 card and session, retaining the legacy
+catalog layout. The baseline was `fcc4527`. Every run verified the 8 MiB
+fixture byte-for-byte and transferred zero blocks.
+
+| Median time with the existing card | Before | After |
+| --- | ---: | ---: |
+| Local scan | 11.03 s | 11.19 s |
+| Detect Palm deletions | 3.59 s | 2.60 s |
+| Replay the Palm index | 1.40 s | 0.00 s |
+| Walk the peer index | 4.34 s | 3.95 s |
+| Full unchanged sync | 24.85 s | 21.53 s |
+
+The baseline CSV includes the fresh seed sync as run 0.
+[Baseline CSV](flat-files-before-scan-passes.csv) and
+[optimized CSV](flat-files-after-scan-passes.csv).
+
+A separate instrumented pair split the peer pass into three parts.
+Reading the next peer entry took 0.25 s before and 0.28 s after.
+Looking up the Palm entry and comparing versions took 1.82 s before
+and 0.03 s after. File rechecks and preparation took 1.69 s before and
+2.01 s after. The pass also checks whether it needs to update its record
+of the version installed on the Palm before acknowledging each file.
+
+### Compact catalog layout
+
+The same optimized PRC seeded and checked the flat 512-file workload
+on both catalog layouts. The two FAT16 images started from the same
+paired setup, with the compact format selected before populating the
+card. The fixture spans 221 legacy buckets and all 64 compact buckets.
+These timings compare one unchanged pass on the legacy layout with the
+median of three unchanged passes on the compact layout. All four runs
+verified every file byte-for-byte with zero transfers.
+
+| Time by layout | Legacy | Compact |
+| --- | ---: | ---: |
+| Local scan | 11.02 s | 9.13 s |
+| Compare local files with indexes and catalog | 5.24 s | 3.25 s |
+| Full unchanged sync | 21.40 s | 18.95 s |
+
+Each compact bucket can hold more records, which increases the work of
+an uncached lookup. The storage probe checked interrupted-write recovery
+with both formats. An in-place Tungsten E2 emulator upgrade from
+`fcc4527` preserved the existing SD files and Palm Device ID and passed
+two-way upload, rename, and conflict checks.
+[Legacy layout CSV](flat-files-legacy-catalog-layout.csv) and
+[compact layout CSV](flat-files-compact-catalog-layout.csv).

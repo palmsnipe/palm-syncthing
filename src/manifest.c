@@ -13,6 +13,9 @@ typedef struct {
     UInt32 checksum;
 } ManifestCheckpoint;
 
+_Static_assert((sizeof(ManifestCheckpoint) | sizeof(ManifestEntry) | sizeof(BepBlock)) % 2 == 0,
+               "Manifest offsets must be word-aligned");
+
 static Boolean SeekAt(FileRef file, UInt32 offset)
 {
     if (offset > MAX_OFFSET) return false;
@@ -160,6 +163,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
                 ManifestLink *cached = LinkSlot(manifest, offset);
                 if (cached) *cached = (ManifestLink){offset, entry.older, hash};
             }
+            if (!entry.file.invalid) manifest->replayable = true;
             previous = entry.file.sequence;
             offset += sizeof(entry) + entry.blocks * sizeof(BepBlock);
             ++*entries;
@@ -173,6 +177,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
         *entries = 0;
     }
 reset:
+    manifest->replayable = false;
     if (links) MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
     if (VFSFileResize(file, 0) != errNone) return false;
     manifest->checkpointSlot = 0;
@@ -258,6 +263,7 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
     entry.checksum = Crc16CalcBlock(&entry, offsetof(ManifestEntry, checksum), 0);
     if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
     if (file->name_valid) manifest->buckets[bucket] = manifest->begin;
+    if (!file->invalid) manifest->replayable = true;
     return true;
 }
 

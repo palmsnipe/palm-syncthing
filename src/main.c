@@ -280,7 +280,7 @@ static void FormatDeviceField(const UInt8 *digest, Char display[DEVICE_ID_TEXT_S
     display[47] = '\n';
 }
 
-static void ShowDeviceId(UInt16 field, const UInt8 *digest)
+static void __attribute__((noinline)) ShowDeviceId(UInt16 field, const UInt8 *digest)
 {
     Char display[DEVICE_ID_TEXT_SIZE];
     FormatDeviceField(digest, display);
@@ -349,7 +349,7 @@ static void ClosePresence(App *app)
     app->redraw = true;
 }
 
-static void RetryPresence(App *app)
+static void __attribute__((noinline)) RetryPresence(App *app)
 {
     app->presenceWait = false;
     app->presenceError[0] = 0;
@@ -654,7 +654,7 @@ static void TextLine(const Char *text, Coord x, Coord y, Coord width, FontID fon
     WinDrawTruncChars(text, StrLen(text), x, y, width);
 }
 
-static UInt16 Ratio(UInt32 count, UInt32 total, UInt16 scale)
+static UInt16 __attribute__((noinline)) Ratio(UInt32 count, UInt32 total, UInt16 scale)
 {
     if (!total || count >= total) return scale;
     return (UInt16)(((uint64_t)count * scale) / total);

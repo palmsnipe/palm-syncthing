@@ -36,7 +36,7 @@ typedef struct {
     uint64_t blockEnd;
     UInt32 firstSize;
     UInt32 finalSize;
-    Boolean blocksValid;
+    Boolean blocksValid, replayable;
     UInt8 checkpointSlot;
     Sha256 version;
 } Manifest;

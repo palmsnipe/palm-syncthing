@@ -11,9 +11,10 @@
 #define PALM_UNIX_EPOCH 2082844800UL
 #define LOCAL_INDEX_ID UINT64_C(0x5053594e434c4f43)
 #define LOCAL_SCAN_DEPTH ((STORAGE_PATH_MAX + 1) / 2)
-#define SCANNED_SLOTS 2048U
-/* Manifest offsets fit in a signed VFS seek. */
+#define SCANNED_SLOTS 1024U
+/* Manifest offsets fit in a signed VFS seek and are word-aligned. */
 #define SCANNED_LOCAL_KEY 0x80000000UL
+#define SCANNED_SKIP_REPLAY 1UL
 
 _Static_assert(BEP_BLOCK_MIN % RX_RECORD_SIZE == 0 && BEP_BLOCK_MIN % RX_SIZE == 0,
     "SD read slices must not cross local index block boundaries");
@@ -37,7 +38,7 @@ typedef struct {
     UInt32 iterators[LOCAL_SCAN_DEPTH];
     UInt8 lengths[LOCAL_SCAN_DEPTH];
     UInt16 depth;
-    UInt32 size, offset, scannedFiles, initialEnd;
+    UInt32 size, offset, scannedFiles, initialLocalEnd, initialPeerEnd;
     uint64_t sequence;
     Boolean done, sendingLocal, replay, deletionsChecked;
     FileRef input;
@@ -251,7 +252,7 @@ static Boolean Expired(UInt32 start, UInt32 seconds)
     return (UInt32)(TimGetTicks() - start) >= seconds * SysTicksPerSecond();
 }
 
-static Boolean Fail(SyncJob *job, const Char *error, Int16 detail)
+static Boolean __attribute__((noinline)) Fail(SyncJob *job, const Char *error, Int16 detail)
 {
     job->error = error;
     job->detail = detail;
@@ -962,12 +963,14 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
     return true;
 }
 
-/* Appended manifest entries have different offsets. A cache collision
- * falls back to checking the file normally. */
+/* Separate the two manifests so their offsets cannot evict each other.
+ * A collision within one cache falls back to checking the file normally. */
 static UInt32 *ScannedSlot(UInt32 *slots, UInt32 offset)
 {
-    UInt16 slot = (offset * 2654435761UL) >> 21;
-    for (UInt16 i = 1; i < 4 && slots[slot] && slots[slot] != offset; ++i)
+    slots += (offset >> 31) * SCANNED_SLOTS;
+    UInt16 slot = (offset * 2654435761UL) >> 22;
+    for (UInt16 i = 1; i < 4 && slots[slot] &&
+            (slots[slot] & ~SCANNED_SKIP_REPLAY) != offset; ++i)
         slot = (slot + 1) & (SCANNED_SLOTS - 1);
     return &slots[slot];
 }
@@ -1003,7 +1006,7 @@ static Boolean NextFile(SyncJob *job)
     Boolean tracked = false;
     /* The scan already compared this peer entry with the original Palm index. */
     if (job->folders[job->active].direction == SYNC_SEND_RECEIVE &&
-        !(scanned && scan->manifest.end == scan->initialEnd) &&
+        !(scanned && scan->manifest.end == scan->initialLocalEnd) &&
         file->name_valid && storage_path_valid(file->name)) {
         ManifestEntry local;
         if (!manifest_find_checked(&scan->manifest, file->name, &local, &tracked))
@@ -1101,7 +1104,7 @@ static Boolean StartLocal(SyncJob *job)
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
     if (job->scanLocal) {
         EnsureRecordBuffer(job);
-        const UInt32 size = (UInt32)SCANNED_SLOTS * sizeof(UInt32);
+        const UInt32 size = 2UL * SCANNED_SLOTS * sizeof(UInt32);
         if (BufferSpace(job, size))
             scan->scanOffsets = MemPtrNew(size);
         if (scan->scanOffsets) MemSet(scan->scanOffsets, size, 0);
@@ -1114,7 +1117,8 @@ static Boolean StartLocal(SyncJob *job)
     if (!manifest_open(&scan->manifest, scan->file, LOCAL_INDEX_ID, INT64_MAX,
                       &scan->sequence, &entries, links))
         return FolderFail(job, "Could not open the Palm file index.", 0);
-    scan->initialEnd = scan->manifest.end;
+    scan->initialLocalEnd = scan->manifest.end;
+    scan->initialPeerEnd = transfer->manifest.end;
     if (!job->scanLocal) return true;
     if (transfer->entries + entries >= 64 && BufferSpace(job, STORAGE_SCAN_CACHE_SIZE))
         storage_cache_catalog(&transfer->storage, true);
@@ -1150,10 +1154,6 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (!manifest_find_checked(&scan->manifest, scan->path, &local, &hasLocal) ||
         !manifest_find_checked(&transfer->manifest, scan->path, &remote, &hasRemote))
         return FolderFail(job, "Could not compare the Palm and peer indexes.", 0);
-    if (hasLocal && scan->scanOffsets) {
-        UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
-        *ScannedSlot(scan->scanOffsets, key) = key;
-    }
 #ifdef PALMSYNCTHING_BENCHMARK
     transfer->scanIndexTicks += TimGetTicks() - indexStarted;
 #endif
@@ -1162,12 +1162,17 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
     Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
+    BepVersionOrder order = BEP_VERSION_EQUAL;
+    if (scan->scanOffsets && hasLocal) {
+        UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
+        if (hasRemote) order = Protocol(job, version_compare)(&local.file, &remote.file);
+        *ScannedSlot(scan->scanOffsets, key) = hasRemote && order != BEP_VERSION_NEWER ?
+            key | SCANNED_SKIP_REPLAY : key;
+    }
     if (scan->scanOffsets && matchesBaseline && hasRemote && remote.usable &&
         remote.file.type == BEP_REGULAR && !remote.file.deleted && !remote.file.invalid &&
         !remote.file.encrypted && remote.file.size == scan->size &&
         MemCmp(remote.version, baselineVersion, 32) == 0) {
-        BepVersionOrder order = hasLocal ?
-            Protocol(job, version_compare)(&local.file, &remote.file) : BEP_VERSION_EQUAL;
         if (order == BEP_VERSION_EQUAL || order == BEP_VERSION_OLDER) {
             UInt32 offset = transfer->manifest.current;
             *ScannedSlot(scan->scanOffsets, offset) = offset;
@@ -1397,6 +1402,7 @@ static Boolean ReplayLocal(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
     LocalScan *scan = &transfer->local;
+    if (!scan->manifest.replayable) { scan->replay = true; return true; }
     ManifestEntry peer;
     switch (manifest_next(&scan->manifest, &transfer->entry)) {
     case manifestDone: scan->replay = true; return true;
@@ -1406,6 +1412,11 @@ static Boolean ReplayLocal(SyncJob *job)
     case manifestFile: break;
     }
     if (transfer->entry.file.invalid || transfer->entry.advertised == job->indexId)
+        return true;
+    /* A peer update invalidates the comparison from the directory scan. */
+    UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
+    if (scan->scanOffsets && transfer->manifest.end == scan->initialPeerEnd &&
+        *ScannedSlot(scan->scanOffsets, key) == (key | SCANNED_SKIP_REPLAY))
         return true;
     Boolean found;
     if (!manifest_find_checked(&transfer->manifest, transfer->entry.file.name, &peer, &found))
@@ -1441,7 +1452,8 @@ static Boolean DetectLocalDeletes(SyncJob *job)
     BepFile file = transfer->entry.file;
     if (file.deleted || file.type != BEP_REGULAR) return true;
     UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
-    if (scan->scanOffsets && *ScannedSlot(scan->scanOffsets, key) == key) return true;
+    if (scan->scanOffsets &&
+        (*ScannedSlot(scan->scanOffsets, key) & ~SCANNED_SKIP_REPLAY) == key) return true;
     FileRef existing;
     StorageResult result = storage_open_local(&transfer->storage, file.name, &existing);
     if (result == storageOk) {
