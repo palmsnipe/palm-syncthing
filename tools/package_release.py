@@ -55,7 +55,11 @@ def main():
     tls_release = f"{TLS_REPO}/releases/tag/{tls['tag']}"
     tls_download = f"{TLS_REPO}/releases/download/{tls['tag']}/{tls['asset']}"
     changes_path = ROOT / "docs" / "releases" / f"{version}.md"
-    changes = changes_path.read_text().strip() + "\n\n" if changes_path.is_file() else ""
+    changes = changes_path.read_text(encoding="utf-8").strip() if changes_path.is_file() else ""
+    if args.tag and not changes:
+        parser.error(f"release notes are required in {changes_path.relative_to(ROOT)}")
+    if changes:
+        changes += "\n\n"
     source_name = f"PalmSyncthing-{version}-source.tar.gz"
     if args.include_source:
         source = subprocess.check_output(

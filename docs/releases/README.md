@@ -32,11 +32,17 @@ uses the same pinned private SDK image as CanWeather. Configure the
 package before the first run. The SDK stays in the private image.
 
 Pushes to `main` and manual runs on a branch build, test, and upload the release
-assets as a workflow artifact. A `vX.Y.Z` tag must match `AppVersionText` in
-[`resources/resource.h`](../../resources/resource.h) and the built PRC. In
-`palmsnipe/palm-syncthing`, a successful tag build opens a draft GitHub release
-and attaches the standalone PRC, app ZIP, and `SHA256SUMS`. Review the draft and test the PRC
-in an emulator or on hardware before publishing it from GitHub.
+assets as a workflow artifact. To stage a release:
+
+1. Set `AppVersionText` in [`resources/resource.h`](../../resources/resource.h).
+   Write `docs/releases/X.Y.Z.md` with the changes, upgrade steps, and any known
+   testing limits. The packager requires these notes for a tagged release.
+2. Commit the version and notes, then push a `vX.Y.Z` tag on that commit. The
+   workflow builds and verifies the PRC, checks that its version matches the
+   tag, and creates a draft with the PRC, ZIP, and `SHA256SUMS`.
+3. Review the generated notes and test the draft PRC. Share the downloaded ZIP
+   directly for private testing. Publish the GitHub draft when it is ready for
+   public download.
 
 To check the package locally without creating a tag or contacting GitHub to
 create a release:
