@@ -8,13 +8,13 @@ publish Palm changes.
 ## Download
 
 - [PalmSyncthing.prc](https://github.com/palmsnipe/palm-syncthing/releases/latest/download/PalmSyncthing.prc) — latest published PalmSyncthing release.
-- [PalmTLS 0.1.8](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.8) — choose one of the ARM packages below.
+- [PalmTLS 0.1.9](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.9) — choose one of the ARM packages below.
 
 | PalmTLS ARM package | Protocols available to apps |
 | --- | --- |
-| [TLS13](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.8/PalmTLSArm-TLS13.prc) | TLS 1.3 |
-| [Modern](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.8/PalmTLSArm-Modern.prc) | TLS 1.2 and 1.3 |
-| [Full](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.8/PalmTLSArm.prc) | TLS 1.1, 1.2 and 1.3 |
+| [TLS13](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm-TLS13.prc) | TLS 1.3 |
+| [Modern](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm-Modern.prc) | TLS 1.2 and 1.3 |
+| [Full](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm.prc) | TLS 1.1, 1.2 and 1.3 |
 
 Install PalmSyncthing and one PalmTLS variant in **internal memory**. Keep your
 existing PalmTLS installation if it is one of the packages above. Choose
@@ -76,12 +76,13 @@ connection routes TCP but does not forward LAN broadcasts, enter the peer's
 address and Device ID in Settings.
 In **Options → Settings → Collect seed**, accept the trial prompt and draw loops or change direction until the
 progress bar fills. Lift the stylus and tap **Use seed**. The Palm counts 256 move
-samples whose raw position and timing change during drawing. The app
-stores the Device ID and private key internally. PalmTLS keeps a rolling seed
-in system memory, so you can quit the app or turn the screen off and sync again
-without drawing. Draw again after a Palm reset or when the seed expires. Your
-Device ID, paired devices, and folders stay configured. The unpredictability
-of this input still needs to be measured on physical hardware.
+samples whose raw position and timing change during drawing. PalmTLS uses
+the seed to generate the device's private key during initial setup and fresh
+key exchange secrets for TLS handshakes. The rolling seed stays in system
+memory across app relaunches and ordinary sleep. A soft reset clears it, so
+collect a new seed before syncing again. Your Device ID, paired devices, and
+folders stay configured. The unpredictability of stylus input still needs to
+be measured on physical hardware.
 
 ### Desktop certificates
 
@@ -191,7 +192,7 @@ normal power-off. Sleep alarms can run later than the time shown. With
 stylus seeding, a Palm reset requires a new seed before the next sync.
 In **Options > Settings**, **Allow stylus seed** is on by default for
 scheduled runs. Turning it off requires a PalmTLS build that reports a
-qualified random source for pinned TLS. PalmTLS 0.1.8 does not provide such
+qualified random source for pinned TLS. PalmTLS 0.1.9 does not provide such
 a source on the TX. Manual sync and pairing can still use a stylus seed.
 **Options > Sync History** stores the last 20 runs across launches, with
 each run's duration, outcome, and time spent connecting, reading the peer
