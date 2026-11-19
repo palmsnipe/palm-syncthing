@@ -61,8 +61,6 @@ static UInt32 PathHash(const Char *name)
     return hash;
 }
 
-#define Bucket(name) (PathHash(name) & (MANIFEST_BUCKETS - 1))
-
 static Boolean SamePath(const Char *a, const Char *b)
 {
     while (*a && Fold((UInt8)*a) == Fold((UInt8)*b)) {
@@ -258,11 +256,16 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
         entry.usable = false;
 
     sha256_final(&manifest->version, entry.version);
-    UInt16 bucket = Bucket(file->name);
+    UInt32 hash = file->name_valid ? PathHash(file->name) : 0;
+    UInt16 bucket = hash & (MANIFEST_BUCKETS - 1);
     if (file->name_valid) entry.older = manifest->buckets[bucket];
     entry.checksum = Crc16CalcBlock(&entry, offsetof(ManifestEntry, checksum), 0);
     if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
-    if (file->name_valid) manifest->buckets[bucket] = manifest->begin;
+    if (file->name_valid) {
+        manifest->buckets[bucket] = manifest->begin;
+        ManifestLink *cached = LinkSlot(manifest, manifest->begin);
+        if (cached) *cached = (ManifestLink){manifest->begin, entry.older, hash};
+    }
     if (!file->invalid) manifest->replayable = true;
     return true;
 }
