@@ -418,10 +418,11 @@ static StorageResult check_directories(PalmStorage *store, Char *path, Boolean i
     return storageOk;
 }
 
-static StorageResult hash_handle(FileRef file, UInt8 digest[STORAGE_DIGEST_SIZE])
+static StorageResult hash_handle(const PalmStorage *store, FileRef file,
+                                 UInt8 digest[STORAGE_DIGEST_SIZE])
 {
     Sha256 hash;
-    UInt8 buffer[512];
+    UInt8 buffer[2048];
     UInt32 remaining;
     Err error = VFSFileSize(file, &remaining);
     if (error != errNone) return from_vfs(error);
@@ -434,24 +435,24 @@ static StorageResult hash_handle(FileRef file, UInt8 digest[STORAGE_DIGEST_SIZE]
         UInt32 count = remaining > sizeof(buffer) ? sizeof(buffer) : remaining;
         error = read_exact(file, buffer, count);
         if (error != errNone) return from_vfs(error);
-        sha256_update(&hash, buffer, count);
+        palm_sha256_update(&store->nativeHash, &hash, buffer, count);
         remaining -= count;
     }
     sha256_final(&hash, digest);
     return storageOk;
 }
 
-static StorageResult read_path_digest(UInt16 volume, Char *path, PathDigest *result)
+static StorageResult read_path_digest(const PalmStorage *store, Char *path, PathDigest *result)
 {
     FileRef file = vfsInvalidFileRef;
     UInt32 attributes;
     Err error;
-    StorageResult status = exact_existing(volume, path, &attributes, &result->exists);
+    StorageResult status = exact_existing(store->volume, path, &attributes, &result->exists);
     if (status != storageOk || !result->exists) return status;
     if (attributes & vfsFileAttrDirectory) return storageConflict;
-    error = VFSFileOpen(volume, path, vfsModeRead | vfsModeExclusive, &file);
+    error = VFSFileOpen(store->volume, path, vfsModeRead | vfsModeExclusive, &file);
     if (error != errNone) return from_vfs(error);
-    status = hash_handle(file, result->digest);
+    status = hash_handle(store, file, result->digest);
     error = VFSFileClose(file);
     return status == storageOk ? from_vfs(error) : status;
 }
@@ -672,9 +673,9 @@ static StorageResult recover(PalmStorage *store)
     if (status != storageOk) return storageRecoveryNeeded;
     sibling_path(backup, final, BACKUP_NAME);
     sibling_path(temporary, final, TEMP_NAME);
-    status = read_path_digest(store->volume, final, &current);
+    status = read_path_digest(store, final, &current);
     if (status != storageOk) return storageRecoveryNeeded;
-    status = read_path_digest(store->volume, backup, &old);
+    status = read_path_digest(store, backup, &old);
     if (status != storageOk) return storageRecoveryNeeded;
     if (record.stage == JOURNAL_DELETE) {
         if (old.exists || (current.exists && !digest_equal(current.digest, record.previousDigest)))
@@ -1076,7 +1077,7 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
     Char final[FULL_PATH_SIZE];
     full_path(store, final, path);
     PathDigest current;
-    status = read_path_digest(store->volume, final, &current);
+    status = read_path_digest(store, final, &current);
     if (status != storageOk || !current.exists) return status;
     if (!tracked || !digest_equal(digest, current.digest)) return storageConflict;
     StrCopy(store->path, path);
