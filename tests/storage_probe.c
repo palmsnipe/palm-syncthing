@@ -120,6 +120,31 @@ done:
     return error;
 }
 
+static UInt16 check_archive_pruning(PalmStorage *store)
+{
+    Char directory[ARCHIVE_DIR_SIZE], path[ARCHIVE_FILE_SIZE];
+    const UInt32 first = 4000000000UL;
+    archive_directory(store, "prune.txt", directory);
+    if (check_directories(store, directory, true, true) != storageOk) return 113;
+    /* Create 21 versions out of order so pruning must select a second batch. */
+    for (UInt16 i = 0; i < 21; ++i) {
+        StrPrintF(path, "%s/%010lu", directory, first + (i * 8) % 21);
+        if (write_new(store->volume, path, "v", 1) != errNone) return 114;
+    }
+    store->versioning = VERSIONING_SIMPLE;
+    prune_archive(store, directory);
+    store->versioning = VERSIONING_OFF;
+    UInt32 stamp;
+    UInt16 count;
+    if (archive_find(store->volume, directory, 0, 0, &stamp, &count) != errNone ||
+        count != 3 || stamp != first + 20) return 115;
+    for (UInt16 i = 0; i < 3; ++i) {
+        StrPrintF(path, "%s/%010lu", directory, first + 18 + i);
+        if (!contents(store->volume, path, "v")) return 116;
+    }
+    return 0;
+}
+
 static UInt16 exercise(void)
 {
     static const Char file[] = "Mixed Parent/Long File Name.txt";
@@ -147,6 +172,8 @@ static UInt16 exercise(void)
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk &&
           store->catalogMask == CATALOG_COMPACT_MASK, 5);
     error = check_index_cache(store);
+    if (error) goto done;
+    error = check_archive_pruning(store);
     if (error) goto done;
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&

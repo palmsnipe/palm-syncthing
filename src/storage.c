@@ -914,21 +914,24 @@ static UInt32 archive_stamp(const Char *name)
 {
     UInt32 value = 0;
     for (UInt16 i = 0; i < 10; ++i) {
-        if (name[i] < '0' || name[i] > '9' || value > (UINT32_MAX - (name[i] - '0')) / 10)
+        if (name[i] < '0' || name[i] > '9' || value > UINT32_MAX / 10 ||
+            (value == UINT32_MAX / 10 && name[i] > '0' + UINT32_MAX % 10))
             return 0;
         value = value * 10 + (name[i] - '0');
     }
     return name[10] ? 0 : value;
 }
 
-static Err archive_find(UInt16 volume, const Char *path, UInt32 limit, Boolean ascending,
-                        UInt32 *result, UInt16 *count)
+/* Find the newest stamp below a bound, or the oldest stamps above it
+ * in ascending order when collecting a pruning batch. */
+static Err archive_find(UInt16 volume, const Char *path, UInt32 limit, UInt16 batch,
+                        UInt32 *stamps, UInt16 *count)
 {
     Char name[64];
     FileInfoType info;
     UInt32 iterator = vfsIteratorStart;
     FileRef directory;
-    *result = 0;
+    MemSet(stamps, (batch ? batch : 1) * sizeof(*stamps), 0);
     if (count) *count = 0;
     Err error = VFSFileOpen(volume, path, vfsModeRead, &directory);
     if (missing(error)) return errNone;
@@ -943,9 +946,17 @@ static Err archive_find(UInt16 volume, const Char *path, UInt32 limit, Boolean a
         UInt32 stamp = archive_stamp(name);
         if (!stamp) continue;
         if (count && *count < UINT16_MAX) ++*count;
-        if (ascending ? stamp > limit && (!*result || stamp < *result) :
-                        (!limit || stamp < limit) && stamp > *result)
-            *result = stamp;
+        if (!batch) {
+            if ((!limit || stamp < limit) && stamp > stamps[0]) stamps[0] = stamp;
+        } else if (stamp > limit && (!stamps[batch - 1] || stamp < stamps[batch - 1])) {
+            for (UInt16 i = 0; stamp && i < batch; ++i) {
+                if (!stamps[i] || stamp < stamps[i]) {
+                    UInt32 displaced = stamps[i];
+                    stamps[i] = stamp;
+                    stamp = displaced;
+                }
+            }
+        }
     }
     return finish_handle(directory, error);
 }
@@ -986,15 +997,21 @@ static Err copy_verified(PalmStorage *store, FileRef source, const Char *tempora
 static void prune_archive(const PalmStorage *store, Char *directory)
 {
     Retention policy = {.mode = store->versioning, .now = TimGetSeconds(), .keep = 3};
-    if (archive_find(store->volume, directory, 0, false, &policy.newest, &policy.count))
+    if (archive_find(store->volume, directory, 0, 0, &policy.newest, &policy.count) ||
+        (policy.mode == VERSIONING_TRASH && policy.count <= 1) ||
+        (policy.mode == VERSIONING_SIMPLE && policy.count <= policy.keep))
         return;
     Char path[ARCHIVE_FILE_SIZE];
-    UInt32 stamp = 0, next;
-    while (archive_find(store->volume, directory, stamp, true, &next, NULL) == errNone && next) {
-        stamp = next;
-        if (retention_keep(&policy, stamp)) continue;
-        StrPrintF(path, "%s/%010lu", directory, stamp);
-        if (remove_owned(store->volume, path) != errNone) break;
+    UInt32 stamp = 0, stamps[16];
+    UInt16 batch = sizeof(stamps) / sizeof(stamps[0]);
+    while (archive_find(store->volume, directory, stamp, batch, stamps, NULL) == errNone) {
+        for (UInt16 i = 0; i < batch; ++i) {
+            stamp = stamps[i];
+            if (!stamp) return;
+            if (retention_keep(&policy, stamp)) continue;
+            StrPrintF(path, "%s/%010lu", directory, stamp);
+            if (remove_owned(store->volume, path) != errNone) return;
+        }
     }
 }
 
@@ -1005,7 +1022,7 @@ static Err archive_previous(PalmStorage *store)
     StorageResult status = check_directories(store, directory, true, true);
     if (status != storageOk) return status == storageFull ? vfsErrVolumeFull : vfsErrBadData;
     UInt32 newest;
-    Err error = archive_find(store->volume, directory, 0, false, &newest, NULL);
+    Err error = archive_find(store->volume, directory, 0, 0, &newest, NULL);
     if (error != errNone) return error;
     UInt32 stamp = TimGetSeconds();
     if (stamp <= newest) {
@@ -1036,7 +1053,7 @@ StorageResult storage_version_find(PalmStorage *store, const Char *relative,
     if (!storage_path_valid(relative)) return storageUnsafePath;
     Char directory[ARCHIVE_DIR_SIZE];
     archive_directory(store, relative, directory);
-    return from_vfs(archive_find(store->volume, directory, before, false, stamp, NULL));
+    return from_vfs(archive_find(store->volume, directory, before, 0, stamp, NULL));
 }
 
 StorageResult storage_version_restore(PalmStorage *store, const Char *relative,
