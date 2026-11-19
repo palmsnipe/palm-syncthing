@@ -337,8 +337,11 @@ static UInt16 exercise(void)
         CHECK(storage_track_local(store, cached, version, expected) == storageOk, 86);
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 78);
+    UInt16 cachedBytes = store->scanCache->used;
     MemSet(version, sizeof(version), 17);
     CHECK(storage_track_local(store, cached, version, expected) == storageOk, 80);
+    CHECK(store->scanCache->used == cachedBytes &&
+          store->scanCache->heads[catalog_bucket(store, cached)] > 1, 117);
     CHECK(catalog_read(store, cached, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 81);
     MemSet(version, sizeof(version), 16);

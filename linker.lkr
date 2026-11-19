@@ -51,8 +51,9 @@ SECTIONS
         *storage.o(.text.storage_file_begin .text.storage_file_prepare_step .text.prepare_temporary .text.storage_delete_received)
         *manifest.o(.text .text.*)
         *storage.o(.text.storage_spool_open .text.storage_local_index)
-        *storage.o(.text.storage_open_directory .text.storage_open_local .text.storage_local_baseline .text.storage_track_local)
+        *storage.o(.text.storage_open_directory .text.storage_open_local)
         *storage.o(.text.storage_file_finish)
+        *storage.o(.text.storage_local_baseline .text.storage_track_local)
         *storage.o(.text .text.*)
         *(.text .text.*)
     } > main

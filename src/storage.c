@@ -480,6 +480,29 @@ void storage_cache_catalog(PalmStorage *store, Boolean enable)
     if (store->scanCache) MemSet(store->scanCache, offsetof(StorageScanCache, batch), 0);
 }
 
+static CachedCatalogRecord *catalog_cached(StorageScanCache *cache, UInt16 head, const Char *path)
+{
+    while (head > 1) {
+        CachedCatalogRecord *item = (void *)(cache->records + head - 2);
+        if (StrCompare(path, item->path) == 0) return item;
+        head = item->older;
+    }
+    return NULL;
+}
+
+static UInt16 catalog_cache_record(StorageScanCache *cache, UInt16 head, const CatalogRecord *record)
+{
+    UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(record->path) + 2) & ~1U;
+    if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) return 0;
+    CachedCatalogRecord *item = (void *)(cache->records + cache->used);
+    item->older = head;
+    MemMove(&item->baseline, &record->baseline, sizeof(item->baseline));
+    StrCopy(item->path, record->path);
+    head = cache->used + 2;
+    cache->used += bytes;
+    return head;
+}
+
 /* Bucketed append logs keep per-file lookups short with bounded memory. Each
  * record has a checksum. Readers ignore an incomplete append at the tail. */
 static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBaseline *baseline, Boolean *found)
@@ -494,14 +517,10 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     UInt16 head = cache ? cache->heads[number] : 0;
     *found = false;
     if (head) {
-        while (head > 1) {
-            const CachedCatalogRecord *item = (const void *)(cache->records + head - 2);
-            if (StrCompare(path, item->path) == 0) {
-                MemMove(baseline, &item->baseline, sizeof(*baseline));
-                *found = true;
-                break;
-            }
-            head = item->older;
+        const CachedCatalogRecord *item = catalog_cached(cache, head, path);
+        if (item) {
+            MemMove(baseline, &item->baseline, sizeof(*baseline));
+            *found = true;
         }
         return errNone;
     }
@@ -550,19 +569,7 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
             MemMove(baseline, &row->item.baseline, sizeof(*baseline));
             *found = true;
         }
-        if (head) {
-            UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(row->item.path) + 2) & ~1U;
-            if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) {
-                head = 0;
-            } else {
-                CachedCatalogRecord *item = (void *)(cache->records + cache->used);
-                item->older = head;
-                MemMove(&item->baseline, &row->item.baseline, sizeof(item->baseline));
-                StrCopy(item->path, row->item.path);
-                head = cache->used + 2;
-                cache->used += bytes;
-            }
-        }
+        if (head) head = catalog_cache_record(cache, head, &row->item);
         ++row;
         --pending;
     }
@@ -583,7 +590,9 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     UInt32 size = 0, end;
     Err error;
     const UInt8 number = catalog_bucket(store, record->path);
-    if (store->scanCache) store->scanCache->heads[number] = 0;
+    StorageScanCache *cache = store->scanCache;
+    UInt16 head = cache ? cache->heads[number] : 0;
+    if (head) cache->heads[number] = 0;
     catalog_path(store, bucket, number);
     error = VFSFileOpen(store->volume, bucket, vfsModeReadWrite | vfsModeCreate, &file);
     if (error != errNone) return error;
@@ -601,7 +610,14 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
         if (error == errNone && position != end) error = vfsErrBadData;
     }
     if (error == errNone) error = write_exact(file, &row, recordSize);
-    return finish_handle(file, error);
+    error = finish_handle(file, error);
+    if (head && error == errNone) {
+        CachedCatalogRecord *item = catalog_cached(cache, head, record->path);
+        if (item) MemMove(&item->baseline, &record->baseline, sizeof(item->baseline));
+        else head = catalog_cache_record(cache, head, record);
+        cache->heads[number] = head;
+    }
+    return error;
 }
 
 /* Checksum the journal independently of the FAT directory entry so recovery
