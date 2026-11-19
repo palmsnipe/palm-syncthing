@@ -78,7 +78,8 @@ static UInt16 check_index_cache(PalmStorage *store)
     CHECK(storage_local_index(store, &file) == storageOk &&
           manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links), 88);
     StrCopy(item.name, "notes");
-    CHECK(manifest_begin_file(&index) && manifest_end_file(&index, &item) &&
+    manifest_begin_file(&index);
+    CHECK(manifest_end_file(&index, &item) &&
           manifest_checkpoint(&index, 1, item.sequence), 89);
     MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
     CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
@@ -91,7 +92,8 @@ static UInt16 check_index_cache(PalmStorage *store)
     StrCopy(item.name, "NOTES");
     item.invalid = 0;
     ++item.sequence;
-    CHECK(manifest_begin_file(&index) && manifest_end_file(&index, &item) &&
+    manifest_begin_file(&index);
+    CHECK(manifest_end_file(&index, &item) &&
           manifest_checkpoint(&index, 1, item.sequence), 91);
     CHECK(!manifest_find_checked(&index, "notes", &entry, &found), 92);
     MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);

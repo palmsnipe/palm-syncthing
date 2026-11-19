@@ -204,10 +204,8 @@ void manifest_discard_checkpoint(Manifest *manifest)
     (void)manifest_checkpoint(manifest, 0, 0);
 }
 
-Boolean manifest_begin_file(Manifest *manifest)
+void manifest_begin_file(Manifest *manifest)
 {
-    ManifestEntry empty;
-    MemSet(&empty, sizeof(empty), 0);
     manifest->begin = manifest->end;
     manifest->blocks = 0;
     manifest->blocksValid = true;
@@ -215,11 +213,6 @@ Boolean manifest_begin_file(Manifest *manifest)
     manifest->firstSize = 0;
     manifest->finalSize = 0;
     sha256_init(&manifest->version);
-
-    /* Reserve the fixed entry header before streaming blocks. */
-    if (!WriteAt(manifest, manifest->end, &empty, sizeof(empty))) return false;
-    manifest->end += sizeof(empty);
-    return true;
 }
 
 Boolean manifest_add_block(Manifest *manifest, const BepBlock *block)
@@ -234,7 +227,20 @@ Boolean manifest_add_block(Manifest *manifest, const BepBlock *block)
     manifest->blockEnd += block->size;
     sha256_update(&manifest->version, block->hash, sizeof(block->hash));
 
-    if (!WriteAt(manifest, manifest->end, block, sizeof(*block))) return false;
+    if (!manifest->blocks) {
+        /* A blockless entry needs no placeholder. Otherwise write the
+         * reserved header and the first block in one operation. */
+        struct {
+            ManifestEntry header;
+            BepBlock first;
+        } staged;
+        _Static_assert(sizeof(staged) == sizeof(staged.header) + sizeof(staged.first),
+                       "Staged manifest records must be contiguous");
+        MemSet(&staged.header, sizeof(staged.header), 0);
+        staged.first = *block;
+        if (!WriteAt(manifest, manifest->end, &staged, sizeof(staged))) return false;
+        manifest->end += sizeof(staged.header);
+    } else if (!WriteAt(manifest, manifest->end, block, sizeof(*block))) return false;
     ++manifest->blocks;
     manifest->end += sizeof(*block);
     return true;
@@ -261,6 +267,7 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
     if (file->name_valid) entry.older = manifest->buckets[bucket];
     entry.checksum = Crc16CalcBlock(&entry, offsetof(ManifestEntry, checksum), 0);
     if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
+    if (!manifest->blocks) manifest->end += sizeof(entry);
     if (file->name_valid) {
         manifest->buckets[bucket] = manifest->begin;
         ManifestLink *cached = LinkSlot(manifest, manifest->begin);

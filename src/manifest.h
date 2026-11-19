@@ -50,7 +50,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
                       uint64_t *sequence, UInt32 *entries, ManifestLink *links);
 Boolean manifest_checkpoint(Manifest *manifest, uint64_t indexId, uint64_t sequence);
 void manifest_discard_checkpoint(Manifest *manifest);
-Boolean manifest_begin_file(Manifest *manifest);
+void manifest_begin_file(Manifest *manifest);
 Boolean manifest_add_block(Manifest *manifest, const BepBlock *block);
 Boolean manifest_end_file(Manifest *manifest, const BepFile *file);
 ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry);

@@ -381,8 +381,8 @@ static Boolean RememberInstalled(SyncJob *job)
     BepFile installed = transfer->entry.file;
     installed.sequence = scan->sequence + 1;
     installed.invalid = 1;
-    if (!manifest_begin_file(&scan->manifest) ||
-        !manifest_end_file(&scan->manifest, &installed) ||
+    manifest_begin_file(&scan->manifest);
+    if (!manifest_end_file(&scan->manifest, &installed) ||
         !manifest_checkpoint(&scan->manifest, LOCAL_INDEX_ID, installed.sequence))
         return FolderFail(job, "Could not save the Palm file index.", 0);
     scan->sequence = installed.sequence;
@@ -672,8 +672,8 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         return 0;
     case BEP_FILE_BEGIN:
         if (job->indexFolder == job->count && IndexFolder(job, data)) break;
-        if (!job->incoming || manifest_begin_file(job->incoming)) return 0;
-        goto index_error;
+        if (job->incoming) manifest_begin_file(job->incoming);
+        return 0;
     case BEP_BLOCK:
         if (!job->incoming || manifest_add_block(job->incoming, data)) return 0;
         goto index_error;
@@ -1264,7 +1264,8 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (singleBlock) {
         BepBlock block = {.size = scan->size, .hash_valid = 1};
         MemMove(block.hash, digest, sizeof(block.hash));
-        if (!manifest_begin_file(&scan->manifest) || !manifest_add_block(&scan->manifest, &block))
+        manifest_begin_file(&scan->manifest);
+        if (!manifest_add_block(&scan->manifest, &block))
             return FolderFail(job, "Could not stage Palm file blocks.", 0);
     }
     if (!manifest_end_file(&scan->manifest, &next) ||
@@ -1402,8 +1403,7 @@ static Boolean ScanLocal(SyncJob *job)
     }
     scan->offset = scan->hashed = 0;
     if (scan->size > BEP_BLOCK_MIN) {
-        if (!manifest_begin_file(&scan->manifest))
-            return FolderFail(job, "Could not index the Palm file.", 0);
+        manifest_begin_file(&scan->manifest);
         sha256_init(&scan->hash);
     }
     sha256_init(&scan->content);
@@ -1498,8 +1498,8 @@ static Boolean DetectLocalDeletes(SyncJob *job)
     file.modified_s = PalmUnixTime();
     file.modified_ns = 0;
     file.sequence = scan->sequence + 1;
+    manifest_begin_file(&scan->manifest);
     if (!Protocol(job, version_advance)(&file, job->identity->fingerprint, file.modified_s) ||
-        !manifest_begin_file(&scan->manifest) ||
         !manifest_end_file(&scan->manifest, &file) ||
         !manifest_checkpoint(&scan->manifest, LOCAL_INDEX_ID, file.sequence))
         return FolderFail(job, "Could not record the Palm deletion.", 0);
