@@ -8,13 +8,13 @@ publish Palm changes.
 ## Download
 
 - [PalmSyncthing.prc](https://github.com/palmsnipe/palm-syncthing/releases/latest/download/PalmSyncthing.prc) — latest published PalmSyncthing release.
-- [PalmTLS 0.1.9](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.9) — choose one of the ARM packages below.
+- [PalmTLS 0.1.10](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.10) — choose one of the ARM packages below.
 
 | PalmTLS ARM package | Protocols available to apps |
 | --- | --- |
-| [TLS13](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm-TLS13.prc) | TLS 1.3 |
-| [Modern](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm-Modern.prc) | TLS 1.2 and 1.3 |
-| [Full](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.9/PalmTLSArm.prc) | TLS 1.1, 1.2 and 1.3 |
+| [TLS13](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.10/PalmTLSArm-TLS13.prc) | TLS 1.3 |
+| [Modern](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.10/PalmTLSArm-Modern.prc) | TLS 1.2 and 1.3 |
+| [Full](https://github.com/palmsnipe/palm-tls/releases/download/v0.1.10/PalmTLSArm.prc) | TLS 1.1, 1.2 and 1.3 |
 
 Install PalmSyncthing and one PalmTLS variant in **internal memory**. Keep your
 existing PalmTLS installation if it is one of the packages above. Choose
@@ -192,7 +192,7 @@ normal power-off. Sleep alarms can run later than the time shown. With
 stylus seeding, a Palm reset requires a new seed before the next sync.
 In **Options > Settings**, **Allow stylus seed** is on by default for
 scheduled runs. Turning it off requires a PalmTLS build that reports a
-qualified random source for pinned TLS. PalmTLS 0.1.9 does not provide such
+qualified random source for pinned TLS. PalmTLS 0.1.10 does not provide such
 a source on the TX. Manual sync and pairing can still use a stylus seed.
 **Options > Sync History** stores the last 20 runs across launches, with
 each run's duration, outcome, and time spent connecting, reading the peer

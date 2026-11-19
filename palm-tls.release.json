@@ -1,9 +1,9 @@
 {
-  "tag": "v0.1.9",
+  "tag": "v0.1.10",
   "asset": "PalmTLSArm-TLS13.prc",
-  "sha256": "b72587f8f7169cf9c208574bddf1b0b49b28b89b9af763c9cb00b606abf507f7",
+  "sha256": "15252eefb1cb0c7551a99685371194bf426d1a1fe6a7e9dd64fc359a15f2333d",
   "compatible_assets": {
-    "PalmTLSArm-Modern.prc": "13cee9a025c562da5ad13051a8a654eefcb50443bcbeea3bc5518646aa6c3943",
-    "PalmTLSArm.prc": "537c1ab3b60102e5459f723eb95cbb3cc237dd365525f574ea71caef878d5336"
+    "PalmTLSArm-Modern.prc": "8337d7b45c23799d05fce9e6c43f54657507d092d09708c63fd0b8bae3583ede",
+    "PalmTLSArm.prc": "411a9c99fd30cca84f733d9abd78ce73051a4ec57ebe79291dc86eae47078e97"
   }
 }

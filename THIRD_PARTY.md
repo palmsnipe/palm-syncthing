@@ -2,10 +2,10 @@
 
 - **PalmTLS** provides the public header and raw pen ARM helper used to build
   PalmSyncthing. The runtime library is a separate PRC from the same
-  [upstream 0.1.9 release](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.9).
+  [upstream 0.1.10 release](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.10).
   PalmTLS is GPL-3.0-or-later. Its runtime also incorporates wolfSSL and an
   inversion schedule from Go. See the
-  [PalmTLS third-party notices](https://github.com/palmsnipe/palm-tls/blob/v0.1.9/THIRD_PARTY.md)
+  [PalmTLS third-party notices](https://github.com/palmsnipe/palm-tls/blob/v0.1.10/THIRD_PARTY.md)
   for their terms and the exact sources.
 - **Project Nayuki's QR Code generator 1.8.0** is included under
   `src/vendor/qrcodegen/` and compiled into the app. Copyright (c) Project
