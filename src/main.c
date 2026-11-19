@@ -892,7 +892,8 @@ static void StepAutoSync(App *app)
 static void StepSchedule(App *app)
 {
     if (!app->scheduleDue || app->job || app->offersJob || app->discoveryListening ||
-        !FrmGetActiveForm()) return;
+        FrmGetActiveFormID() != MainForm ||
+        WinGetActiveWindow() != FrmGetWindowHandle(FrmGetActiveForm())) return;
     app->scheduleDue = false;
     if (!app->schedule.enabled) return;
     ClosePresence(app);
@@ -903,8 +904,9 @@ static void StepSchedule(App *app)
     if (!app->historyRun.started) {
         HistoryBegin(app);
         ++app->batchFailed;
+        EvtWakeup();
     }
-    if (FrmGetActiveFormID() == MainForm) UpdateControls(app);
+    UpdateControls(app);
 }
 
 static void RemoveFolder(App *app, UInt16 index)
@@ -2113,7 +2115,8 @@ static void EventLoop(App *app)
                 continue;
             }
         }
-        StepSchedule(app);
+        if (event.eType == nilEvent || event.eType == frmOpenEvent || event.eType == frmUpdateEvent)
+            StepSchedule(app);
         StepPresence(app, event.eType == nilEvent || event.eType == frmOpenEvent);
         if (event.eType == nilEvent) StepAutoSync(app);
         if (app->redraw || (app->job &&

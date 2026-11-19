@@ -1121,7 +1121,8 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
     store->previous = vfsInvalidFileRef;
     store->path[0] = 0;
     if (error != errNone) return from_vfs(error);
-    JournalRecord journal = {0};
+    JournalRecord journal;
+    MemSet(&journal, sizeof(journal), 0);
     StrCopy(journal.installed.path, path);
     MemMove(journal.previousDigest, digest, sizeof(digest));
     journal.stage = JOURNAL_DELETE;

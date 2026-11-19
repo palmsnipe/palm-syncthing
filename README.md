@@ -187,6 +187,8 @@ automatic sync. Tap **Resume Auto** on the Sync tab to re-enable it.
 **Options > Schedule** sets an interval from one minute to four hours.
 Scheduled runs use the bound folders with **Auto sync** enabled and can
 launch PalmSyncthing through a Palm OS alarm while the handheld is asleep.
+If an alarm fires while a settings screen or dialog is open, the run waits
+until you return to the main screen.
 When the run ends, PalmSyncthing releases the connection and requests
 normal power-off. Sleep alarms can run later than the time shown. With
 stylus seeding, a Palm reset requires a new seed before the next sync.
