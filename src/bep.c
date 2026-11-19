@@ -715,8 +715,21 @@ static void lz4_match(BepParser *p, uint16_t length)
     }
     uint16_t at = (uint16_t)p->lz4_written;
     uint16_t from = (uint16_t)(p->lz4_written - p->lz4_offset);
-    for (uint16_t i = 0; i < length; ++i)
-        *history_byte(p, (uint16_t)(at + i)) = *history_byte(p, from++);
+    uint16_t dest = at;
+    uint16_t left = length;
+    while (left) {
+        uint16_t span = history_contiguous(dest);
+        uint16_t source_span = history_contiguous(from);
+        if (span > source_span) span = source_span;
+        if (span > left) span = left;
+        uint8_t *out = history_byte(p, dest);
+        const uint8_t *in = history_byte(p, from);
+        for (uint16_t i = 0; i < span; ++i)
+            out[i] = in[i];
+        dest += span;
+        from += span;
+        left -= span;
+    }
     p->lz4_written += length;
     read_decoded(p, at, length);
 }
