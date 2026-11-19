@@ -160,26 +160,36 @@ static BepStatus drain_scopes(BepParser *p)
 static BepStatus begin_message(BepParser *p, uint32_t length)
 {
     uint8_t kind;
-    memset(&p->message, 0, sizeof(p->message));
     switch (p->type) {
-    case MSG_CLUSTER: kind = S_CLUSTER; break;
+    case MSG_CLUSTER:
+        memset(&p->message.cluster.result, 0, sizeof(p->message.cluster.result));
+        kind = S_CLUSTER;
+        break;
     case MSG_INDEX:
     case MSG_INDEX_UPDATE:
         kind = S_INDEX;
+        memset(&p->message.index.index, 0, sizeof(BepIndex));
         p->message.index.index.update = p->type == MSG_INDEX_UPDATE;
         if (emit(p, BEP_INDEX_BEGIN, 0, 0) != BEP_OK)
             return p->status;
         break;
-    case MSG_REQUEST: kind = S_REQUEST; break;
+    case MSG_REQUEST:
+        memset(&p->message.request, 0, sizeof(BepIncomingRequest));
+        kind = S_REQUEST;
+        break;
     case MSG_RESPONSE:
         kind = S_RESPONSE;
+        memset(&p->message.response, 0, sizeof(BepResponse));
         p->response_seen = 0;
         if (emit(p, BEP_RESPONSE_BEGIN, 0, 0) != BEP_OK)
             return p->status;
         break;
     case MSG_PROGRESS: kind = S_PROGRESS; break;
     case MSG_PING: kind = S_PING; break;
-    default: kind = S_CLOSE; break;
+    default:
+        memset(&p->message.close, 0, sizeof(BepClose));
+        kind = S_CLOSE;
+        break;
     }
     return push(p, kind, length);
 }
