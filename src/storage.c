@@ -576,8 +576,8 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
 static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
 {
     Char bucket[INTERNAL_PATH_SIZE];
-    UInt8 digest[STORAGE_DIGEST_SIZE];
-    const UInt32 recordSize = sizeof(*record) + sizeof(digest);
+    CatalogRow row;
+    const UInt32 recordSize = sizeof(row);
     FileRef file = vfsInvalidFileRef;
     UInt32 size = 0, end;
     Err error;
@@ -586,7 +586,8 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     catalog_path(store, bucket, number);
     error = VFSFileOpen(store->volume, bucket, vfsModeReadWrite | vfsModeCreate, &file);
     if (error != errNone) return error;
-    palm_sha256_digest(&store->nativeHash, record, sizeof(*record), digest);
+    row.item = *record;
+    palm_sha256_digest(&store->nativeHash, &row.item, sizeof(row.item), row.hash);
     error = VFSFileSize(file, &size);
     end = size - (size % recordSize);
     if (error == errNone && end > FILE_SIZE_MAX - recordSize) error = vfsErrVolumeFull;
@@ -598,8 +599,7 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
         error = VFSFileTell(file, &position);
         if (error == errNone && position != end) error = vfsErrBadData;
     }
-    if (error == errNone) error = write_exact(file, record, sizeof(*record));
-    if (error == errNone) error = write_exact(file, digest, sizeof(digest));
+    if (error == errNone) error = write_exact(file, &row, recordSize);
     return finish_handle(file, error);
 }
 
