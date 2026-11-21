@@ -392,29 +392,6 @@ static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
     sha256_final(&scope, digest);
 }
 
-static void ShowCards(App *app)
-{
-    app->cardCount = storage_list_cards(app->cardRefs, MAX_CARDS);
-    if (app->cardCount > MAX_CARDS) app->cardCount = MAX_CARDS;
-    for (UInt16 i = 0; i < app->cardCount; ++i) {
-        app->cardChoices[i] = app->cardLabels[i];
-        Copy(app->cardLabels[i], "SD card", sizeof(app->cardLabels[i]));
-        storage_card_label(app->cardRefs[i], app->cardLabels[i], sizeof(app->cardLabels[i]));
-    }
-    LstSetListChoices(Object(CardList), app->cardChoices, app->cardCount);
-    CtlSetEnabled(Object(CardTrigger), app->cardCount != 0);
-    Int16 selected = noListSelection;
-    for (UInt16 i = 0; i < app->cardCount; ++i)
-        if (app->cardRefs[i] == app->chosenCard) selected = i;
-    if (selected == noListSelection) app->chosenCard = vfsInvalidVolRef;
-    LstSetSelection(Object(CardList), selected);
-    const Char *label = app->cardCount ? "Choose card" : "No card";
-    if (app->editingFolder >= 0 && app->prefs.folders[app->editingFolder].saved.bound)
-        label = "Saved card";
-    if (selected != noListSelection) label = app->cardLabels[selected];
-    CtlSetLabel(Object(CardTrigger), label);
-}
-
 static Boolean EnsureIdentity(App *app)
 {
     if (app->identity.certificateLength) return true;
@@ -453,11 +430,13 @@ static Boolean SaveFolder(App *app)
             return false;
         }
     }
-    Copy(folder.destination, FldGetTextPtr(Object(DestinationField)), sizeof(folder.destination));
-    if (!storage_destination_valid(folder.destination)) {
-        ShowNotice("Enter a name for one directory at the top of the card.");
+    const Char *destination = FldGetTextPtr(Object(DestinationField));
+    if (destination && *destination == '/') ++destination;
+    if (!storage_destination_valid(destination)) {
+        ShowNotice("Pick or enter an SD folder path of up to 63 characters.");
         return false;
     }
+    StrCopy(folder.destination, destination);
     const Char *message = LoadPeer(app, app->chosenPeer, &app->settings);
     if (message) {
         ShowNotice(message);
@@ -475,8 +454,14 @@ static Boolean SaveFolder(App *app)
     }
     UInt8 scope[32];
     BindingScope(app, folder.id, scope);
-    if (app->chosenCard != vfsInvalidVolRef) {
-        StorageResult result = storage_bind(app->chosenCard, folder.destination, scope, &folder.binding);
+    UInt16 volume = app->chosenCard;
+    if (volume != vfsInvalidVolRef) {
+        StorageResult result = UI_CALL(app, storage_bind)(volume, folder.destination, scope, false, &folder.binding);
+        if (result == storageAdoptionRequired) {
+            if (FrmCustomAlert(AdoptDestinationAlert, folder.destination, "", "") != 0) return false;
+            result = app->chosenCard == volume ?
+                UI_CALL(app, storage_bind)(volume, folder.destination, scope, true, &folder.binding) : storageNoCard;
+        }
         if (result != storageOk) {
             ShowNotice(storage_error_text(result));
             return false;
@@ -490,6 +475,9 @@ static Boolean SaveFolder(App *app)
         return false;
     }
 
+    Boolean bindingChanged = !original || !original->saved.bound ||
+        StrCompare(original->saved.destination, folder.destination) != 0 ||
+        MemCmp(&original->saved.binding, &folder.binding, sizeof(folder.binding)) != 0;
     if (original) {
         if (original->peer != app->chosenPeer)
             app->folderLabels[app->editingFolder].name[0] = 0;
@@ -514,11 +502,9 @@ static Boolean SaveFolder(App *app)
     options->versioning = versioning >= 0 ? (UInt8)versioning : VERSIONING_OFF;
     Boolean wantsSend = CtlGetValue(Object(SendReceiveCheckbox));
     if (!wantsSend) options->direction = SYNC_RECEIVE_ONLY;
-    else if (options->direction == SYNC_RECEIVE_ONLY ||
-             (original && app->chosenCard != vfsInvalidVolRef))
+    else if (options->direction == SYNC_RECEIVE_ONLY || bindingChanged)
         options->direction = SYNC_PREVIEW;
-    if (!original || app->chosenCard != vfsInvalidVolRef)
-        options->lastSuccess = 0;
+    if (bindingChanged) options->lastSuccess = 0;
     if (app->presencePeer == (UInt16)(app->chosenPeer + 1))
         app->autoSyncWait = false;
     SavePrefs(app);
@@ -1731,6 +1717,16 @@ static Boolean SettingsEvent(App *app, EventPtr event)
     return false;
 }
 
+static void ApplyDestination(App *app, const Char *path)
+{
+    MemHandle text = FieldText(path);
+    if (!text) { ShowNotice("Not enough memory to select the folder."); return; }
+    app->chosenCard = app->sdPicker.volume;
+    FrmReturnToForm(FolderForm);
+    SetFieldText(DestinationField, text);
+    FrmUpdateForm(FolderForm, frmRedrawUpdateCode);
+}
+
 static Boolean FolderEvent(App *app, EventPtr event)
 {
     switch (event->eType) {
@@ -1755,7 +1751,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, folder->saved.id);
             SetField(DestinationField, folder->saved.destination);
         }
-        ShowCards(app);
+        UI_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1764,7 +1760,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, app->offeredFolder.id);
             app->applyOffer = false;
         }
-        ShowCards(app);
+        UI_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1785,6 +1781,10 @@ static Boolean FolderEvent(App *app, EventPtr event)
         return true;
     }
     case ctlSelectEvent:
+        if (event->data.ctlSelect.controlID == PickDestinationButton) {
+            UI_CALL(app, sd_picker_open)(app, FldGetTextPtr(Object(DestinationField)));
+            return true;
+        }
         if (event->data.ctlSelect.controlID == BrowseOffersButton) {
             if (app->chosenPeer < 0) ShowNotice("Choose a source device first.");
             else if (EnsureIdentity(app)) FrmPopupForm(OffersForm);
@@ -1943,6 +1943,7 @@ static Boolean FormEvent(EventPtr event)
     case DiscoveryForm: return DiscoveryEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
+    case SdPickerForm: return UI_CALL(app, sd_picker_event)(app, event, ApplyDestination);
     case OffersForm: return OffersEvent(app, event);
     case ReportForm: return ReportEvent(app, event);
     default: return MainEvent(app, event);
@@ -1958,6 +1959,7 @@ static Err CardNotify(SysNotifyParamType *event)
         if (app->presence) sync_card_removed(app->presence, volume);
         app->autoSyncWait = false;
         if (app->chosenCard == volume) app->chosenCard = vfsInvalidVolRef;
+        if (app->sdPicker.volume == volume) app->sdPicker.volume = vfsInvalidVolRef;
     } else if (event->notifyType == sysNotifyVolumeMountedEvent) {
         app->cardMounted = true;
     }

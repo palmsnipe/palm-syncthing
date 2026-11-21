@@ -40,7 +40,7 @@
 #define SetupAlert 1101
 #define AppName 1000
 #define AppVersion 1000
-#define AppVersionText "0.3.0"
+#define AppVersionText "0.4.0"
 
 #define StylusButton 1110
 #define StylusForm 1111
@@ -109,4 +109,15 @@
 #define ScheduleIntervalList 1193
 #define ScheduleSaveButton 1194
 #define ScheduleCancelButton 1195
+#define PickDestinationButton 1196
+#define SdPickerForm 1197
+#define SdPickerList 1198
+#define SdPickerUpButton 1199
+#define SdPickerPrevButton 1200
+#define SdPickerNextButton 1201
+#define SdPickerNameField 1202
+#define SdPickerCreateButton 1203
+#define SdPickerUseButton 1204
+#define SdPickerCancelButton 1205
+#define AdoptDestinationAlert 1206
 #endif

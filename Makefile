@@ -33,7 +33,7 @@ APP_RESOURCE := resources/app.rcp
 ICON_DIR := $(BUILD_DIR)/icons
 ICON_STAMP := $(ICON_DIR)/stamp
 OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
-DEPS := $(OBJECTS:.o=.d) $(addprefix $(BUILD_DIR)/,bep.d peer_address.d discovery.d device_id.d dashboard.d sync_activity.d)
+DEPS := $(OBJECTS:.o=.d) $(addprefix $(BUILD_DIR)/,bep.d peer_address.d discovery.d device_id.d dashboard.d sync_activity.d sd_picker.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
@@ -116,7 +116,7 @@ $(CODE): $(ELF)
 $(BUILD_DIR)/bep_vectors.o: src/bep_vectors.S | $(BUILD_DIR)
 	$(CC) $(ABI_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/bep-segment.elf: $(BUILD_DIR)/bep_vectors.o $(BUILD_DIR)/bep.o $(BUILD_DIR)/discovery.o $(BUILD_DIR)/peer_address.o $(BUILD_DIR)/device_id.o $(BUILD_DIR)/dashboard.o $(BUILD_DIR)/sync_activity.o bep-segment.lkr tools/check-bep-relocs.mjs
+$(BUILD_DIR)/bep-segment.elf: $(addprefix $(BUILD_DIR)/,bep_vectors.o bep.o discovery.o peer_address.o device_id.o dashboard.o sync_activity.o sd_picker.o storage.o sha256.o) bep-segment.lkr tools/check-bep-relocs.mjs
 	$(CC) $(ABI_FLAGS) -nostartfiles -Wl,--gc-sections,--emit-relocs -T bep-segment.lkr \
 		-o $@ $(filter %.o,$^) -lgcc
 	node tools/check-bep-relocs.mjs $@ $(PREFIX)/bin/m68k-none-elf-readelf

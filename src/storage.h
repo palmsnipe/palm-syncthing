@@ -13,6 +13,7 @@
 #define STORAGE_BINDING_SIZE 16
 #define STORAGE_DIGEST_SIZE 32
 #define STORAGE_SCAN_CACHE_SIZE (48UL * 1024)
+#define STORAGE_FOLDER_PAGE 6
 
 typedef enum {
     storageOk,
@@ -24,7 +25,10 @@ typedef enum {
     storageFull,
     storageIo,
     storageRecoveryNeeded,
-    storageMissing
+    storageMissing,
+    storageAdoptionRequired,
+    storageOverlap,
+    storageParentMissing
 } StorageResult;
 
 typedef struct {
@@ -62,11 +66,19 @@ typedef struct {
 void storage_init(PalmStorage *store);
 UInt16 storage_list_cards(UInt16 *refs, UInt16 capacity);
 StorageResult storage_card_label(UInt16 volume, Char *label, UInt16 length);
-/* A single FAT directory name, relative to the volume root. */
+/* A FAT directory path relative to the volume root, excluding the root itself. */
 Boolean storage_destination_valid(const Char *destination);
 /* The scope must identify the local identity, peer, and folder selection. */
 StorageResult storage_bind(UInt16 volume, const Char *destination,
-                           const UInt8 proposedId[STORAGE_BINDING_SIZE], StorageBinding *binding);
+                           const UInt8 proposedId[STORAGE_BINDING_SIZE], Boolean adopt,
+                           StorageBinding *binding);
+Boolean storage_binding_matches(UInt16 volume, const Char *destination,
+                                const StorageBinding *binding);
+/* An empty parent denotes the card root. */
+StorageResult storage_list_folders(UInt16 volume, const Char *parent, UInt32 first,
+                                   Char names[STORAGE_FOLDER_PAGE][STORAGE_DEST_MAX + 1],
+                                   UInt16 *count, Boolean *more);
+StorageResult storage_create_destination(UInt16 volume, const Char *destination);
 StorageResult storage_open(PalmStorage *store, const Char *destination,
                            const StorageBinding *binding);
 void storage_close(PalmStorage *store);

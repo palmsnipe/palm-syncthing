@@ -191,7 +191,8 @@ BEGIN
     LABEL "SD destination" ID 1022 AT (5 54)
     CHECKBOX "Send & Receive" ID SendReceiveCheckbox AT (70 51 85 13)
     LABEL "/" ID 1023 AT (5 69)
-    FIELD ID DestinationField AT (13 68 142 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 63
+    FIELD ID DestinationField AT (13 68 99 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 64
+    BUTTON "Pick..." ID PickDestinationButton AT (115 66 40 14)
     LABEL "SD card" ID 1024 AT (5 92)
     POPUPTRIGGER "Choose card" ID CardTrigger AT (49 90 106 14) LEFTANCHOR
     LIST "" ID CardList AT (49 90 106 48) VISIBLEITEMS 4 NONUSABLE
@@ -208,6 +209,28 @@ BEGIN
     LIST "Versions off" "Trash Can" "Simple" "Staggered" ID VersionModeList AT (78 84 77 48) VISIBLEITEMS 4 NONUSABLE
     POPUPLIST ID VersionModeTrigger VersionModeList
     GRAFFITISTATEINDICATOR AT (147 145)
+END
+
+FORM ID SdPickerForm AT (0 0 160 160)
+BEGIN
+    TITLE "SD folders"
+    LIST "" ID SdPickerList AT (5 42 150 65) VISIBLEITEMS 6 NONUSABLE
+    BUTTON "Up" ID SdPickerUpButton AT (5 110 32 14)
+    BUTTON "Prev" ID SdPickerPrevButton AT (46 110 38 14)
+    BUTTON "Next" ID SdPickerNextButton AT (89 110 38 14)
+    FIELD ID SdPickerNameField AT (5 127 102 13) EDITABLE UNDERLINED SINGLELINE MAXCHARS 63
+    BUTTON "Create" ID SdPickerCreateButton AT (113 126 42 14)
+    BUTTON "Use Folder" ID SdPickerUseButton AT (5 142 60 14)
+    BUTTON "Cancel" ID SdPickerCancelButton AT (72 142 45 14)
+    GRAFFITISTATEINDICATOR AT (147 145)
+END
+
+ALERT ID AdoptDestinationAlert
+CONFIRMATION
+BEGIN
+    TITLE "Use existing folder?"
+    MESSAGE "^1 already contains files or folders. Use it as the sync destination?"
+    BUTTONS "Use Folder" "Cancel"
 END
 
 ALERT ID EnableSendAlert

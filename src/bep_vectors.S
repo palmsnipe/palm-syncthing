@@ -25,3 +25,7 @@ bep_vectors:
     bra.w activity_form
     bra.w activity_alarm
     bra.w activity_allow_stylus_seed
+    bra.w sd_picker_open
+    bra.w sd_picker_event
+    bra.w storage_bind
+    bra.w sd_picker_cards

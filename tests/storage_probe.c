@@ -145,6 +145,42 @@ static UInt16 check_archive_pruning(PalmStorage *store)
     return 0;
 }
 
+static UInt16 check_nested_destinations(UInt16 volume, PalmStorage *store)
+{
+    static const Char path[] = "Picker Parent/Programs/Screenshots";
+    static const Char local[] = "/Picker Parent/Programs/Screenshots/local.txt";
+    UInt8 scope[STORAGE_BINDING_SIZE] = {0};
+    StorageBinding binding, again;
+    UInt16 error = 0;
+
+    CHECK(storage_create_destination(volume, path) == storageParentMissing, 117);
+    CHECK(storage_create_destination(volume, "Picker Parent") == storageOk, 118);
+    CHECK(storage_create_destination(volume, "Picker Parent/Programs") == storageOk, 119);
+    CHECK(storage_create_destination(volume, path) == storageOk, 120);
+    CHECK(write_new(volume, local, "original", 8) == errNone, 121);
+    CHECK(storage_bind(volume, path, scope, false, &binding) == storageAdoptionRequired, 122);
+    CHECK(marker_absent(volume, "/Picker Parent/Programs/Screenshots") == storageOk, 123);
+    CHECK(storage_bind(volume, path, scope, true, &binding) == storageOk, 124);
+    CHECK(storage_bind(volume, path, scope, false, &again) == storageOk &&
+          !MemCmp(&binding, &again, sizeof(binding)), 125);
+    CHECK(storage_open(store, path, &binding) == storageOk, 126);
+    CHECK(begin(store, "local.txt", "incoming", 1) == storageConflict &&
+          contents(volume, local, "original"), 127);
+    CHECK(begin(store, "new.txt", "download", 1) == storageOk && storage_file_finish(store) == storageOk &&
+          contents(volume, "/Picker Parent/Programs/Screenshots/new.txt", "download"), 128);
+    CHECK(storage_bind(volume, "Picker Parent", scope, true, &again) == storageOverlap, 129);
+    CHECK(storage_bind(volume, "Picker Parent/Programs/Screenshots/Child", scope, true, &again) == storageOverlap, 130);
+    CHECK(storage_create_destination(volume, "Picker Parent/Programs/Screenshots/Child") == storageOverlap, 131);
+    CHECK(storage_bind(volume, "picker parent/Programs/Other", scope, true, &again) == storageConflict, 132);
+    CHECK(storage_bind(volume, "Picker Parent/Programs/Screenshots 2", scope, false, &again) == storageOk, 133);
+    CHECK(storage_bind(volume, PROBE_DESTINATION "/Child", scope, true, &again) == storageOverlap, 134);
+    CHECK(storage_create_destination(volume, "Picker Parent/Programs/Empty") == storageOk &&
+          storage_bind(volume, "Picker Parent/Programs/Empty", scope, false, &again) == storageOk, 135);
+
+done:
+    return error;
+}
+
 static UInt16 exercise(void)
 {
     static const Char file[] = "Mixed Parent/Long File Name.txt";
@@ -168,7 +204,7 @@ static UInt16 exercise(void)
 
     count = storage_list_cards(cards, 2);
     CHECK(count == 1, 3);
-    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &binding) == storageOk, 4);
+    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, false, &binding) == storageOk, 4);
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk &&
           store->catalogMask == CATALOG_COMPACT_MASK, 5);
     error = check_index_cache(store);
@@ -377,7 +413,7 @@ static UInt16 exercise(void)
           !store->scanCache->used && !store->scanCache->heads[catalog_bucket(store, cached)], 107);
 
     scope[0] = 42;
-    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, &second) == storageConflict, 25);
+    CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, false, &second) == storageOverlap, 25);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 26);
     storage_file_abort(store);
     CHECK(begin(store, "cancelled.txt", "partial", 14) == storageOk, 27);
@@ -386,12 +422,12 @@ static UInt16 exercise(void)
     CHECK(storage_spool_open(store, &fd) == storageNoCard && !store->scanCache, 28);
 
     /* An older binding still uses the full bucket number after upgrading. */
-    CHECK(storage_bind(cards[0], "Other Share", scope, &second) == storageOk, 52);
+    CHECK(storage_bind(cards[0], "Other Share", scope, false, &second) == storageOk, 52);
     const Char *legacyMarker = "/Other Share/" MARKER;
     CHECK(VFSFileOpen(cards[0], legacyMarker, vfsModeWrite, &fd) == errNone &&
           VFSFileSeek(fd, vfsOriginBeginning, 6) == errNone, 108);
     CHECK(finish_handle(fd, write_exact(fd, "1", 1)) == errNone, 109);
-    CHECK(storage_bind(cards[0], "other share", scope, &second) == storageConflict, 53);
+    CHECK(storage_bind(cards[0], "other share", scope, false, &second) == storageConflict, 53);
     CHECK(storage_open(store, "Other Share", &binding) == storageNoCard, 54);
     CHECK(storage_open(store, "Other Share", &second) == storageOk &&
           catalog_bucket(store, cached) == 205 && catalog_bucket(store, neighbor) == 13, 55);
@@ -405,6 +441,7 @@ static UInt16 exercise(void)
     storage_close(store);
     CHECK(storage_open(store, "Other Share", &second) == storageOk &&
           begin(store, file, "legacy update", 14) == storageUnchanged, 112);
+    error = check_nested_destinations(cards[0], store);
 
 done:
     FtrUnregister(PROBE_CREATOR, PROBE_FAIL);

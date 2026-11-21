@@ -163,8 +163,7 @@ Boolean storage_path_valid(const Char *relative)
 
 Boolean storage_destination_valid(const Char *destination)
 {
-    return destination && StrLen(destination) <= STORAGE_DEST_MAX &&
-           !StrChr(destination, '/') && storage_path_valid(destination);
+    return destination && StrLen(destination) <= STORAGE_DEST_MAX && storage_path_valid(destination);
 }
 
 static void destination_root(Char *output, const Char *destination)
@@ -301,34 +300,116 @@ static Err read_marker(UInt16 volume, const Char *root, CardMarker *marker)
     return error;
 }
 
+static StorageResult marker_absent(UInt16 volume, const Char *root)
+{
+    Char path[INTERNAL_PATH_SIZE];
+    FileRef file;
+    rooted_path(path, root, MARKER);
+    Err error = VFSFileOpen(volume, path, vfsModeRead, &file);
+    if (missing(error)) return storageOk;
+    if (error != errNone) return from_vfs(error);
+    error = VFSFileClose(file);
+    return error == errNone ? storageOverlap : from_vfs(error);
+}
+
+/* Validate every component, since a FAT alias can occur in a parent directory. */
+static StorageResult check_destination(UInt16 volume, Char *root, Boolean protectParents)
+{
+    for (Char *end = root + 1; ; ++end) {
+        Boolean last = !*end;
+        if (!last && *end != '/') continue;
+        *end = 0;
+        UInt32 attributes;
+        Boolean exists;
+        StorageResult status = exact_existing(volume, root, &attributes, &exists);
+        if (status == storageOk) {
+            if (!exists) status = last ? storageMissing : storageParentMissing;
+            else if (!(attributes & vfsFileAttrDirectory)) status = storageConflict;
+            else if (!last && protectParents) status = marker_absent(volume, root);
+        }
+        if (!last) *end = '/';
+        if (last || status != storageOk) return status;
+    }
+}
+
+static Boolean folder_component(UInt32 attributes, const Char *name, UInt16 available)
+{
+    return (attributes & (vfsFileAttrDirectory | vfsFileAttrLink | vfsFileAttrVolumeLabel)) ==
+           vfsFileAttrDirectory && StrLen(name) <= available && !StrChr(name, '/') &&
+           storage_destination_valid(name);
+}
+
+/* Search only paths that could themselves be destinations. Share the entry
+ * buffer across levels. Each recursive step appends at least two bytes. */
+static StorageResult inspect_destination(UInt16 volume, Char *root, Char *name, Boolean *occupied)
+{
+    FileRef directory;
+    Err error = VFSFileOpen(volume, root, vfsModeRead, &directory);
+    if (error != errNone) return from_vfs(error);
+    UInt16 length = StrLen(root);
+    UInt32 iterator = vfsIteratorStart;
+    StorageResult status = storageOk;
+    while (iterator != vfsIteratorStop && status == storageOk) {
+        FileInfoType info = {.nameP = name, .nameBufLen = 256};
+        error = VFSDirEntryEnumerate(directory, &iterator, &info);
+        if (error == expErrEnumerationEmpty) break;
+        if (error != errNone) { status = from_vfs(error); break; }
+        if ((info.attributes & vfsFileAttrVolumeLabel) || !StrCompare(name, ".") ||
+            !StrCompare(name, "..")) continue;
+        if (!StrCaselessCompare(name, MARKER)) { status = storageOverlap; break; }
+        if (occupied) {
+            if (ascii_prefix_equal(name, INTERNAL_PREFIX, sizeof(INTERNAL_PREFIX) - 1) ||
+                !StrCaselessCompare(name, VERSIONS)) {
+                status = storageConflict;
+                break;
+            }
+            *occupied = true;
+        }
+        if (length < STORAGE_ROOT_MAX && folder_component(info.attributes, name, STORAGE_ROOT_MAX - length - 1)) {
+            root[length] = '/';
+            StrCopy(root + length + 1, name);
+            status = inspect_destination(volume, root, name, NULL);
+            root[length] = 0;
+        }
+    }
+    error = VFSFileClose(directory);
+    return status == storageOk ? from_vfs(error) : status;
+}
+
 StorageResult storage_bind(UInt16 volume, const Char *destination,
-                           const UInt8 proposedId[STORAGE_BINDING_SIZE], StorageBinding *binding)
+                           const UInt8 proposedId[STORAGE_BINDING_SIZE], Boolean adopt,
+                           StorageBinding *binding)
 {
     CardMarker marker;
     Sha256 hash;
     UInt8 digest[STORAGE_DIGEST_SIZE];
     UInt32 seconds, ticks;
     Char root[STORAGE_ROOT_MAX + 1], path[INTERNAL_PATH_SIZE];
-    Boolean exists;
-    UInt32 attributes;
-    Err error;
-
     if (!storage_destination_valid(destination)) return storageUnsafePath;
     if (!has_vfs() || !supported_volume(volume)) return storageNoCard;
     destination_root(root, destination);
-    StorageResult status = exact_existing(volume, root, &attributes, &exists);
-    if (status != storageOk) return status;
-    if (exists) {
-        if (!(attributes & vfsFileAttrDirectory) || read_marker(volume, root, &marker) != errNone ||
-            !bytes_equal(marker.scope, proposedId, sizeof(marker.scope))) return storageConflict;
-        *binding = marker.binding;
-        return storageOk;
+    StorageResult status = check_destination(volume, root, true);
+    Boolean created = status == storageMissing;
+    Err error;
+    if (created) {
+        error = VFSDirCreate(volume, root);
+        if (error == vfsErrFileAlreadyExists) return storageConflict;
+        if (error != errNone) return from_vfs(error);
+    } else {
+        if (status != storageOk) return status;
+        error = read_marker(volume, root, &marker);
+        if (error == errNone) {
+            if (!bytes_equal(marker.scope, proposedId, sizeof(marker.scope))) return storageOverlap;
+            *binding = marker.binding;
+            return storageOk;
+        }
+        if (!missing(error)) return storageConflict;
+        Boolean occupied = false;
+        Char name[256];
+        status = inspect_destination(volume, root, name, &occupied);
+        if (status != storageOk) return status;
+        if (occupied && !adopt) return storageAdoptionRequired;
     }
-
-    /* An existing directory without our marker may contain user data. */
-    error = VFSDirCreate(volume, root);
-    if (error == vfsErrFileAlreadyExists) return storageConflict;
-    if (error != errNone) return from_vfs(error);
 
     /* This is a local card discriminator, not a secret or cryptographic seed. */
     seconds = TimGetSeconds();
@@ -346,8 +427,65 @@ StorageResult storage_bind(UInt16 volume, const Char *destination,
     rooted_path(path, root, MARKER);
     error = write_new(volume, path, &marker, sizeof(marker));
     if (error == errNone) *binding = marker.binding;
-    else (void)VFSFileDelete(volume, root);
+    else if (created) (void)VFSFileDelete(volume, root);
     return from_vfs(error);
+}
+
+Boolean storage_binding_matches(UInt16 volume, const Char *destination, const StorageBinding *binding)
+{
+    if (!storage_destination_valid(destination) || !supported_volume(volume)) return false;
+    Char root[STORAGE_ROOT_MAX + 1];
+    CardMarker marker;
+    destination_root(root, destination);
+    return read_marker(volume, root, &marker) == errNone &&
+           bytes_equal(marker.binding.id, binding->id, sizeof(binding->id));
+}
+
+StorageResult storage_create_destination(UInt16 volume, const Char *destination)
+{
+    if (!storage_destination_valid(destination)) return storageUnsafePath;
+    if (!supported_volume(volume)) return storageNoCard;
+    Char root[STORAGE_ROOT_MAX + 1];
+    destination_root(root, destination);
+    StorageResult status = check_destination(volume, root, true);
+    if (status == storageOk) return storageConflict;
+    if (status != storageMissing) return status;
+    Err error = VFSDirCreate(volume, root);
+    return error == vfsErrFileAlreadyExists ? storageConflict : from_vfs(error);
+}
+
+StorageResult storage_list_folders(UInt16 volume, const Char *parent, UInt32 first,
+                                   Char names[STORAGE_FOLDER_PAGE][STORAGE_DEST_MAX + 1],
+                                   UInt16 *count, Boolean *more)
+{
+    *count = 0;
+    *more = false;
+    if (!supported_volume(volume)) return storageNoCard;
+    if (*parent && !storage_destination_valid(parent)) return storageUnsafePath;
+    Char root[STORAGE_ROOT_MAX + 1], name[256];
+    destination_root(root, parent);
+    if (*parent) {
+        StorageResult status = check_destination(volume, root, false);
+        if (status != storageOk) return status;
+    }
+    UInt16 length = StrLen(parent);
+    UInt16 available = STORAGE_DEST_MAX - length;
+    if (length && available) --available;
+    FileRef directory;
+    Err error = VFSFileOpen(volume, root, vfsModeRead, &directory);
+    if (error != errNone) return from_vfs(error);
+    UInt32 iterator = vfsIteratorStart;
+    while (iterator != vfsIteratorStop) {
+        FileInfoType info = {.nameP = name, .nameBufLen = sizeof(name)};
+        error = VFSDirEntryEnumerate(directory, &iterator, &info);
+        if (error == expErrEnumerationEmpty) { error = errNone; break; }
+        if (error != errNone) break;
+        if (!folder_component(info.attributes, name, available)) continue;
+        if (first) { --first; continue; }
+        if (*count == STORAGE_FOLDER_PAGE) { *more = true; break; }
+        StrCopy(names[(*count)++], name);
+    }
+    return from_vfs(finish_handle(directory, error));
 }
 
 /* On FAT an open can resolve case aliases and generated short names. Require
@@ -733,8 +871,6 @@ StorageResult storage_open(PalmStorage *store, const Char *destination,
     UInt16 volume, match = vfsInvalidVolRef;
     CardMarker marker;
     StorageResult status;
-    Boolean exists;
-    UInt32 attributes;
 
     if (!storage_destination_valid(destination)) return storageUnsafePath;
     if (!has_vfs()) return storageNoCard;
@@ -743,10 +879,9 @@ StorageResult storage_open(PalmStorage *store, const Char *destination,
     while (iterator != vfsIteratorStop && VFSVolumeEnumerate(&volume, &iterator) == errNone) {
         if (!supported_volume(volume) || read_marker(volume, store->root, &marker) != errNone ||
             !bytes_equal(marker.binding.id, binding->id, sizeof(binding->id))) continue;
-        status = exact_existing(volume, store->root, &attributes, &exists);
+        status = check_destination(volume, store->root, true);
         if (status != storageOk) return status;
-        if (!exists || !(attributes & vfsFileAttrDirectory) ||
-            match != vfsInvalidVolRef) return storageConflict;
+        if (match != vfsInvalidVolRef) return storageConflict;
         match = volume;
         store->catalogMask = marker.magic[6] == '2' ? CATALOG_COMPACT_MASK : 0xff;
     }
@@ -1386,6 +1521,8 @@ const Char *storage_error_text(StorageResult result)
     case storageChecking: return "Checking existing file";
     case storageUnchanged: return "Already downloaded";
     case storageConflict: return "Existing file or card conflict";
+    case storageOverlap: return "This folder overlaps a PalmSyncthing destination.";
+    case storageParentMissing: return "Create the parent folder first.";
     case storageUnsafePath: return "Unsupported SD path or size";
     case storageNoCard: return "Select or reinsert the paired SD card";
     case storageFull: return "SD card is full";

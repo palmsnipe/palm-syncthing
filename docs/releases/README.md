@@ -11,7 +11,7 @@ PRC for convenience and have their own build records.
 | Purpose | Canonical input |
 | --- | --- |
 | App build | Official `palmsnipe/palm-tls` source at [palm-tls.rev](../../palm-tls.rev) |
-| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.9) verified against [palm-tls.release.json](../../palm-tls.release.json) |
+| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.12) verified against [palm-tls.release.json](../../palm-tls.release.json) |
 | Tests that use deterministic random input | Explicit test build from the pinned PalmTLS source, installed in a disposable emulator session |
 
 `make test` builds and validates the normal app from a pinned source checkout.
@@ -64,7 +64,7 @@ release notes to the corresponding source, including the build scripts,
 icon generator, and pinned PalmTLS header and raw pen source. The ZIP's
 `BUILD-INFO.txt` records the source commits and the CI toolchain image digest.
 Include `LICENSE`, `THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
-[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.9)
+[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.12)
 for the separately installed library, including wolfSSL and the Palm patches.
 If a future release mirrors the PalmTLS binary, preserve its upstream notices
 and provide its corresponding source with that distribution.
