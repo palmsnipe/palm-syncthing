@@ -1,0 +1,7 @@
+order,build,ticks_per_second,total_ticks,files_ticks,scan_ticks,scan_hash_ticks,scan_reads,scan_bytes,check_bytes,reuse_bytes,blocks,bytes
+1,before,100,840,714,626,437,512,8388608,0,0,0,0
+2,after,100,803,694,608,408,512,8388608,0,0,0,0
+3,before,100,809,707,624,431,512,8388608,0,0,0,0
+4,after,100,800,694,621,410,512,8388608,0,0,0,0
+5,before,100,816,703,619,410,512,8388608,0,0,0,0
+6,after,100,842,724,628,433,512,8388608,0,0,0,0

@@ -256,10 +256,14 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
         emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
         with mount_card(image, mount, readonly=True):
             verify_files(mount, expected)
+            for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1"):
+                if (mount / destination / internal).exists():
+                    raise RuntimeError(f"{label}: left {internal} on the card")
             if previous is not None:
                 copies = list((mount / destination / ".stversions").glob("*/*"))
                 if len(copies) != 1 or copies[0].read_bytes() != previous:
                     raise RuntimeError(f"{label}: expected the previous complete file in Trash Can")
+                return copies[0].relative_to(mount)
 
     tap(emulator, 29, 58)  # First folder
     tap(emulator, 62, 43)  # Edit
@@ -282,28 +286,34 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
     replaced = rng.randbytes(len(first))
     sync("replace", replaced, first)
     sync("empty", b"", replaced)
-    sync("refill", first, b"")
+    archive = sync("refill", first, b"")
 
-    # Change only the final byte on the card, then edit a different block on
-    # the desktop. A new sibling proves the folder still applied this update.
+    # Start each conflict from the same verified card. The local edit is
+    # either beyond the first mismatching block or outside the new file.
+    baseline = work / "before-conflicts.img"
+    image.rename(baseline)
     local = edit_byte(first, len(first) - 1)
-    card = work / "local-edit.img"
-    shutil.copyfile(image, card)
-    with mount_card(card, mount):
-        target = mount / destination / name
-        target.write_bytes(local)
-        target.with_name("._" + name).unlink(missing_ok=True)
-    launch_app(emulator, "Launcher")
-    emulator.send("unmount", "no sd card mounted", timeout=1)
-    emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
-    time.sleep(2)
-    launch_app(emulator, "PalmSyncthing")
-    files["sibling.txt"] = b"desktop update alongside the conflict\n"
-    (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
-    sync("conflict", edit_byte(first, block + 9), b"", local=local)
+    for label, revision in (("conflict", edit_byte(first, block + 9)),
+                            ("truncate-conflict", first[:block + 117])):
+        card = work / f"{label}.img"
+        shutil.copyfile(baseline, card)
+        with mount_card(card, mount):
+            target = mount / destination / name
+            target.write_bytes(local)
+            target.with_name("._" + name).unlink(missing_ok=True)
+        launch_app(emulator, "Launcher")
+        emulator.send("unmount", "no sd card mounted", timeout=1)
+        emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
+        time.sleep(2)
+        launch_app(emulator, "PalmSyncthing")
+        # A fresh sibling proves that the rest of the folder still synced.
+        files["sibling.txt"] = f"desktop update alongside {label}\n".encode()
+        (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
+        if sync(label, revision, b"", local=local) != archive:
+            raise RuntimeError(f"{label}: a conflict replaced the archived revision")
     (args.output / "delta-requests.json").write_text(json.dumps(requests, indent=2) + "\n")
     wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
-              "replace": 3, "empty": 0, "refill": 3, "conflict": 0}
+              "replace": 3, "empty": 0, "refill": 3, "conflict": 0, "truncate-conflict": 0}
     if requests != wanted:
         raise RuntimeError(f"Unexpected BEP block requests: {requests}, expected {wanted}")
 

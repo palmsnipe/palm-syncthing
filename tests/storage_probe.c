@@ -7,6 +7,7 @@
 static Err probe_rename(UInt16 volume, const Char *path, const Char *name);
 static Err probe_delete(UInt16 volume, const Char *path);
 static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count);
+static Err probe_write(FileRef file, UInt32 size, const void *data, UInt32 *count);
 static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset);
 static Err probe_close(FileRef file);
 #define PROBE_DESTINATION "PalmSyncthing"
@@ -18,9 +19,11 @@ static Err probe_close(FileRef file);
 #define FAIL_ARCHIVE_CLOSE 6
 #define FAIL_REUSE_READ 7
 #define FAIL_REUSE_REWIND 8
+#define FAIL_REUSE_WRITE 9
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
+#define VFSFileWrite probe_write
 #define VFSFileSeek probe_seek
 #define VFSFileClose probe_close
 #include "../src/storage.c"
@@ -28,6 +31,7 @@ static Err probe_close(FileRef file);
 #undef VFSFileRename
 #undef VFSFileDelete
 #undef VFSFileRead
+#undef VFSFileWrite
 #undef VFSFileSeek
 #undef VFSFileClose
 
@@ -50,6 +54,16 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
     }
     return VFSFileRead(file, size, data, count);
+}
+
+static Err probe_write(FileRef file, UInt32 size, const void *data, UInt32 *count)
+{
+    UInt32 failure;
+    if (size && FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure) == errNone && failure == FAIL_REUSE_WRITE) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        --size;  /* A successful VFS call can still leave a short write. */
+    }
+    return VFSFileWrite(file, size, data, count);
 }
 
 static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset)
@@ -101,7 +115,7 @@ static StorageResult begin(PalmStorage *store, const Char *path, const Char *dat
     UInt8 id[32], buffer[1024];
     StorageResult result;
     MemSet(id, sizeof(id), version);
-    result = storage_file_begin(store, path, StrLen(data), id, false);
+    result = storage_file_begin(store, path, StrLen(data), id, false, 0);
     while (result == storageChecking)
         result = storage_file_prepare_step(store, buffer, sizeof(buffer));
     if (result == storageOk) result = storage_file_write(store, data, StrLen(data), NULL);
@@ -129,44 +143,59 @@ static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *bindin
     MemSet(version, sizeof(version), 2);
     /* Limit each call to three bytes, including a mismatch with an unaligned
      * prefix. Rewinding must restore the buffered bytes of the file digest. */
-    for (UInt16 trial = 0; trial < 5; ++trial) {
-        StorageResult result = storage_file_begin(store, path, StrLen(next), version, false);
-        CHECK(result == storageChecking, 161);
-        while (result == storageChecking)
-            result = storage_file_prepare_step(store, buffer, sizeof(buffer));
-        CHECK(result == storageOk && !store->written, 162);
+    enum { cancelCopy, shortRead, shortWrite, failedRewind, failedTail, failedPublish, completeCopy };
+    for (UInt16 trial = cancelCopy; trial <= completeCopy; ++trial) {
+        StorageResult result = storage_file_begin(store, path, StrLen(next), version, false, 5);
+        CHECK(result == storageOk && store->originalCheck == checkPrefix, 161);
+        CHECK(!store->written && !store->previousOffset, 162);
         palm_sha256_digest(&store->nativeHash, next, 5, hash);
         CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageChecking &&
               store->written == 3, 163);
-        if (trial == 0 || trial == 1) {
-            if (trial == 1) {
+        if (trial == cancelCopy || trial == shortRead || trial == shortWrite) {
+            if (trial == shortRead) {
                 CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_READ) == errNone, 164);
                 CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageIo, 165);
+            } else if (trial == shortWrite) {
+                CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE) == errNone, 191);
+                CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageFull &&
+                      store->written == 3, 192);
             }
             storage_file_abort(store);
             CHECK(contents(store->volume, full, old) &&
-                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" TEMP_NAME) == errNone, 166);
+                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" TEMP_NAME) == errNone &&
+                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" JOURNAL_A) == errNone, 166);
             continue;
         }
         CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageOk, 167);
         palm_sha256_digest(&store->nativeHash, next + 5, 5, hash);
         CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageChecking, 168);
-        if (trial == 2) {
+        if (trial == failedRewind) {
             CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_REWIND) == errNone, 169);
             CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageIo, 170);
             storage_file_abort(store);
             CHECK(contents(store->volume, full, old), 171);
             continue;
         }
+        CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageChecking &&
+              store->written == 5 && store->previousOffset == 10, 172);
+        CHECK(storage_file_write(store, next + 5, 5, NULL) == storageIo, 179);
+        if (trial == failedTail) {
+            CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_READ) == errNone, 180);
+            CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageIo &&
+                  !store->stageStarted && contents(store->volume, full, old), 181);
+            continue;
+        }
+        CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageChecking &&
+              store->previousOffset == 13 && store->written == 5, 182);
         CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageMissing &&
-              store->written == 5, 172);
+              store->previousOffset == 15 && store->written == 5, 183);
         CHECK(storage_file_write(store, next + 5, 5, NULL) == storageOk, 173);
         palm_sha256_digest(&store->nativeHash, next + 10, 5, hash);
         CHECK(storage_file_reuse_step(store, &copy, 10, 5, hash, buffer, 3) == storageChecking &&
               storage_file_reuse_step(store, &copy, 10, 5, hash, buffer, 3) == storageOk, 174);
         CHECK(storage_file_reuse_step(store, &copy, 15, 1, hash, buffer, 3) == storageMissing &&
               storage_file_write(store, next + 15, 1, NULL) == storageOk, 175);
-        if (trial == 3) {
+        if (trial == failedPublish) {
             CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 1) == errNone &&
                   storage_file_finish(store) == storageRecoveryNeeded, 176);
             storage_close(store);
@@ -176,6 +205,45 @@ static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *bindin
             CHECK(storage_file_finish(store) == storageOk && contents(store->volume, full, next) &&
                   begin(store, path, next, 2) == storageUnchanged, 178);
         }
+    }
+done:
+    return error;
+}
+
+static UInt16 check_truncated_prefix(PalmStorage *store, const StorageBinding *binding)
+{
+    const Char *path = "prefix.bin", *full = "/" PROBE_DESTINATION "/prefix.bin";
+    const Char *old = "keep me and check the tail";
+    const Char *shorter = "keep me";
+    UInt8 version[32], hash[32], buffer[7];
+    StorageBlockCopy copy;
+    UInt16 error = 0;
+    CHECK(begin(store, path, old, 1) == storageOk && storage_file_finish(store) == storageOk, 184);
+    MemSet(version, sizeof(version), 2);
+    palm_sha256_digest(&store->nativeHash, shorter, 7, hash);
+    for (UInt16 trial = 0; trial < 2; ++trial) {
+        CHECK(storage_file_begin(store, path, 7, version, false, 7) == storageOk, 185);
+        CHECK(storage_file_reuse_step(store, &copy, 0, 7, hash, buffer, 7) == storageChecking &&
+              store->written == 7 && store->previousOffset == 7, 186);
+        /* Even with every target byte staged we have no permission to
+         * publish until the entire discarded suffix has been checked. */
+        CHECK(storage_file_finish(store) == storageIo, 187);
+        if (!trial) {
+            /* Simulate losing the open handles before normal abort cleanup. */
+            CHECK(VFSFileClose(store->file) == errNone &&
+                  VFSFileClose(store->previous) == errNone, 188);
+            storage_on_unmount(store, store->volume);
+            CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
+                  contents(store->volume, full, old) &&
+                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" TEMP_NAME) == errNone, 189);
+            continue;
+        }
+        StorageResult result;
+        do {
+            result = storage_file_reuse_step(store, &copy, 0, 7, hash, buffer, 7);
+        } while (result == storageChecking);
+        CHECK(result == storageOk && storage_file_finish(store) == storageOk &&
+              begin(store, path, shorter, 2) == storageUnchanged, 190);
     }
 done:
     return error;
@@ -360,6 +428,8 @@ static UInt16 exercise(void)
     if (error) goto done;
     error = check_block_reuse(store, &binding);
     if (error) goto done;
+    error = check_truncated_prefix(store, &binding);
+    if (error) goto done;
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&
         (processor & sysFtrNumProcessorMask) == sysFtrNumProcessorXscale)
@@ -461,7 +531,7 @@ static UInt16 exercise(void)
         }
     }
     MemSet(version, sizeof(version), 15);
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) == storageOk, 36);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true, 0) == storageOk, 36);
     /* Start the block digest after an earlier 64-byte write. Its buffer
      * aligns with the file digest, but its chaining state differs. */
     CHECK(storage_file_write(store, large, 64, NULL) == storageOk, 43);
@@ -510,7 +580,7 @@ static UInt16 exercise(void)
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
     /* A tombstone supersedes the catalog, even for identical local bytes. */
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) ==
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true, 0) ==
           storageConflict && !store->previous && !store->stageStarted, 150);
     CHECK(storage_scanned_unchanged(store, "checked.txt", StrLen(large)) &&
           !storage_scanned_unchanged(store, "checked.txt", StrLen(large) + 1) &&
@@ -520,7 +590,7 @@ static UInt16 exercise(void)
     CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
     /* Applying a different peer version still verifies the existing bytes. */
     MemSet(version, sizeof(version), 16);
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, false) ==
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, false, StrLen(large)) ==
           storageChecking, 72);
     UInt8 checkBuffer[sizeof(data)];
     CHECK(storage_file_prepare_step(store, checkBuffer, sizeof(checkBuffer)) ==

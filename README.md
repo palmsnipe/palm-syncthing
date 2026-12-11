@@ -238,14 +238,18 @@ folders, a remote rename downloads the new path and leaves the old path on the c
 The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
 
-When a peer updates a file at the same path, the Palm first checks the whole
-SD copy against its last synced digest. A local edit stops replacement. For
-each block in the new version, the Palm checks the bytes at the same offset
-on the card against the peer's SHA-256 hash. It downloads only missing or
-different blocks. Insertions that shift data and renames can still require a
-full download. Keep enough free space for a complete temporary copy. The Palm
-stages blocks in that file as it checks them and overwrites any mismatches
-with verified data from the peer before installing the new version.
+When the peer updates a file at the same path, the Palm checks the original
+SD file against its last synced digest. As it reads, it can also check blocks
+at the same offsets against the peer's SHA-256 hashes and stage them in a
+temporary file. At the first difference it rewinds the temporary file to
+that block and finishes checking the original, including any tail the peer
+removed. A local edit stops replacement before the Palm requests any blocks
+for that file or archives the original.
+
+The Palm downloads only missing or different blocks. Insertions that shift
+data and renames can still require a full download. Keep enough free space
+for a complete temporary copy. If the card fills during staging, the Palm
+can report a space error before it detects a conflict.
 
 To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
 **Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
@@ -363,7 +367,9 @@ Use `--versioning --versioning-mode` with
 `simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
 `--delta-test` counts requests from the Palm in the desktop log and checks the SD file
 and Trash Can archive after edits, growth, truncation, full replacement,
-emptying, refilling, and a conflicting local edit.
+emptying, and refilling. It also checks that a local edit after a mismatched
+block or in a truncated tail preserves the file and archive, leaves no
+temporary files or journal, and lets a sibling file sync.
 `--device-name` checks that the Palm sends its saved name after relaunch.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
@@ -386,9 +392,10 @@ archiving and verifies that recovery can finish the deletion and restore the old
 It checks that a failed SD read leaves the index available for retry, that
 failed restores clean up their temporary files, and that a remote deletion
 cannot remove a file through a differently capitalized parent directory.
-For delta downloads it tests cancellation, a short read from the original,
-a failed rewind of the temporary file, and recovery after an interrupted
-replacement containing both copied and downloaded bytes.
+For delta downloads it tests cancellation, short reads during staging and
+tail verification, a short write, a failed rewind, and interrupted publication.
+It also checks recovery when the shorter replacement is fully staged but
+the discarded tail of the original has yet to be verified.
 
 ## Sync benchmark
 
@@ -432,7 +439,8 @@ empty share before saving the fixture. Use `--send-receive` with one of these
   of hashing the first and second 128 KiB blocks during local scans.
 - `--workload large-files` uses eight 1 MiB files.
 - `--workload delta` uses one 8 MiB file and adds a third sync after changing
-  one 128 KiB block in the middle. It requires exactly one downloaded block
+  one 128 KiB block in the middle. Use `--delta-block` to choose a block
+  from 0 through 63 (default 32). It requires exactly one downloaded block
   on that pass. Add `--delta-baseline` when testing an older build that
   downloads all 64 blocks. Use `--send-limit-kib 256` to limit the desktop
   peer to 256 KiB/s, including on loopback.
@@ -454,6 +462,9 @@ In schema 10, `deferred_bytes` counts bytes left for the exclusive file
 check instead of the local scan. `scan_block_bytes` counts data hashed
 separately for upload blocks. `check_bytes` and `reuse_bytes` count bytes
 read for the original-file check and for staging candidate blocks, respectively.
+Schema 11 adds `combined_bytes` for reads serving both purposes. To count
+file data read by the scan, check, and reuse steps, use
+`scan_bytes + check_bytes + reuse_bytes - combined_bytes`.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -481,6 +492,8 @@ The [Palm TX delta download benchmark](docs/benchmarks/tx-delta-downloads)
 compares file data transferred and elapsed time after a one-block edit.
 The [follow-up scan benchmark](docs/benchmarks/tx-delta-scans) measures
 the effect of skipping redundant SD reads and upload hashes.
+The [combined verification benchmark](docs/benchmarks/tx-combined-verification)
+compares edits to the first, middle, and last blocks.
 
 ## License
 

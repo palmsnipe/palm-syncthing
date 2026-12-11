@@ -529,6 +529,8 @@ static void BlockComplete(FolderTransfer *transfer)
     transfer->readyToPublish = transfer->blockNumber == transfer->entry.blocks;
 }
 
+static Boolean FilePrepared(SyncJob *job, StorageResult result);
+
 static Boolean NextBlock(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
@@ -562,6 +564,10 @@ static Boolean NextBlock(SyncJob *job)
             job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx));
         transfer->copying = result == storageChecking;
         if (transfer->copying) return true;
+        if (result == storageConflict) {
+            transfer->downloading = false;
+            return FilePrepared(job, result);
+        }
         if (result == storageOk) {
             transfer->blockReceived = block->size;
             BlockComplete(transfer);
@@ -1025,8 +1031,9 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
         transfer->downloading = true;
         transfer->blockNumber = 0;
         if (transfer->storage.previous) {
+            EnsureRecordBuffer(job);
             SD_CALL(job, sha256_init)(&transfer->blockList);
-            /* The conflict check just consumed this slice's SD read. */
+            /* Start the first candidate read on the next event-loop slice. */
             transfer->block.offset = 0;
             transfer->blockReceived = 0;
             return true;
@@ -1155,7 +1162,8 @@ static Boolean NextFile(SyncJob *job)
         StorageResult result = scanned &&
             SD_CALL(job, storage_scanned_unchanged)(&transfer->storage, file->name, (UInt32)file->size) ?
             storageUnchanged : SD_CALL(job, storage_file_begin)(&transfer->storage, file->name,
-                (UInt32)file->size, transfer->entry.version, alreadyDeleted);
+                (UInt32)file->size, transfer->entry.version, alreadyDeleted,
+                transfer->entry.blocks == 1 ? (UInt32)file->size : file->block_size);
 #ifdef PALMSYNCTHING_BENCHMARK
         transfer->fileBeginTicks += TimGetTicks() - started;
 #endif
@@ -2316,8 +2324,8 @@ static void SaveBenchmark(const SyncJob *job)
         transfer->scanBytes, transfer->local.scannedFiles, transfer->localOpenTicks,
         transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
         transfer->fileBeginTicks, transfer->uploads, transfer->scanIndexTicks);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
-        transfer->storage.checkBytes, transfer->storage.reuseBytes);
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
+        transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;

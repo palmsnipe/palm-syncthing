@@ -54,7 +54,7 @@ typedef struct {
     UInt32 size;
     UInt32 written;
     UInt32 previousSize, previousOffset;
-    UInt32 remainingToCheck;
+    enum { checkDone, checkOriginal, checkPrefix, checkTail } originalCheck;
     Boolean replacing;
     Boolean stageStarted;
     Boolean ownsTemporary;
@@ -65,7 +65,7 @@ typedef struct {
     PalmSha256 nativeHash;
     struct StorageScanCache *scanCache;
 #ifdef PALMSYNCTHING_BENCHMARK
-    UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes;
+    UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
     UInt32 writeTicks, writeHashTicks;
 #endif
 } PalmStorage;
@@ -116,13 +116,17 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
 Boolean storage_scanned_unchanged(PalmStorage *store, const Char *path, UInt32 size);
 /* The remote version represents the ordered block hashes. The caller checks
  * block integrity before calling storage_file_finish. After a recorded
- * deletion, expectAbsent protects newly recreated local files. */
+ * deletion, expectAbsent protects newly recreated local files. Pass the
+ * first block length to allow verification during reuse, or zero to
+ * complete the entire check through storage_file_prepare_step first. */
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent);
+                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent,
+                                 UInt32 firstBlockSize);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
-/* Stage one slice from the verified, exclusively open original. Continue on
- * storageChecking. On storageMissing, fetch this block at the same offset. */
+/* Read at most one slice from the exclusively open original. Repeat with
+ * the same block and scratch on storageChecking. Only storageMissing
+ * authorizes a peer request. A late local edit returns storageConflict. */
 StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy,
                                       UInt32 offset, UInt32 size, const UInt8 expected[32],
                                       UInt8 *buffer, UInt16 capacity);

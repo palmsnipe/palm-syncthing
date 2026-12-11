@@ -1315,7 +1315,8 @@ static StorageResult prepare_temporary(PalmStorage *store)
 }
 
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent)
+                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent,
+                                 UInt32 firstBlockSize)
 {
     Char final[FULL_PATH_SIZE];
     CatalogBaseline record;
@@ -1343,57 +1344,76 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     MemSet(store->previousDigest, sizeof(store->previousDigest), 0);
     store->size = size;
     store->replacing = exists;
+    store->originalCheck = checkDone;
     if (!exists) return prepare_temporary(store);
 
     error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
-    if (error == errNone) error = VFSFileSize(store->previous, &store->remainingToCheck);
+    if (error == errNone) error = VFSFileSize(store->previous, &store->previousSize);
     if (error != errNone) {
         storage_file_abort(store);
         return from_vfs(error);
     }
     MemMove(store->previousDigest, record.digest, sizeof(store->previousDigest));
     MemMove(store->previousVersion, record.version, sizeof(store->previousVersion));
-    store->previousSize = store->remainingToCheck;
+    store->previousOffset = 0;
+    /* Only stage early when the first block might be reusable. A whole
+     * single-block replacement already has its old hash in the catalog. */
+    if (firstBlockSize && firstBlockSize <= size && firstBlockSize <= store->previousSize &&
+        (firstBlockSize < size || size < store->previousSize) &&
+        !digest_equal(store->version, store->previousVersion)) {
+        store->originalCheck = checkPrefix;
+        return prepare_temporary(store);
+    }
+    store->originalCheck = checkOriginal;
     sha256_init(&store->digest);
     return storageChecking;
 }
 
-StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity)
+static Err read_original(PalmStorage *store, UInt8 *buffer, UInt16 count)
 {
-    UInt8 current[STORAGE_DIGEST_SIZE];
-    UInt32 count;
-    Err error;
-
-    if (!store->volume) return storageNoCard;
-    if (!store->previous || !store->path[0] || store->stageStarted || !capacity) return storageIo;
-    if (store->remainingToCheck) {
-        count = store->remainingToCheck > capacity ? capacity : store->remainingToCheck;
 #ifdef PALMSYNCTHING_BENCHMARK
-        UInt32 started = TimGetTicks();
+    UInt32 started = TimGetTicks();
 #endif
-        error = read_exact(store->previous, buffer, count);
+    Err error = read_exact(store->previous, buffer, count);
+    if (error != errNone) return error;
+    store->previousOffset += count;
 #ifdef PALMSYNCTHING_BENCHMARK
-        UInt32 readDone = TimGetTicks();
-        store->readTicks += readDone - started;
+    if (store->originalCheck != checkDone) {
+        store->readTicks += TimGetTicks() - started;
         ++store->readCalls;
         store->checkBytes += count;
+        if (store->originalCheck == checkPrefix) store->combinedBytes += count;
+    }
 #endif
+    return errNone;
+}
+
+static StorageResult verify_original_step(PalmStorage *store, Sha256 *original,
+                                          UInt8 *buffer, UInt16 capacity)
+{
+    UInt8 current[STORAGE_DIGEST_SIZE];
+    UInt32 remaining = store->previousSize - store->previousOffset;
+    if (remaining) {
+        UInt16 count = remaining > capacity ? capacity : (UInt16)remaining;
+        Err error = read_original(store, buffer, count);
         if (error != errNone) {
             storage_file_abort(store);
             return from_vfs(error);
         }
-        palm_sha256_update(&store->nativeHash, &store->digest, buffer, count);
+#ifdef PALMSYNCTHING_BENCHMARK
+        UInt32 readDone = TimGetTicks();
+#endif
+        palm_sha256_update(&store->nativeHash, original, buffer, count);
 #ifdef PALMSYNCTHING_BENCHMARK
         store->hashTicks += TimGetTicks() - readDone;
 #endif
-        store->remainingToCheck -= count;
-        if (store->remainingToCheck) return storageChecking;
+        if (count < remaining) return storageChecking;
     }
 
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 finalStarted = TimGetTicks();
 #endif
-    sha256_final(&store->digest, current);
+    sha256_final(original, current);
 #ifdef PALMSYNCTHING_BENCHMARK
     store->hashTicks += TimGetTicks() - finalStarted;
 #endif
@@ -1401,15 +1421,24 @@ StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt1
         storage_file_abort(store);
         return storageConflict;
     }
+    store->originalCheck = checkDone;
+    return storageOk;
+}
+
+StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity)
+{
+    if (!store->volume) return storageNoCard;
+    if (!store->previous || store->originalCheck != checkOriginal || !capacity) return storageIo;
+    StorageResult result = verify_original_step(store, &store->digest, buffer, capacity);
+    if (result != storageOk) return result;
     if (digest_equal(store->version, store->previousVersion)) {
         storage_file_abort(store);
         return storageUnchanged;
     }
-    store->previousOffset = store->previousSize;
     return prepare_temporary(store);
 }
 
-StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
+static StorageResult stage_slice(PalmStorage *store, const void *data, UInt32 length,
                                  Sha256 *blockHash)
 {
     Err error;
@@ -1437,10 +1466,26 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
     return from_vfs(error);
 }
 
+StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
+                                 Sha256 *blockHash)
+{
+    if (store->originalCheck != checkDone) return storageIo;
+    return stage_slice(store, data, length, blockHash);
+}
+
 void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_DIGEST_SIZE])
 {
     Sha256 snapshot = store->digest;
     sha256_final(&snapshot, digest);
+}
+
+/* Through the first miss, every staged byte came from the original. Save
+ * that running SHA in the now-idle block context before rewinding output
+ * or finishing a shorter target. The next slice checks the original tail. */
+static void end_prefix(PalmStorage *store, StorageBlockCopy *copy)
+{
+    copy->hash = store->digest;
+    store->originalCheck = checkTail;
 }
 
 StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy,
@@ -1449,18 +1494,27 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
 {
     if (!store->volume) return storageNoCard;
     if (!store->file || !capacity || !size || offset > store->written ||
-        offset > store->size || size > store->size - offset ||
-        store->written - offset >= size) return storageIo;
+        offset > store->size || size > store->size - offset) return storageIo;
+    if (store->originalCheck == checkTail) {
+        StorageResult result = verify_original_step(store, &copy->hash, buffer, capacity);
+        if (result != storageOk) return result;
+        return store->written == offset ? storageMissing : storageOk;
+    }
+    if (store->written - offset >= size) return storageIo;
+    Boolean prefix = store->originalCheck == checkPrefix;
     if (store->written == offset) {
-        if (!store->previous || offset >= store->previousSize ||
-            size > store->previousSize - offset) return storageMissing;
-        /* The conflict check already hashed the entire old file. Avoid a
-         * speculative SD write for an ordinary single-block replacement. */
-        if (!offset && size == store->previousSize &&
-            !digest_equal(expected, store->previousDigest)) return storageMissing;
+        if (!store->previous) return storageMissing;
+        if (offset >= store->previousSize || size > store->previousSize - offset ||
+            (!offset && size == store->previousSize &&
+             !digest_equal(expected, store->previousDigest))) {
+            if (!prefix) return storageMissing;
+            end_prefix(store, copy);
+            return storageChecking;
+        }
         /* A mismatch rewinds only the output. Keep reading the old file
          * sequentially across block boundaries, including after a miss. */
         if (store->previousOffset != offset) {
+            if (prefix) return storageIo;
             Err error = VFSFileSeek(store->previous, vfsOriginBeginning, (Int32)offset);
             if (error != errNone) return from_vfs(error);
             store->previousOffset = offset;
@@ -1471,28 +1525,34 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
 
     UInt32 remaining = size - (store->written - offset);
     UInt16 count = remaining < capacity ? (UInt16)remaining : capacity;
-    Err error = read_exact(store->previous, buffer, count);
+    Err error = read_original(store, buffer, count);
     if (error != errNone) return from_vfs(error);
-    store->previousOffset += count;
 #ifdef PALMSYNCTHING_BENCHMARK
     store->reuseBytes += count;
 #endif
-    StorageResult result = storage_file_write(store, buffer, count, offset ? &copy->hash : NULL);
+    StorageResult result = stage_slice(store, buffer, count, offset ? &copy->hash : NULL);
     if (result != storageOk) return result;
     if (count < remaining) return storageChecking;
 
     UInt8 digest[STORAGE_DIGEST_SIZE];
     if (offset) sha256_final(&copy->hash, digest);
     else storage_file_prefix_digest(store, digest);
-    if (digest_equal(digest, expected)) return storageOk;
+    if (digest_equal(digest, expected)) {
+        if (prefix && (store->written == store->size || store->written == store->previousSize)) {
+            end_prefix(store, copy);
+            return storageChecking;
+        }
+        return storageOk;
+    }
 
     /* Only the journaled temporary file was touched. The peer must overwrite
      * this entire range before the file can be published. */
     error = VFSFileSeek(store->file, vfsOriginBeginning, (Int32)offset);
     if (error != errNone) return from_vfs(error);
+    if (prefix) end_prefix(store, copy);
     store->digest = copy->prefix;
     store->written = offset;
-    return storageMissing;
+    return prefix ? storageChecking : storageMissing;
 }
 
 StorageResult storage_file_finish(PalmStorage *store)
@@ -1502,7 +1562,8 @@ StorageResult storage_file_finish(PalmStorage *store)
     Err error;
 
     if (!store->volume) return storageNoCard;
-    if (!store->file || store->written != store->size) return storageIo;
+    if (!store->file || store->originalCheck != checkDone || store->written != store->size)
+        return storageIo;
     error = VFSFileClose(store->file);
     store->file = vfsInvalidFileRef;
     if (error != errNone) return from_vfs(error);
@@ -1548,6 +1609,7 @@ StorageResult storage_file_finish(PalmStorage *store)
 void storage_file_abort(PalmStorage *store)
 {
     Char final[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];
+    store->originalCheck = checkDone;
     if (store->previous) {
         (void)VFSFileClose(store->previous);
         store->previous = vfsInvalidFileRef;

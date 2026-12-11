@@ -42,6 +42,7 @@ SCAN_FIELDS = ("scan_ticks", "scan_read_ticks", "scan_hash_ticks", "scan_stage_t
                "file_begin_ticks", "uploads")
 SCHEMAS = {7: FIELDS, 8: FIELDS + SCAN_FIELDS, 9: FIELDS + SCAN_FIELDS + ("scan_index_ticks",)}
 SCHEMAS[10] = SCHEMAS[9] + ("deferred_bytes", "scan_block_bytes", "check_bytes", "reuse_bytes")
+SCHEMAS[11] = SCHEMAS[10] + ("combined_bytes",)
 
 
 def digest(path):
@@ -140,10 +141,10 @@ def make_share(share, workload="standard"):
     return sizes
 
 
-def change_middle_block(share):
+def change_block(share, block):
     path = share / DELTA_FILE
     with path.open("r+b") as stream:
-        stream.seek((DELTA_BLOCKS // 2) * DELTA_BLOCK)
+        stream.seek(block * DELTA_BLOCK)
         stream.write(random.Random(1).randbytes(DELTA_BLOCK))
     os.utime(path, (DELTA_MTIME + 60, DELTA_MTIME + 60))
 
@@ -278,6 +279,10 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
         copied = total_bytes if phase == "changed" else 0
         if (row["check_bytes"], row["reuse_bytes"], row["scan_block_bytes"]) != (checked, copied, 0):
             raise ValueError(f"unexpected SD verification or block hashing for {phase}: {row}")
+        if "combined_bytes" in row:
+            combined = (args.delta_block + 1) * DELTA_BLOCK if phase == "changed" else 0
+            if row["combined_bytes"] != combined:
+                raise ValueError(f"unexpected number of shared verification and reuse bytes: {row}")
     return {"case": phase, **row, "host_seconds": round(wall, 3)}
 
 
@@ -306,7 +311,7 @@ def run(args):
                          "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"],
                                                                cwd=ROOT))})
         if delta:
-            metadata.update(delta_baseline=args.delta_baseline, changed_block=DELTA_BLOCKS // 2,
+            metadata.update(delta_baseline=args.delta_baseline, changed_block=args.delta_block,
                             block_bytes=DELTA_BLOCK)
         (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
         for key in ("prc", "library"):
@@ -347,7 +352,7 @@ def run(args):
                                 # Retain the index within a trial. A new initial scan of the
                                 # edited share completes before we start measuring the Palm.
                                 stop(server)
-                                change_middle_block(share)
+                                change_block(share, args.delta_block)
                                 server = start_server(args, home, server_log)
                             row = measure(args, emulator, phase, work, share, sizes, server_log)
                             if not rows:
@@ -395,6 +400,8 @@ def main():
                         choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta"))
     parser.add_argument("--delta-baseline", action="store_true",
                         help="expect the pre-optimization PRC to download all 64 blocks on the changed pass")
+    parser.add_argument("--delta-block", type=int,
+                        help="zero-based block to replace for --workload delta (default 32)")
     parser.add_argument("--send-receive", action="store_true",
                         help="require a fixture already set to Send & Receive on the Palm")
     parser.add_argument("--runs", type=int, default=3)
@@ -402,6 +409,10 @@ def main():
     args = parser.parse_args()
     if args.delta_baseline and args.workload != "delta":
         parser.error("--delta-baseline requires --workload delta")
+    if args.delta_block is None:
+        args.delta_block = DELTA_BLOCKS // 2
+    elif args.workload != "delta" or not 0 <= args.delta_block < DELTA_BLOCKS:
+        parser.error("--delta-block requires --workload delta and a block from 0 through 63")
     if args.send_limit_kib < 0:
         parser.error("--send-limit-kib must be nonnegative")
     if min(args.mips, args.runs, args.timeout, args.port) < 1 or args.port > 65535:
