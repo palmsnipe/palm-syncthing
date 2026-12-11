@@ -362,6 +362,7 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     time.sleep(0.8)
     renamed = next(path for path in shares[folder].iterdir() if path.name.lower() == "renamed.bin")
     renamed.rename(shares[folder] / "desktop-renamed.bin")
+    (shares[folder] / "fragmented.bin").unlink()
     scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
                    method="POST", data=b"", headers={"X-API-Key": api_key})
     with urlopen(scan, timeout=10):
@@ -378,10 +379,18 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         versions = work / "mount" / destination / ".stversions"
         if not any(path.is_file() and path.read_bytes() == payload for path in versions.glob("*/*")):
             raise RuntimeError("The Palm did not archive the desktop-deleted version")
+        if (versions.parent / "fragmented.bin").exists():
+            raise RuntimeError("The Palm did not apply the desktop deletion")
     del files["renamed.bin"]
     files["desktop-renamed.bin"] = payload
     screenshot(emulator, args.output, "desktop-rename")
-    # Make two independent edits from the same installed version.
+    # Recreate two deleted paths on the Palm. The old catalog digest still
+    # matches renamed.bin, while from-palm.bin now has different contents.
+    recreated = {"renamed.bin": payload, "from-palm.bin": b"new Palm copy\n"}
+    # Recreate a third path independently on both sides. The Palm copy
+    # matches the pre-deletion digest and must survive the desktop edit.
+    desktop_copy = b"recreated on desktop\n"
+    (shares[folder] / "fragmented.bin").write_bytes(desktop_copy)
     (shares[folder] / "same.txt").write_bytes(b"conflicting desktop edit\n")
     with urlopen(Request(scan.full_url, method="POST", data=b"",
                          headers={"X-API-Key": api_key}), timeout=10):
@@ -392,6 +401,9 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         local_file = work / "mount" / destination / "same.txt"
         local_file.write_bytes(b"conflicting Palm edit\n")
         local_file.with_name("._same.txt").unlink(missing_ok=True)
+        for name, data in {**recreated, "fragmented.bin": fragmented}.items():
+            (local_file.parent / name).write_bytes(data)
+            (local_file.parent / ("._" + name)).unlink(missing_ok=True)
     launch_app(emulator, "Launcher")
     emulator.send("unmount", "no sd card mounted", timeout=1)
     emulator.send(f"mount {cli_path(conflicted)}", "sd card already mounted", timeout=2)
@@ -404,6 +416,13 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     wait_for_sync(server_log, offset, args.timeout)
     if (shares[folder] / "same.txt").read_bytes() != b"conflicting desktop edit\n":
         raise RuntimeError("A concurrent edit overwrote the desktop file")
+    if (shares[folder] / "fragmented.bin").read_bytes() != desktop_copy:
+        raise RuntimeError("A concurrent recreation overwrote the desktop file")
+    for name, data in recreated.items():
+        target = shares[folder] / name
+        if not target.is_file() or target.read_bytes() != data:
+            raise RuntimeError(f"The Palm did not republish recreated file {name}")
+    files.update(recreated)
     files["same.txt"] = b"conflicting Palm edit\n"
     screenshot(emulator, args.output, "send-receive-conflict")
 
@@ -549,10 +568,12 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         tap(emulator, 25, 149)  # Done
         return
     if args.controls_test:
+        # Leave only preference index 1 on the live connection. Its live
+        # slot is 0, so a manual rescan must translate the index correctly.
         tap(emulator, 80, 24)  # Folders
-        tap(emulator, 38, 72)  # Second shared folder
+        tap(emulator, 38, 58)  # First shared folder
         tap(emulator, 62, 43)  # Edit
-        tap(emulator, 18, 132)  # Auto sync off for the second folder
+        tap(emulator, 18, 132)  # Auto sync off for the first folder
         screenshot(emulator, output, "manual-only-folder")
         tap(emulator, 24, 149)  # Save
         for folder in expected:
@@ -565,7 +586,7 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         def started_sync():
             device = connection()
             return device and device["connected"] and device["address"] != initial["address"] and (
-                folder_completion("test-a").get("remoteState") == "valid")
+                folder_completion("test-b").get("remoteState") == "valid")
 
         def complete(folder):
             state = folder_completion(folder)
@@ -576,20 +597,26 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         screenshot(emulator, output, "auto-sync-paused")
         time.sleep(3)
         tap(emulator, 109, 149)  # Resume Auto
-        until(lambda: complete("test-a"), timeout, "Automatic sync did not resume")
+        until(lambda: complete("test-b"), timeout, "Automatic sync did not resume")
         partial = work / "manual-only.img"
         emulator.require(f"save-sd {cli_path(partial)}", "wrote SD image to")
         with mount_card(partial, work / "mount", readonly=True):
-            if (work / "mount" / expected["test-b"][0] / "pending.bin").exists():
+            if (work / "mount" / expected["test-a"][0] / "pending.bin").exists():
                 raise RuntimeError("Automatic sync downloaded into the manual-only folder")
         time.sleep(2)  # Let the active automatic pass finish and show its buttons.
+        resumed = check_state(True, "connected after resuming automatic sync")
         tap(emulator, 80, 24)  # Folders
-        tap(emulator, 36, 72)  # Second folder
+        tap(emulator, 36, 72)  # Second folder, the only live slot
+        tap(emulator, 36, 149)  # Sync Folder
+        time.sleep(3)
+        same_session(connection(), resumed, "manual rescan of second folder")
+        tap(emulator, 80, 24)  # Folders
+        tap(emulator, 36, 58)  # First folder, manual only
         tap(emulator, 36, 149)  # Sync Folder
         def installed():
             emulator.require(f"save-sd {cli_path(partial)}", "wrote SD image to")
             with mount_card(partial, work / "mount", readonly=True):
-                target = work / "mount" / expected["test-b"][0] / "pending.bin"
+                target = work / "mount" / expected["test-a"][0] / "pending.bin"
                 if not target.is_file():
                     return False
                 verify_files(work / "mount", expected)
@@ -1082,7 +1109,7 @@ def main():
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
     reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
     if args.send_receive:
-        print("PASS: Preview, uploads, synchronized renames, and conflict preservation.")
+        print("PASS: Preview, uploads, synchronized renames, file recreation, and conflict preservation.")
     elif args.versioning:
         print(f"PASS: {args.versioning_mode} retention and Restore as Copy.")
     elif args.serve_test:

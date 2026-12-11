@@ -139,13 +139,19 @@ typedef int (*BepSink)(void *context, BepEvent event, const void *data,
  * allocated at most once per parser and released by the caller. */
 typedef uint8_t *(*BepAllocHistory)(void *context, uint16_t slot);
 
-/* Allocate with application state. Fields below are private to the codec. */
 typedef struct {
     uint32_t remaining;
     uint8_t kind;
 } BepScope;
 
+/* Allocate with application state. */
 typedef struct {
+    /* A Request callback can set pause to yield after its complete frame.
+     * Feed the borrowed pending bytes again before reusing the input buffer. */
+    const uint8_t *pending;
+    uint16_t pending_length;
+    uint8_t pause;
+    /* Remaining fields are private to the codec. */
     BepSink sink;
     void *context;
     BepStatus status;

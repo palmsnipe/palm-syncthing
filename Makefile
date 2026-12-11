@@ -215,9 +215,9 @@ $(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
-		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o manifest.o)"
+		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
 
-$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h src/manifest.h | $(BUILD_DIR)
+$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

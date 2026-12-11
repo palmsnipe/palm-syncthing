@@ -57,7 +57,10 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry);
 void manifest_rewind(Manifest *manifest);
 Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block);
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId);
-Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry);
+/* A peer can send a newer index entry before requesting its last verified
+ * copy. Select the latest entry actually offered in this session. */
+Boolean manifest_find_advertised(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                                 uint64_t indexId);
 Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
                               Boolean *found);
 

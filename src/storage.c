@@ -546,7 +546,7 @@ static StorageResult check_directories(PalmStorage *store, Char *path, Boolean i
             if (exists && !(attributes & vfsFileAttrDirectory)) status = storageConflict;
             if (!exists) {
                 if (create) error = VFSDirCreate(store->volume, path);
-                else status = storageRecoveryNeeded;
+                else status = storageMissing;
             }
         }
         if (!last) *part = '/';
@@ -630,14 +630,19 @@ static CachedCatalogRecord *catalog_cached(StorageScanCache *cache, UInt16 head,
 
 static UInt16 catalog_cache_record(StorageScanCache *cache, UInt16 head, const CatalogRecord *record)
 {
-    UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(record->path) + 2) & ~1U;
-    if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) return 0;
-    CachedCatalogRecord *item = (void *)(cache->records + cache->used);
-    item->older = head;
+    /* Buckets are append logs. Keep only the newest baseline for each path,
+     * both when warming the cache and when appending during a scan. */
+    CachedCatalogRecord *item = catalog_cached(cache, head, record->path);
+    if (!item) {
+        UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(record->path) + 2) & ~1U;
+        if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) return 0;
+        item = (void *)(cache->records + cache->used);
+        item->older = head;
+        StrCopy(item->path, record->path);
+        head = cache->used + 2;
+        cache->used += bytes;
+    }
     MemMove(&item->baseline, &record->baseline, sizeof(item->baseline));
-    StrCopy(item->path, record->path);
-    head = cache->used + 2;
-    cache->used += bytes;
     return head;
 }
 
@@ -749,12 +754,8 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     }
     if (error == errNone) error = write_exact(file, &row, recordSize);
     error = finish_handle(file, error);
-    if (head && error == errNone) {
-        CachedCatalogRecord *item = catalog_cached(cache, head, record->path);
-        if (item) MemMove(&item->baseline, &record->baseline, sizeof(item->baseline));
-        else head = catalog_cache_record(cache, head, record);
-        cache->heads[number] = head;
-    }
+    if (head && error == errNone)
+        cache->heads[number] = catalog_cache_record(cache, head, record);
     return error;
 }
 
@@ -1066,7 +1067,7 @@ static UInt32 archive_stamp(const Char *name)
     UInt32 value = 0;
     for (UInt16 i = 0; i < 10; ++i) {
         if (name[i] < '0' || name[i] > '9' || value > UINT32_MAX / 10 ||
-            (value == UINT32_MAX / 10 && name[i] > '0' + UINT32_MAX % 10))
+            (value == UINT32_MAX / 10 && name[i] > (Char)('0' + UINT32_MAX % 10)))
             return 0;
         value = value * 10 + (name[i] - '0');
     }
@@ -1227,11 +1228,12 @@ StorageResult storage_version_restore(PalmStorage *store, const Char *relative,
     Err error = VFSFileOpen(store->volume, archive, vfsModeRead | vfsModeExclusive, &source);
     if (error != errNone) return from_vfs(error);
     sibling_path(temporary, destination, "PSYNC.CPY");
-    error = finish_handle(source, copy_verified(store, source, temporary, NULL));
-    if (error == errNone) {
-        error = VFSFileRename(store->volume, temporary, base_name(destination));
-        if (error != errNone) (void)remove_owned(store->volume, temporary);
-    }
+    Err copied = copy_verified(store, source, temporary, NULL);
+    error = VFSFileClose(source);
+    if (copied != errNone) return from_vfs(copied);
+    /* We own the copy now, even if closing the archive fails. */
+    if (error == errNone) error = VFSFileRename(store->volume, temporary, base_name(destination));
+    if (error != errNone) (void)remove_owned(store->volume, temporary);
     return from_vfs(error);
 }
 
@@ -1239,11 +1241,16 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
 {
     UInt8 version[32], digest[32];
     Boolean tracked;
+    if (!store->volume) return storageNoCard;
     if (!storage_path_valid(path)) return storageUnsafePath;
-    StorageResult status = storage_local_baseline(store, path, version, digest, &tracked);
-    if (status != storageOk) return status;
     Char final[FULL_PATH_SIZE];
     full_path(store, final, path);
+    /* FAT can resolve a renamed parent even when the leaf still matches. */
+    StorageResult status = check_directories(store, final, false, false);
+    if (status == storageMissing) return storageOk;
+    if (status != storageOk) return status;
+    status = storage_local_baseline(store, path, version, digest, &tracked);
+    if (status != storageOk) return status;
     PathDigest current;
     status = read_path_digest(store, final, &current);
     if (status != storageOk || !current.exists) return status;
@@ -1308,7 +1315,7 @@ static StorageResult prepare_temporary(PalmStorage *store)
 }
 
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE])
+                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent)
 {
     Char final[FULL_PATH_SIZE];
     CatalogBaseline record;
@@ -1325,6 +1332,7 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     if (status != storageOk) return status;
     status = exact_existing(store->volume, final, &attributes, &exists);
     if (status != storageOk) return status;
+    if (exists && expectAbsent) return storageConflict;
     error = catalog_read(store, path, &record, &found);
     if (error != errNone) return error == vfsErrBadData ? storageRecoveryNeeded : from_vfs(error);
     if ((exists && !found) || (exists && (attributes & vfsFileAttrDirectory))) return storageConflict;

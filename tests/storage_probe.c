@@ -3,18 +3,55 @@
 #include <VFSMgr.h>
 #include "../src/manifest.h"
 
-/* Inject a failure at the VFS boundary that would otherwise need a device
- * reset during the tiny interval between two rename traps. */
+/* Inject failures at the VFS boundary without interrupting the device. */
 static Err probe_rename(UInt16 volume, const Char *path, const Char *name);
 static Err probe_delete(UInt16 volume, const Char *path);
+static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count);
+static Err probe_close(FileRef file);
 #define PROBE_DESTINATION "PalmSyncthing"
 #define PROBE_CREATOR 'PsPb'
 #define PROBE_FAIL 1
+#define PROBE_CLOSE_FILE 2
+#define FAIL_CHECKPOINT_READ 4
+#define FAIL_ENTRY_READ 5
+#define FAIL_ARCHIVE_CLOSE 6
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
+#define VFSFileRead probe_read
+#define VFSFileClose probe_close
 #include "../src/storage.c"
+#include "../src/manifest.c"
 #undef VFSFileRename
 #undef VFSFileDelete
+#undef VFSFileRead
+#undef VFSFileClose
+
+static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
+{
+    UInt32 failure = 0;
+    (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure);
+    if (failure == FAIL_CHECKPOINT_READ || (failure == FAIL_ENTRY_READ && size == sizeof(ManifestEntry))) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrFileGeneric;
+    }
+    if (failure == FAIL_ARCHIVE_CLOSE) {
+        /* Restore reads only from the archive. Target that exact handle. */
+        FtrSet(PROBE_CREATOR, PROBE_CLOSE_FILE, file);
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+    }
+    return VFSFileRead(file, size, data, count);
+}
+
+static Err probe_close(FileRef file)
+{
+    Err error = VFSFileClose(file);
+    UInt32 target;
+    if (FtrGet(PROBE_CREATOR, PROBE_CLOSE_FILE, &target) == errNone && file == target) {
+        FtrUnregister(PROBE_CREATOR, PROBE_CLOSE_FILE);
+        return vfsErrFileGeneric;
+    }
+    return error;
+}
 
 static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
 {
@@ -44,7 +81,7 @@ static StorageResult begin(PalmStorage *store, const Char *path, const Char *dat
     UInt8 id[32], buffer[1024];
     StorageResult result;
     MemSet(id, sizeof(id), version);
-    result = storage_file_begin(store, path, StrLen(data), id);
+    result = storage_file_begin(store, path, StrLen(data), id, false);
     while (result == storageChecking)
         result = storage_file_prepare_step(store, buffer, sizeof(buffer));
     if (result == storageOk) result = storage_file_write(store, data, StrLen(data), NULL);
@@ -96,12 +133,39 @@ static UInt16 check_index_cache(PalmStorage *store)
     CHECK(manifest_end_file(&index, &item) &&
           manifest_checkpoint(&index, 1, item.sequence), 91);
     CHECK(!manifest_find_checked(&index, "notes", &entry, &found), 92);
+    for (UInt16 failure = FAIL_CHECKPOINT_READ; failure <= FAIL_ENTRY_READ; ++failure) {
+        CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, failure) == errNone, 140);
+        CHECK(!manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, NULL), 141);
+        CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, NULL) &&
+              entries == 2 && sequence == 2, 142);
+    }
     MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
     CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
           entries == 2 && index.replayable && !manifest_find_checked(&index, "notes", &entry, &found), 93);
 
     CHECK(manifest_next(&index, &entry) == manifestCollision, 94);
     UInt32 offset = index.next + offsetof(ManifestEntry, checksum);
+    /* A peer deletion can arrive before the peer asks to restore its copy.
+     * The ordinary lookup sees the deletion, while block requests may use
+     * only the entry we actually offered in the current session. */
+    CHECK(manifest_find_checked(&index, "NOTES", &entry, &found) && found &&
+          manifest_advertise(&index, 17), 151);
+    item.deleted = 1;
+    ++item.sequence;
+    manifest_begin_file(&index);
+    CHECK(manifest_end_file(&index, &item) &&
+          manifest_checkpoint(&index, 1, item.sequence), 152);
+    CHECK(manifest_find_checked(&index, "NOTES", &entry, &found) && found &&
+          entry.file.deleted && entry.file.sequence == 3, 153);
+    CHECK(!manifest_find_advertised(&index, "NOTES", &entry, 0) &&
+          !manifest_find_advertised(&index, "NOTES", &entry, 18) &&
+          manifest_find_advertised(&index, "NOTES", &entry, 17) &&
+          !entry.file.deleted && entry.file.sequence == 2, 154);
+    /* The superseded spelling must no longer block the other case. */
+    CHECK(manifest_find_checked(&index, "notes", &entry, &found) && found &&
+          entry.file.sequence == 1, 155);
+    manifest_rewind(&index);
+    CHECK(manifest_next(&index, &entry) == manifestFile && entry.file.sequence == 1, 156);
     UInt16 checksum;
     CHECK(VFSFileSeek(file, vfsOriginBeginning, offset) == errNone &&
           read_exact(file, &checksum, sizeof(checksum)) == errNone, 96);
@@ -229,6 +293,9 @@ static UInt16 exercise(void)
     CHECK(ensure_absent(cards[0], "/" PROBE_DESTINATION "/delete.txt") == errNone, 67);
     UInt32 stamp;
     CHECK(storage_version_find(store, "delete.txt", 0, &stamp) == storageOk && stamp, 68);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_ARCHIVE_CLOSE) == errNone, 143);
+    CHECK(storage_version_restore(store, "delete.txt", stamp, "restored.txt") == storageIo &&
+          ensure_absent(cards[0], "/" PROBE_DESTINATION "/PSYNC.CPY") == errNone, 144);
     CHECK(storage_version_restore(store, "delete.txt", stamp, "restored.txt") == storageOk, 69);
     CHECK(contents(cards[0], "/" PROBE_DESTINATION "/restored.txt", "archive me"), 70);
 
@@ -242,6 +309,15 @@ static UInt16 exercise(void)
     CHECK(begin(store, file, "old", 11) == storageUnchanged, 11);
     CHECK(begin(store, "mixed parent/Long File Name.txt", "change", 12) == storageConflict, 12);
     CHECK(contents(cards[0], full, "old"), 13);
+    /* Simulate a parent renamed on the card after tracking the old spelling. */
+    const Char *alias = "mixed parent/Long File Name.txt";
+    CatalogBaseline prior;
+    Boolean tracked;
+    CHECK(catalog_read(store, file, &prior, &tracked) == errNone && tracked &&
+          storage_track_local(store, alias, prior.version, prior.digest) == storageOk, 136);
+    CHECK(storage_delete_received(store, alias) == storageConflict &&
+          contents(cards[0], full, "old"), 137);
+    CHECK(storage_delete_received(store, "absent/old.txt") == storageOk, 138);
 
     CHECK(begin(store, file, "interrupted", 12) == storageOk, 14);
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, true) == errNone, 29);
@@ -300,7 +376,7 @@ static UInt16 exercise(void)
         }
     }
     MemSet(version, sizeof(version), 15);
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) == storageOk, 36);
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) == storageOk, 36);
     /* Start the block digest after an earlier 64-byte write. Its buffer
      * aligns with the file digest, but its chaining state differs. */
     CHECK(storage_file_write(store, large, 64, NULL) == storageOk, 43);
@@ -348,6 +424,9 @@ static UInt16 exercise(void)
 
     /* A same-length edit must still be detected before replacing the file. */
     CHECK(begin(store, "checked.txt", large, 15) == storageUnchanged, 38);
+    /* A tombstone supersedes the catalog, even for identical local bytes. */
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, true) ==
+          storageConflict && !store->previous && !store->stageStarted, 150);
     CHECK(storage_scanned_unchanged(store, "checked.txt", StrLen(large)) &&
           !storage_scanned_unchanged(store, "checked.txt", StrLen(large) + 1) &&
           !store->previous && !store->stageStarted, 71);
@@ -356,7 +435,7 @@ static UInt16 exercise(void)
     CHECK(begin(store, "checked.txt", large, 15) == storageConflict, 41);
     /* Applying a different peer version still verifies the existing bytes. */
     MemSet(version, sizeof(version), 16);
-    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version) ==
+    CHECK(storage_file_begin(store, "checked.txt", StrLen(large), version, false) ==
           storageChecking, 72);
     UInt8 checkBuffer[sizeof(data)];
     CHECK(storage_file_prepare_step(store, checkBuffer, sizeof(checkBuffer)) ==
@@ -405,6 +484,10 @@ static UInt16 exercise(void)
     storage_cache_catalog(store, true);
     CHECK(store->scanCache && catalog_read(store, cached, &installed, &found) == errNone &&
           found && installed.version[0] == 17, 104);
+    /* Reloading nine rows for two paths must use the same space as live updates. */
+    CHECK(store->scanCache->used == cachedBytes &&
+          catalog_read(store, neighbor, &installed, &found) == errNone &&
+          found && installed.version[0] == 16, 139);
     CHECK(VFSFileOpen(cards[0], bucket, vfsModeWrite, &fd) == errNone &&
           VFSFileSeek(fd, vfsOriginBeginning, end) == errNone, 105);
     CHECK(finish_handle(fd, write_exact(fd, &bad, sizeof(bad))) == errNone, 106);
@@ -445,6 +528,7 @@ static UInt16 exercise(void)
 
 done:
     FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+    FtrUnregister(PROBE_CREATOR, PROBE_CLOSE_FILE);
     storage_close(store);
     MemPtrFree(store);
     return error;

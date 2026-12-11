@@ -108,9 +108,10 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
  * Reopen the file to confirm that it is still a regular file of that size. */
 Boolean storage_scanned_unchanged(PalmStorage *store, const Char *path, UInt32 size);
 /* The remote version represents the ordered block hashes. The caller checks
- * block integrity before calling storage_file_finish. */
+ * block integrity before calling storage_file_finish. After a recorded
+ * deletion, expectAbsent protects newly recreated local files. */
 StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 size,
-                                 const UInt8 version[STORAGE_DIGEST_SIZE]);
+                                 const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
 /* Also update the optional caller-owned block hash after a successful write. */

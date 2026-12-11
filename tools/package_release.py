@@ -58,11 +58,15 @@ def main():
     tls_alternatives = " or ".join(
         f"[`{asset}`]({tls_downloads}/{asset})" for asset in tls["compatible_assets"]
     )
-    changes_path = ROOT / "docs" / "releases" / f"{version}.md"
-    changes = changes_path.read_text(encoding="utf-8").strip() if changes_path.is_file() else ""
-    if args.tag and not changes:
-        parser.error(f"release notes are required in {changes_path.relative_to(ROOT)}")
-    if changes:
+    # An untagged build can retain the previous version number after its
+    # PalmTLS pin changes. Keep historical upgrade advice with its release.
+    changes = ""
+    if args.tag:
+        changes_path = ROOT / "docs" / "releases" / f"{version}.md"
+        if changes_path.is_file():
+            changes = changes_path.read_text(encoding="utf-8").strip()
+        if not changes:
+            parser.error(f"release notes are required in {changes_path.relative_to(ROOT)}")
         changes += "\n\n"
     source_name = f"PalmSyncthing-{version}-source.tar.gz"
     if args.include_source:

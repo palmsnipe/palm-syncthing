@@ -14,7 +14,7 @@
 #define SCANNED_SLOTS 1024U
 /* Manifest offsets fit in a signed VFS seek and are word-aligned. */
 #define SCANNED_LOCAL_KEY 0x80000000UL
-#define SCANNED_SKIP_REPLAY 1UL
+#define SCANNED_SKIP 1UL
 
 _Static_assert(BEP_BLOCK_MIN % RX_RECORD_SIZE == 0 && BEP_BLOCK_MIN % RX_SIZE == 0,
     "SD read slices must not cross local index block boundaries");
@@ -128,7 +128,7 @@ struct SyncJob {
     UInt8 *recordRx;
     FileRef responseFile;
     UInt32 responseSize, lastServed;
-    UInt16 responseVolume, responseHeader, responseAt, responseEnd;
+    UInt16 responseVolume, responseAt, responseEnd;
     Boolean triedRecordRx;
     ManifestLink *manifestLinks;
     UInt32 lastOffer;
@@ -300,7 +300,6 @@ static UInt8 *TxSpace(SyncJob *job, UInt16 *available)
 {
     if (job->txAt) {
         job->txEnd -= job->txAt;
-        if (job->responseHeader) job->responseHeader -= job->txAt;
         MemMove(job->tx, job->tx + job->txAt, job->txEnd);
         job->txAt = 0;
     }
@@ -342,12 +341,14 @@ static Boolean Advertise(SyncJob *job)
     Manifest *source = transfer->local.sendingLocal ? &transfer->local.manifest :
         &transfer->manifest;
     UInt32 blockBytes = 0;
+    UInt8 encoded[BEP_INDEX_BLOCK_BYTES];
     for (UInt32 i = 0; i < entry->blocks; ++i) {
         BepBlock block;
-        UInt8 encoded[BEP_INDEX_BLOCK_BYTES];
         if (!manifest_block(source, i, &block))
             return FolderFail(job, "Could not read the SD index.", 0);
-        blockBytes += Protocol(job, encode_index_block)(encoded, sizeof(encoded), &block);
+        UInt16 size = Protocol(job, encode_index_block)(encoded, sizeof(encoded), &block);
+        if (!size) return FolderFail(job, "Could not advertise the file.", 0);
+        blockBytes += size;
     }
     RemoteFolder *remote = &job->remote[job->active];
     UInt16 capacity;
@@ -358,6 +359,13 @@ static Boolean Advertise(SyncJob *job)
     if (!manifest_advertise(source, job->indexId))
         return FolderFail(job, "Could not mark the verified SD file.", 0);
     transfer->advertisedBlocks = entry->blocks;
+    /* Keep the one-block case in a single TLS write. The size pass already
+     * read and encoded the entire block list for these files. */
+    if (entry->blocks == 1 && blockBytes <= capacity - frame) {
+        MemMove(out + frame, encoded, blockBytes);
+        frame += blockBytes;
+        transfer->advertisedBlocks = 0;
+    }
     ++remote->sequence;
     return Queue(job, frame);
 #endif
@@ -435,8 +443,8 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
                     local = NULL;
             }
             UInt32 previous = local ? local->current : 0;
-            if (local && manifest_find(local, request->name, &entry) &&
-                entry.advertised == job->indexId && !entry.file.deleted &&
+            if (local && manifest_find_advertised(local, request->name, &entry, job->indexId) &&
+                !entry.file.deleted &&
                 request->block_no < entry.blocks && manifest_block(local, request->block_no, &block) &&
                 block.offset == request->offset && block.size == request->size &&
                 MemCmp(block.hash, request->hash, sizeof(block.hash)) == 0) {
@@ -452,8 +460,8 @@ static Boolean ReadVerified(SyncJob *job, const BepIncomingRequest *request)
             }
         }
         UInt32 previous = ready ? manifest->current : 0;
-        Boolean valid = ready && manifest_find(manifest, request->name, &entry) &&
-            entry.advertised == job->indexId && entry.usable && !entry.file.deleted &&
+        Boolean valid = ready && manifest_find_advertised(manifest, request->name, &entry, job->indexId) &&
+            entry.usable && !entry.file.deleted &&
             entry.file.type == BEP_REGULAR && request->block_no < entry.blocks &&
             manifest_block(manifest, request->block_no, &block) &&
             block.offset == request->offset && block.size == request->size &&
@@ -743,13 +751,14 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
     case BEP_REQUEST:
     {
         const BepIncomingRequest *request = data;
+        /* A TLS read can contain several requests. Finish this response
+         * before reusing the file handle or decoding the next one. */
+        job->parser.pause = 1;
         out = TxSpace(job, &capacity);
-        if (!job->responseSize && ReadVerified(job, request)) {
+        if (ReadVerified(job, request)) {
             job->responseSize = request->size;
-            if (!Queue(job, Protocol(job, encode_response_header)(out, capacity, request->id,
-                    request->size))) return 1;
-            job->responseHeader = job->txEnd;
-            return 0;
+            return Queue(job, Protocol(job, encode_response_header)(out, capacity,
+                request->id, request->size)) ? 0 : 1;
         }
         return Queue(job, Protocol(job, encode_error)(out, capacity, request->id,
             BEP_RESPONSE_NO_FILE)) ? 0 : 1;
@@ -856,21 +865,23 @@ static Boolean WriteTls(SyncJob *job)
         .bufferP = job->tx + job->txAt, .length = job->txEnd - job->txAt,
         .timeoutTicks = job->timeout, .options = PALM_TLS_IO_COOPERATIVE
     };
-    Boolean body = job->responseSize && job->txAt == job->responseHeader;
+    Boolean body = job->responseSize && job->txAt == job->txEnd;
     if (body) {
+        /* The header has drained. Reuse its buffer if the parser still
+         * needs the original TLS input, including on low-memory devices. */
+        UInt8 *buffer = job->parser.pending ? job->tx : job->rx;
+        UInt16 capacity = job->parser.pending ? sizeof(job->tx) : sizeof(job->rx);
         if (job->responseAt == job->responseEnd) {
-            UInt32 length = job->responseSize > sizeof(job->rx) ? sizeof(job->rx) : job->responseSize;
+            UInt32 length = job->responseSize > capacity ? capacity : job->responseSize;
             UInt32 received = 0;
-            Err error = VFSFileRead(job->responseFile, length, job->rx, &received);
+            Err error = VFSFileRead(job->responseFile, length, buffer, &received);
             if ((error != errNone && error != vfsErrFileEOF) || received != length)
                 return Fail(job, "SD read failed while sending a block.", error);
             job->responseAt = 0;
             job->responseEnd = (UInt16)length;
         }
-        params.bufferP = job->rx + job->responseAt;
+        params.bufferP = buffer + job->responseAt;
         params.length = job->responseEnd - job->responseAt;
-    } else if (job->responseSize) {
-        params.length = job->responseHeader - job->txAt;
     }
     PalmTlsSessionIoResult result = { .structSize = sizeof(result) };
     Err error = PalmTlsLibSessionWrite(job->tls.ref, &params, &result);
@@ -888,7 +899,7 @@ static Boolean WriteTls(SyncJob *job)
                 VFSFileClose(job->responseFile);
                 job->responseFile = vfsInvalidFileRef;
                 job->lastServed = job->lastTx ? job->lastTx : 1;
-                job->responseHeader = job->responseAt = job->responseEnd = 0;
+                job->responseAt = job->responseEnd = 0;
             }
         } else {
             job->txAt += (UInt16)result.transferred;
@@ -913,6 +924,18 @@ static void EnsureRecordBuffer(SyncJob *job)
         if (BufferSpace(job, RX_RECORD_SIZE))
             job->recordRx = MemPtrNew(RX_RECORD_SIZE);
     }
+}
+
+static Boolean FeedBep(SyncJob *job, const UInt8 *buffer, UInt16 length)
+{
+    BepStatus status = Protocol(job, parser_feed)(&job->parser, buffer, length);
+    if (status == BEP_OK) return true;
+    if (job->error) return false;
+    if (status == BEP_COMPRESSED)
+        return Fail(job, "Peer uses unsupported compression.", 0);
+    if (status == BEP_NO_MEMORY)
+        return Fail(job, "Low memory. Set peer compression to Never.", 0);
+    return Fail(job, "Malformed Syncthing message.", status);
 }
 
 static Boolean ReadTls(SyncJob *job)
@@ -949,14 +972,7 @@ static Boolean ReadTls(SyncJob *job)
             "Peer disconnected before sync completed.", 0);
     if (result.transferred > capacity) return Fail(job, "Invalid TLS read count.", 0);
     job->lastRx = TimGetTicks();
-    BepStatus status = Protocol(job, parser_feed)(&job->parser, buffer, (UInt16)result.transferred);
-    if (status == BEP_OK) return true;
-    if (job->error) return false;
-    if (status == BEP_COMPRESSED)
-        return Fail(job, "Peer uses unsupported compression.", 0);
-    if (status == BEP_NO_MEMORY)
-        return Fail(job, "Low memory. Set peer compression to Never.", 0);
-    return Fail(job, "Malformed Syncthing message.", status);
+    return FeedBep(job, buffer, (UInt16)result.transferred);
 }
 
 static Boolean FilePrepared(SyncJob *job, StorageResult result)
@@ -995,7 +1011,7 @@ static UInt32 *ScannedSlot(UInt32 *slots, UInt32 offset)
     slots += (offset >> 31) * SCANNED_SLOTS;
     UInt16 slot = (offset * 2654435761UL) >> 22;
     for (UInt16 i = 1; i < 4 && slots[slot] &&
-            (slots[slot] & ~SCANNED_SKIP_REPLAY) != offset; ++i)
+            (slots[slot] & ~SCANNED_SKIP) != offset; ++i)
         slot = (slot + 1) & (SCANNED_SLOTS - 1);
     return &slots[slot];
 }
@@ -1027,8 +1043,12 @@ static Boolean NextFile(SyncJob *job)
     const BepFile *file = &transfer->entry.file;
     LocalScan *scan = &transfer->local;
     UInt32 offset = transfer->manifest.current;
-    Boolean scanned = scan->scanOffsets && *ScannedSlot(scan->scanOffsets, offset) == offset;
+    UInt32 mark = scan->scanOffsets ? *ScannedSlot(scan->scanOffsets, offset) : 0;
+    /* A local conflict for this exact peer entry was already reported. */
+    if (mark == (offset | SCANNED_SKIP)) { CompleteEntry(job); return true; }
+    Boolean scanned = mark == offset;
     Boolean tracked = false;
+    Boolean alreadyDeleted = false;
     /* The scan already compared this peer entry with the original Palm index. */
     if (job->folders[job->active].direction == SYNC_SEND_RECEIVE &&
         !(scanned && scan->manifest.end == scan->initialLocalEnd) &&
@@ -1037,6 +1057,7 @@ static Boolean NextFile(SyncJob *job)
         if (!manifest_find_checked(&scan->manifest, file->name, &local, &tracked))
             return FolderFail(job, "Could not read the Palm file index.", 0);
         if (tracked) {
+            alreadyDeleted = local.file.deleted;
             BepVersionOrder order = Protocol(job, version_compare)(&local.file, file);
             if (order == BEP_VERSION_NEWER) { CompleteEntry(job); return true; }
             if (order == BEP_VERSION_CONCURRENT || order == BEP_VERSION_INVALID) {
@@ -1050,7 +1071,10 @@ static Boolean NextFile(SyncJob *job)
     if (file->deleted) {
         if (tracked && transfer->entry.usable &&
             !file->invalid && !file->encrypted && file->type == BEP_REGULAR) {
-            StorageResult result = storage_delete_received(&transfer->storage, file->name);
+            /* A repeated tombstone must not remove a file recreated between
+             * local scans, even when it has the original bytes. */
+            StorageResult result = alreadyDeleted ? storageOk :
+                storage_delete_received(&transfer->storage, file->name);
             if (result == storageConflict) {
                 ++transfer->conflicts;
                 NoteIssue(transfer, "Remote delete conflicts with:");
@@ -1086,7 +1110,7 @@ static Boolean NextFile(SyncJob *job)
         StorageResult result = scanned &&
             storage_scanned_unchanged(&transfer->storage, file->name, (UInt32)file->size) ?
             storageUnchanged : storage_file_begin(&transfer->storage, file->name,
-                (UInt32)file->size, transfer->entry.version);
+                (UInt32)file->size, transfer->entry.version, alreadyDeleted);
 #ifdef PALMSYNCTHING_BENCHMARK
         transfer->fileBeginTicks += TimGetTicks() - started;
 #endif
@@ -1163,6 +1187,17 @@ static int64_t PalmUnixTime(void)
     return seconds > 0 ? seconds : 1;
 }
 
+static Boolean LocalConflict(FolderTransfer *transfer, const BepFile *file, const Char *reason)
+{
+    UInt32 offset = transfer->manifest.current;
+    if (transfer->local.scanOffsets)
+        *ScannedSlot(transfer->local.scanOffsets, offset) = offset | SCANNED_SKIP;
+    transfer->entry.file = *file;
+    ++transfer->conflicts;
+    NoteIssue(transfer, reason);
+    return true;
+}
+
 static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 digest[32])
 {
     FolderTransfer *transfer = &job->transfer;
@@ -1186,13 +1221,17 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
         baselineVersion, baselineDigest, &hasBaseline);
     if (result != storageOk) return FolderFail(job, storage_error_text(result), 0);
 
+    /* The catalog can still describe the file from before a deletion.
+     * A new file at that path descends from the local tombstone instead. */
+    Boolean recreated = hasLocal && local.file.deleted;
+    if (recreated) hasBaseline = false;
     Boolean matchesBaseline = hasBaseline && MemCmp(digest, baselineDigest, 32) == 0;
     BepVersionOrder order = BEP_VERSION_EQUAL;
     if (scan->scanOffsets && hasLocal) {
         UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
         if (hasRemote) order = Protocol(job, version_compare)(&local.file, &remote.file);
         *ScannedSlot(scan->scanOffsets, key) = hasRemote && order != BEP_VERSION_NEWER ?
-            key | SCANNED_SKIP_REPLAY : key;
+            key | SCANNED_SKIP : key;
     }
     if (scan->scanOffsets && matchesBaseline && hasRemote && remote.usable &&
         remote.file.type == BEP_REGULAR && !remote.file.deleted && !remote.file.invalid &&
@@ -1216,26 +1255,20 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     if (hasLocal && !local.file.invalid && !local.file.deleted &&
         MemCmp(local.version, blockVersion, 32) == 0)
         return true;
-    if (hasRemote && remote.file.deleted)
+    if (hasRemote && remote.file.deleted && !recreated)
         return true; /* A kept copy from the receive-only era. */
     if (hasRemote && (remote.file.type != BEP_REGULAR || !remote.usable || remote.file.invalid))
         return true;
     if (!hasLocal && hasRemote && !hasBaseline) {
         if (MemCmp(remote.version, blockVersion, 32) == 0) return true;
-        transfer->entry.file = remote.file;
-        ++transfer->conflicts;
-        NoteIssue(transfer, "Different untracked copies:");
-        return true;
+        return LocalConflict(transfer, &remote.file, "Different untracked copies:");
     }
     if (hasRemote && hasBaseline && MemCmp(remote.version, baselineVersion, 32) == 0) {
         next = remote.file;
     } else if (hasLocal) {
         next = local.file;
     } else if (hasRemote) {
-        transfer->entry.file = remote.file;
-        ++transfer->conflicts;
-        NoteIssue(transfer, "Both copies changed:");
-        return true;
+        return LocalConflict(transfer, &remote.file, "Both copies changed:");
     }
     next.type = BEP_REGULAR;
     next.deleted = next.invalid = next.encrypted = 0;
@@ -1248,12 +1281,8 @@ static Boolean FinishLocalFile(SyncJob *job, Boolean singleBlock, const UInt8 di
     StrCopy(next.name, scan->path);
     if (!Protocol(job, version_advance)(&next, job->identity->fingerprint, next.modified_s))
         return FolderFail(job, "Could not advance the Palm file version.", 0);
-    if (hasRemote && Protocol(job, version_compare)(&next, &remote.file) != BEP_VERSION_NEWER) {
-        transfer->entry.file = next;
-        ++transfer->conflicts;
-        NoteIssue(transfer, "Both copies changed:");
-        return true;
-    }
+    if (hasRemote && Protocol(job, version_compare)(&next, &remote.file) != BEP_VERSION_NEWER)
+        return LocalConflict(transfer, &next, "Both copies changed:");
     if (folder->direction == SYNC_PREVIEW) {
         ++transfer->uploads;
         transfer->entry.file = next;
@@ -1307,7 +1336,8 @@ static Boolean ScanLocal(SyncJob *job)
 #endif
             digestReady = singleBlock && size == scan->size;
             if (digestReady) palm_sha256_digest(&storage->nativeHash, buffer, size, digest);
-            else if (singleBlock) palm_sha256_update(&storage->nativeHash, &scan->content, buffer, size);
+            else if (scan->offset < BEP_BLOCK_MIN)
+                palm_sha256_update(&storage->nativeHash, &scan->content, buffer, size);
             else palm_sha256_update_pair(&storage->nativeHash, &scan->hash, &scan->content, buffer, size);
 #ifdef PALMSYNCTHING_BENCHMARK
             transfer->scanHashTicks += TimGetTicks() - readDone;
@@ -1321,6 +1351,8 @@ static Boolean ScanLocal(SyncJob *job)
 #ifdef PALMSYNCTHING_BENCHMARK
             UInt32 started = TimGetTicks();
 #endif
+            /* The whole-file and block digests share the first 128 KiB. */
+            if (!block.offset) scan->hash = scan->content;
             sha256_final(&scan->hash, block.hash);
             if (!manifest_add_block(&scan->manifest, &block))
                 return FolderFail(job, "Could not stage Palm file blocks.", 0);
@@ -1402,10 +1434,7 @@ static Boolean ScanLocal(SyncJob *job)
         return true;
     }
     scan->offset = scan->hashed = 0;
-    if (scan->size > BEP_BLOCK_MIN) {
-        manifest_begin_file(&scan->manifest);
-        sha256_init(&scan->hash);
-    }
+    if (scan->size > BEP_BLOCK_MIN) manifest_begin_file(&scan->manifest);
     sha256_init(&scan->content);
     return true;
 }
@@ -1441,7 +1470,7 @@ static Boolean ReplayLocal(SyncJob *job)
     /* A peer update invalidates the comparison from the directory scan. */
     UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
     if (scan->scanOffsets && transfer->manifest.end == scan->initialPeerEnd &&
-        *ScannedSlot(scan->scanOffsets, key) == (key | SCANNED_SKIP_REPLAY))
+        *ScannedSlot(scan->scanOffsets, key) == (key | SCANNED_SKIP))
         return true;
     Boolean found;
     if (!manifest_find_checked(&transfer->manifest, transfer->entry.file.name, &peer, &found))
@@ -1478,7 +1507,7 @@ static Boolean DetectLocalDeletes(SyncJob *job)
     if (file.deleted || file.type != BEP_REGULAR) return true;
     UInt32 key = scan->manifest.current | SCANNED_LOCAL_KEY;
     if (scan->scanOffsets &&
-        (*ScannedSlot(scan->scanOffsets, key) & ~SCANNED_SKIP_REPLAY) == key) return true;
+        (*ScannedSlot(scan->scanOffsets, key) & ~SCANNED_SKIP) == key) return true;
     FileRef existing;
     StorageResult result = storage_open_local(&transfer->storage, file.name, &existing);
     if (result == storageOk) {
@@ -1564,6 +1593,8 @@ static Boolean BepStep(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
     if (job->txEnd) return WriteTls(job);
+    if (job->parser.pending)
+        return FeedBep(job, job->parser.pending, job->parser.pending_length);
     if (transfer->advertisedBlocks) {
         /* Finish the current frame before reading or starting another file. */
         UInt16 capacity;
@@ -1908,7 +1939,7 @@ Int16 sync_live_folder(const SyncJob *job, UInt16 scan)
 
 Boolean sync_live_ready(const SyncJob *job, UInt16 folder)
 {
-    return job && job->keepOpen && !job->readIndex && !job->responseSize &&
+    return job && job->keepOpen && !job->readIndex && !job->responseSize && !job->parser.pending &&
         folder < job->count && job->remote[folder].shared && job->remote[folder].offered;
 }
 
@@ -1943,6 +1974,7 @@ void sync_card_removed(SyncJob *job, UInt16 volume)
     if (job->keepOpen) sync_stop(job);
     FolderTransfer *transfer = &job->transfer;
     if (transfer->storage.volume != volume) return;
+    if (job->incoming == &transfer->manifest) job->incoming = NULL;
     transfer->local.file = transfer->local.input = vfsInvalidFileRef;
     transfer->local.depth = 0;
     storage_on_unmount(&transfer->storage, volume);

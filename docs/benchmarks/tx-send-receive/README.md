@@ -355,3 +355,29 @@ with both formats. An in-place Tungsten E2 emulator upgrade from
 two-way upload, rename, and conflict checks.
 [Legacy layout CSV](flat-files-legacy-catalog-layout.csv) and
 [compact layout CSV](flat-files-compact-catalog-layout.csv).
+
+### Sharing the first 128 KiB of a local scan
+
+The first block and the whole file start with the same SHA-256 state.
+The scanner now hashes those bytes once, finalizes a copy for the first
+block, and continues the original state for the file. This saves 4 MiB of
+hashing across 32 two-block files and 1 MiB across eight 1 MiB files.
+Both workloads still read and verify all 8 MiB from the card.
+
+Each cell shows median Palm time from three fresh and unchanged sync pairs.
+The baseline was `30f1af6`. Both builds used the same Palm TX session at
+300 MIPS, FAT16 card image, Syncthing 2.1.7 on loopback with metadata
+compression, and the emulator-only PalmTLS 0.1.12 build. The runner verified
+all file bytes after every pass. Unchanged passes downloaded zero blocks.
+
+| Workload | Fresh sync | Unchanged sync | Local scan | Scan hashing |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 256 KiB [before](two-block-before-first-block.csv) | 16.77 s | 10.30 s | 8.22 s | 6.07 s |
+| 32 × 256 KiB [after](two-block-after-first-block.csv) | 16.81 s | 9.56 s | 7.44 s | 5.23 s |
+| 8 × 1 MiB [before](large-files-before-first-block.csv) | 16.40 s | 10.41 s | 8.13 s | 5.99 s |
+| 8 × 1 MiB [after](large-files-after-first-block.csv) | 16.25 s | 10.37 s | 8.04 s | 5.93 s |
+
+The unchanged two-block workload finished 7.2% faster. The spread of
+individual runs was larger than the median differences for fresh downloads
+and for the eight-file workload. These measurements cover the full set of
+changes in this build and apply to the emulator.

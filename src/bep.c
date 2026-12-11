@@ -298,7 +298,8 @@ static BepStatus read_number(BepParser *p, uint64_t value)
         break;
     case S_FILE:
         if (((field == 3 || field == 10) && value > INT64_MAX) ||
-            ((field == 2 || field == 13) && value > INT32_MAX))
+            ((field == 2 || field == 13) && value > INT32_MAX) ||
+            (field == 11 && value > UINT32_MAX))
             return fail(p, BEP_BAD_MESSAGE);
         switch (field) {
         case 2: p->message.index.file.type = (uint32_t)value; break;
@@ -497,7 +498,7 @@ static uint8_t expected_wire(uint8_t kind, uint32_t field)
         if (field == 2) return 0;
         break;
     case S_FOLDER:
-        if (field == 1 || field == 16) return 2;
+        if (field <= 2 || field == 16) return 2;
         if (field == 3 || field == 7) return 0;
         break;
     case S_DEVICE:
@@ -550,26 +551,44 @@ static BepStatus read_key(BepParser *p, uint64_t value)
     }
 }
 
-static BepStatus read_varint_byte(BepParser *p, uint8_t byte)
+/* Charge all bytes of a varint to its enclosing scopes in one pass. Never
+ * borrow a continuation byte from the next message or enclosing field. */
+static uint16_t read_varint(BepParser *p, const uint8_t *input, uint16_t length)
 {
-    uint64_t value;
-    uint8_t step;
-    if (p->shift == 63 && byte > 1)
-        return fail(p, BEP_BAD_MESSAGE);
-    p->varint |= (uint64_t)(byte & 0x7f) << p->shift;
+    uint64_t value = p->varint;
+    uint8_t shift = p->shift, byte;
+    uint16_t used = 0;
+    if (length > scope(p)->remaining)
+        length = (uint16_t)scope(p)->remaining;
+    do {
+        byte = input[used++];
+        if (shift == 63 && byte > 1) {
+            fail(p, BEP_BAD_MESSAGE);
+            return used;
+        }
+        /* Common tags and short values need no 64-bit shift on the 68000. */
+        if (shift < 28)
+            value |= (uint32_t)(byte & 0x7f) << shift;
+        else
+            value |= (uint64_t)(byte & 0x7f) << shift;
+        shift += 7;
+    } while ((byte & 0x80) && used < length);
+    consume(p, used);
     if (byte & 0x80) {
-        p->shift += 7;
-        return BEP_OK;
+        p->varint = value;
+        p->shift = shift;
+        return used;
     }
-    value = p->varint;
     reset_varint(p);
-    step = p->step;
+    uint8_t step = p->step;
     p->step = KEY;
     if (step == KEY)
-        return read_key(p, value);
-    if (step == LENGTH)
-        return read_length(p, value);
-    return read_number(p, value);
+        read_key(p, value);
+    else if (step == LENGTH)
+        read_length(p, value);
+    else
+        read_number(p, value);
+    return used;
 }
 
 static void copy_string(char *output, uint8_t *valid, uint32_t offset,
@@ -685,8 +704,7 @@ static uint16_t read_protobuf(BepParser *p, const uint8_t *input, uint16_t lengt
         consume(p, consumed);
         read_bytes(p, input, consumed);
     } else {
-        consume(p, 1);
-        read_varint_byte(p, *input);
+        consumed = read_varint(p, input, length);
     }
     if (p->status == BEP_OK)
         drain_scopes(p);
@@ -822,7 +840,8 @@ BepStatus bep_parser_feed(BepParser *p, const void *bytes, uint16_t length)
     const uint8_t *input = bytes;
     if (!input && length)
         return fail(p, BEP_BAD_MESSAGE);
-    while (length && p->status == BEP_OK) {
+    p->pause = 0;
+    while (length && p->status == BEP_OK && !p->pause) {
         uint16_t consumed = 1;
         if (p->lz4_step != LZ4_NONE) {
             consumed = lz4_read(p, input, length);
@@ -836,6 +855,8 @@ BepStatus bep_parser_feed(BepParser *p, const void *bytes, uint16_t length)
         input += consumed;
         length -= consumed;
     }
+    p->pending_length = p->pause ? length : 0;
+    p->pending = p->pending_length ? input : NULL;
     return p->status;
 }
 
@@ -843,6 +864,7 @@ BepStatus bep_parser_finish(const BepParser *p)
 {
     if (p->status != BEP_OK)
         return p->status;
+    if (p->pending_length) return BEP_TRUNCATED;
     if ((!p->count && p->state == HEADER_LENGTH) || p->state == CLOSED)
         return BEP_OK;
     return BEP_TRUNCATED;
@@ -1017,8 +1039,13 @@ int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64
 
 static uint16_t checked_length(const char *value, uint16_t maximum)
 {
-    size_t length = value ? strlen(value) : 0;
-    return length <= maximum ? (uint16_t)length : 0;
+    if (!value) return 0;
+    uint16_t length = 0;
+    while (value[length]) {
+        if (length == maximum) return 0;
+        ++length;
+    }
+    return length;
 }
 
 static Writer begin_frame(void *output, uint16_t capacity, uint8_t type)
@@ -1080,10 +1107,12 @@ uint16_t bep_encode_cluster_folders(void *output, uint16_t capacity, const BepCl
                             uint16_t count, const uint8_t *local_id, const uint8_t *peer_id)
 {
     Writer w = begin_frame(output, capacity, MSG_CLUSTER);
+    if (count && (!folders || !local_id || !peer_id)) return 0;
     for (uint16_t i = 0; i < count; ++i) {
         const BepClusterEntry *folder = &folders[i];
         uint16_t length = checked_length(folder->id, BEP_FOLDER_MAX);
-        if (!length) return 0;
+        if (!length || folder->local_sequence > INT64_MAX || folder->peer_sequence > INT64_MAX)
+            return 0;
         enum { DEVICE_LENGTH = 2 + BEP_ID_SIZE + 2 };
         uint8_t local[22], peer[22];
         Writer l = {local, sizeof(local), 0, 0}, r = {peer, sizeof(peer), 0, 0};
@@ -1137,25 +1166,32 @@ uint16_t bep_encode_empty_index(void *output, uint16_t capacity, const char *fol
 
 uint16_t bep_encode_index_block(void *output, uint16_t capacity, const BepBlock *block)
 {
-    uint8_t payload[BEP_INDEX_BLOCK_BYTES - 3];
-    Writer encoded = {payload, sizeof(payload), 0, 0};
+    /* Field 16 has a two-byte key and the block length always fits one byte.
+     * Reserve the prefix so the hash can be written directly to the wire. */
+    if (!output || capacity < 3 || !block || !block->hash_valid ||
+        block->offset > INT64_MAX || block->size > BEP_BLOCK_MAX) return 0;
+    Writer encoded = {output, capacity, 3, 0};
     put_number(&encoded, 1, block->offset);
     put_number(&encoded, 2, block->size);
     put_data(&encoded, 3, block->hash, BEP_HASH_SIZE);
-    Writer out = {output, capacity, 0, 0};
-    put_data(&out, 16, payload, encoded.used);
-    return encoded.failed || out.failed ? 0 : out.used;
+    if (encoded.failed) return 0;
+    encoded.output[0] = 0x82;
+    encoded.output[1] = 0x01;
+    encoded.output[2] = (uint8_t)(encoded.used - 3);
+    return encoded.used;
 }
 
 uint16_t bep_encode_installed(void *output, uint16_t capacity, const char *folder,
                               const BepFile *file, uint32_t block_bytes, uint32_t sequence)
 {
+    if (!file || !file->version_len || file->version_len > BEP_VERSION_MAX ||
+        file->type > INT32_MAX || file->size > INT64_MAX || file->block_size > INT32_MAX)
+        return 0;
     uint8_t metadata[384];
     Writer meta = {metadata, sizeof(metadata), 0, 0};
     uint16_t nameLen = checked_length(file->name, BEP_PATH_MAX);
     uint16_t folderLen = checked_length(folder, BEP_FOLDER_MAX);
-    if (!folderLen || !nameLen || !sequence || !file->version_len ||
-        block_bytes > BEP_FRAME_MAX) return 0;
+    if (!folderLen || !nameLen || !sequence || block_bytes > BEP_FRAME_MAX) return 0;
     put_data(&meta, 1, file->name, nameLen);
     put_number(&meta, 2, file->type);
     put_number(&meta, 3, file->size);
@@ -1202,7 +1238,7 @@ uint16_t bep_encode_request(void *output, uint16_t capacity, uint32_t id,
 
 uint16_t bep_encode_response_header(void *output, uint16_t capacity, uint32_t id, uint32_t size)
 {
-    if (!size || size > BEP_BLOCK_MAX) return 0;
+    if (id > INT32_MAX || !size || size > BEP_BLOCK_MAX) return 0;
     Writer w = begin_frame(output, capacity, MSG_RESPONSE);
     put_number(&w, 1, id);
     put_varint(&w, 18);

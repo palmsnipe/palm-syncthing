@@ -11,7 +11,7 @@ PRC for convenience and have their own build records.
 | Purpose | Canonical input |
 | --- | --- |
 | App build | Official `palmsnipe/palm-tls` source at [palm-tls.rev](../../palm-tls.rev) |
-| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.12) verified against [palm-tls.release.json](../../palm-tls.release.json) |
+| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.14) verified against [palm-tls.release.json](../../palm-tls.release.json) |
 | Tests that use deterministic random input | Explicit test build from the pinned PalmTLS source, installed in a disposable emulator session |
 
 `make test` builds and validates the normal app from a pinned source checkout.
@@ -32,7 +32,11 @@ uses the same pinned private SDK image as CanWeather. Configure the
 package before the first run. The SDK stays in the private image.
 
 Pushes to `main` and manual runs on a branch build, test, and upload the release
-assets as a workflow artifact. To stage a release:
+assets as a workflow artifact. Untagged packages use the current PalmTLS
+pin for installation instructions. Only tagged packages include the
+version-specific release notes and upgrade advice.
+
+To stage a release:
 
 1. Set `AppVersionText` in [`resources/resource.h`](../../resources/resource.h).
    Write `docs/releases/X.Y.Z.md` with the changes, upgrade steps, and any known
@@ -64,7 +68,7 @@ release notes to the corresponding source, including the build scripts,
 icon generator, and pinned PalmTLS header and raw pen source. The ZIP's
 `BUILD-INFO.txt` records the source commits and the CI toolchain image digest.
 Include `LICENSE`, `THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
-[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.12)
+[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.14)
 for the separately installed library, including wolfSSL and the Palm patches.
 If a future release mirrors the PalmTLS binary, preserve its upstream notices
 and provide its corresponding source with that distribution.

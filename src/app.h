@@ -102,7 +102,9 @@ typedef struct {
     SyncSettings presenceSettings;
     SyncJob *presence;
     UInt16 indexGeneration, scanPending, liveCount;
-    UInt16 liveOrder[SYNC_MAX_FOLDERS];
+    /* Both maps contain preference indices. A live session retains its
+     * original slot order while manual passes can change the queue. */
+    UInt8 order[SYNC_MAX_FOLDERS], liveOrder[SYNC_MAX_FOLDERS];
     Boolean livePass;
     UInt16 presencePeer; /* Saved slot plus one; zero disables presence. */
     Boolean presenceWait, presenceConnected;
@@ -157,7 +159,6 @@ typedef struct {
     Char peerLabels[MAX_PEERS][32];
     Char *peerChoices[MAX_PEERS];
     Int16 editingPeer, chosenPeer, selectedPeer;
-    UInt8 order[SYNC_MAX_FOLDERS];
     UInt16 nextFolder, groupEnd, activePeer;
     Char lastFile[STORAGE_PATH_MAX + 1];
     Boolean completed, redraw;

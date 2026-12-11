@@ -69,7 +69,12 @@ static MemHandle FieldText(const Char *value)
     UInt16 len = StrLen(value) + 1;
     MemHandle handle = MemHandleNew(len);
     if (handle == NULL) return NULL;
-    MemMove(MemHandleLock(handle), value, len);
+    Char *text = MemHandleLock(handle);
+    if (!text) {
+        MemHandleFree(handle);
+        return NULL;
+    }
+    MemMove(text, value, len);
     MemHandleUnlock(handle);
     return handle;
 }
@@ -94,55 +99,28 @@ static void SetStatus(App *app, const Char *message)
     app->redraw = true;
 }
 
-/* The pure protocol helpers live in ps68, alongside the BEP codec. */
-#define PROTOCOL_CALL(handle, native) \
-    ((__typeof__(&native))((const UInt8 *)MemHandleLock(handle) + BEP_ENTRY_##native))
+/* PilotMain keeps ps68 locked for the entire UI session. */
+#define PROTOCOL_CALL(app, native) \
+    ((__typeof__(&native))((app)->ui + BEP_ENTRY_##native))
 
-static void FormatId(const UInt8 *digest, Char *out)
+static void FormatDeviceField(const App *app, const UInt8 *digest, Char display[DEVICE_ID_TEXT_SIZE])
 {
-    MemHandle h = DmGetResource('ps68', 1);
-    if (!h) { *out = 0; return; }
-    PROTOCOL_CALL(h, device_id_format)(digest, out);
-    MemHandleUnlock(h);
-    DmReleaseResource(h);
-}
-
-#define PROTOCOL_PARSER(name, native, parameters, args) \
-    static Boolean name parameters { \
-        MemHandle h = DmGetResource('ps68', 1); \
-        if (!h) return false; \
-        Boolean result = PROTOCOL_CALL(h, native) args; \
-        MemHandleUnlock(h); \
-        DmReleaseResource(h); \
-        return result; \
-    }
-
-PROTOCOL_PARSER(ParseId, device_id_parse,
-    (const Char *text, UInt8 *digest), (text, digest))
-PROTOCOL_PARSER(ParseAddress, peer_parse_address,
-    (const Char *text, uint32_t *address, uint16_t *port), (text, address, port))
-PROTOCOL_PARSER(ParseDiscovery, discovery_parse,
-    (const UInt8 *packet, size_t size, uint32_t source, DiscoveryPeer *peer),
-    (packet, size, source, peer))
-
-static void FormatDeviceField(const UInt8 *digest, Char display[DEVICE_ID_TEXT_SIZE])
-{
-    FormatId(digest, display);
+    PROTOCOL_CALL(app, device_id_format)(digest, display);
     display[23] = '\n';
     display[47] = '\n';
 }
 
-static void __attribute__((noinline)) ShowDeviceId(UInt16 field, const UInt8 *digest)
+static void __attribute__((noinline)) ShowDeviceId(const App *app, UInt16 field, const UInt8 *digest)
 {
     Char display[DEVICE_ID_TEXT_SIZE];
-    FormatDeviceField(digest, display);
+    FormatDeviceField(app, digest, display);
     SetField(field, display);
 }
 
 static void ShowIdentity(App *app)
 {
     if (app->identity.certificateLength)
-        ShowDeviceId(DeviceField, app->identity.fingerprint);
+        ShowDeviceId(app, DeviceField, app->identity.fingerprint);
 }
 
 static void SavePrefs(const App *app)
@@ -181,7 +159,7 @@ static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings
     const PairedPeer *peer = &app->prefs.peers[index];
     uint32_t address;
     uint16_t port;
-    if (!ParseAddress(peer->address, &address, &port))
+    if (!PROTOCOL_CALL(app, peer_parse_address)(peer->address, &address, &port))
         return "Set an IPv4 address for this device.";
     if (MemCmp(peer->id, app->identity.fingerprint, 32) == 0)
         return "Choose a different device.";
@@ -288,10 +266,10 @@ static void ShowNotice(const Char *message)
     FrmCustomAlert(SetupAlert, message, "", "");
 }
 
-static Boolean FillPeer(const Char *address, const UInt8 digest[32])
+static Boolean FillPeer(const App *app, const Char *address, const UInt8 digest[32])
 {
     Char display[DEVICE_ID_TEXT_SIZE];
-    FormatDeviceField(digest, display);
+    FormatDeviceField(app, digest, display);
     MemHandle addressText = FieldText(address);
     MemHandle peerText = FieldText(display);
     if (!addressText || !peerText) {
@@ -370,16 +348,18 @@ static void ImportPeer(App *app)
     uint32_t ip;
     uint16_t port;
     UInt8 digest[32];
-    if (StrLen(address) >= PEER_ADDRESS_SIZE || !ParseAddress(address, &ip, &port)) {
+    if (StrLen(address) >= PEER_ADDRESS_SIZE ||
+        !PROTOCOL_CALL(app, peer_parse_address)(address, &ip, &port)) {
         ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
         return;
     }
-    if (!ParseId(peer, digest) || MemCmp(digest, app->identity.fingerprint, 32) == 0) {
+    if (!PROTOCOL_CALL(app, device_id_parse)(peer, digest) ||
+        MemCmp(digest, app->identity.fingerprint, 32) == 0) {
         ShowNotice("PALMSYNC.TXT needs the desktop's Device ID.");
         return;
     }
 
-    FillPeer(address, digest);
+    FillPeer(app, address, digest);
 }
 
 static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
@@ -545,9 +525,11 @@ static void PeerLabels(App *app, Boolean full)
     for (UInt16 i = 0; i < app->prefs.peerCount; ++i) {
         const PairedPeer *peer = &app->prefs.peers[i];
         Char id[DEVICE_ID_TEXT_SIZE];
-        FormatId(peer->id, id);
-        id[7] = 0;
         const Char *name = PeerName(app, i);
+        if (!name[0]) {
+            PROTOCOL_CALL(app, device_id_format)(peer->id, id);
+            id[7] = 0;
+        }
         if (full && !name[0])
             StrPrintF(app->peerLabels[i], "%s  %s", id, peer->address);
         else
@@ -667,6 +649,7 @@ static void RecordFolderResult(App *app, Boolean partial)
     else if (partial) ++app->batchPartial;
     else {
         ++app->batchDone;
+        if (app->previewSync) return;
         app->prefs.folderOptions[app->activeFolder].lastSuccess = TimGetSeconds();
         SavePrefs(app);
     }
@@ -890,8 +873,9 @@ static void StepSchedule(App *app)
     if (!app->historyRun.started) {
         HistoryBegin(app);
         ++app->batchFailed;
-        EvtWakeup();
     }
+    /* Setup can fail synchronously after BeginSync has started history. */
+    if (!app->job) EvtWakeup();
     UpdateControls(app);
 }
 
@@ -1121,7 +1105,7 @@ static Boolean MainEvent(App *app, EventPtr event)
 static void ShowIdentityQr(App *app)
 {
     if (!EnsureIdentity(app)) return;
-    FormatId(app->identity.fingerprint, app->deviceQr.id);
+    PROTOCOL_CALL(app, device_id_format)(app->identity.fingerprint, app->deviceQr.id);
     MemHandle code = DmGetResource('armc', 3);
     Boolean generated = false;
     if (code) {
@@ -1436,7 +1420,7 @@ static void StepDiscovery(App *app)
     if (count == 0) return;
     DiscoveryPeer peer;
     if (senderLength < sizeof(sender) || sender.family != netSocketAddrINET ||
-        !ParseDiscovery(packet, count, sender.addr, &peer) ||
+        !PROTOCOL_CALL(app, discovery_parse)(packet, count, sender.addr, &peer) ||
         MemCmp(peer.id, app->identity.fingerprint, sizeof(peer.id)) == 0)
         return;
     UInt16 item = 0;
@@ -1447,7 +1431,7 @@ static void StepDiscovery(App *app)
     else if (StrCompare(peer.address, app->discovered[item].address) == 0) return;
     app->discovered[item] = peer;
     Char id[DEVICE_ID_TEXT_SIZE];
-    FormatId(peer.id, id);
+    PROTOCOL_CALL(app, device_id_format)(peer.id, id);
     id[7] = 0;
     StrPrintF(app->discoveryRows[item], "%s  %s", id, peer.address);
     app->discoveryChoices[item] = app->discoveryRows[item];
@@ -1483,11 +1467,11 @@ static Boolean DiscoveryEvent(App *app, const EventType *event)
         if (item < 0 || item >= (Int16)app->discoveryCount) return true;
         const DiscoveryPeer *peer = &app->discovered[item];
         Char id[DEVICE_ID_TEXT_SIZE];
-        FormatDeviceField(peer->id, id);
+        FormatDeviceField(app, peer->id, id);
         if (FrmCustomAlert(DiscoveryConfirm, id, "", "") == 0) {
             StopDiscovery(app);
             FrmReturnToForm(SettingsForm);
-            FillPeer(peer->address, peer->id);
+            FillPeer(app, peer->address, peer->id);
         }
         return true;
     }
@@ -1507,11 +1491,11 @@ static Boolean SavePeer(App *app)
     UInt8 digest[32];
     uint32_t ip;
     uint16_t port;
-    if (!address || !ParseAddress(address, &ip, &port)) {
+    if (!address || !PROTOCOL_CALL(app, peer_parse_address)(address, &ip, &port)) {
         ShowNotice("Enter an IPv4 address or find a LAN peer.");
         return false;
     }
-    if (!id || !ParseId(id, digest) ||
+    if (!id || !PROTOCOL_CALL(app, device_id_parse)(id, digest) ||
         MemCmp(digest, app->identity.fingerprint, sizeof(digest)) == 0) {
         ShowNotice("Enter the peer's Device ID.");
         return false;
@@ -1672,7 +1656,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         if (app->editingPeer >= 0 && app->editingPeer < (Int16)app->prefs.peerCount) {
             const PairedPeer *peer = &app->prefs.peers[app->editingPeer];
             SetField(AddressField, peer->address);
-            ShowDeviceId(PeerField, peer->id);
+            ShowDeviceId(app, PeerField, peer->id);
         }
         ShowIdentity(app);
         return true;
@@ -2119,6 +2103,7 @@ static void EventLoop(App *app)
         }
         if (event.eType == nilEvent || event.eType == frmOpenEvent || event.eType == frmUpdateEvent)
             StepSchedule(app);
+        if (app->scheduledRun && !app->job) continue;
         StepPresence(app, event.eType == nilEvent || event.eType == frmOpenEvent);
         if (event.eType == nilEvent) StepAutoSync(app);
         if (app->redraw || (app->job &&

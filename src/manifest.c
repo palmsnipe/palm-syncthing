@@ -28,8 +28,9 @@ static Boolean SeekAt(FileRef file, UInt32 offset)
 static Boolean ReadAt(FileRef file, UInt32 offset, void *data, UInt32 length)
 {
     UInt32 actual = 0;
-    return SeekAt(file, offset) &&
-        VFSFileRead(file, length, data, &actual) == errNone && actual == length;
+    if (!SeekAt(file, offset)) return false;
+    Err error = VFSFileRead(file, length, data, &actual);
+    return (error == errNone || error == vfsErrFileEOF) && actual == length;
 }
 
 static Boolean WriteAt(Manifest *manifest, UInt32 offset, const void *data, UInt32 length)
@@ -70,11 +71,15 @@ static Boolean SamePath(const Char *a, const Char *b)
     return *a == *b;
 }
 
+static Boolean ValidEntry(const ManifestEntry *entry)
+{
+    return entry->checksum == Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0) &&
+        !entry->file.name[BEP_PATH_MAX];
+}
+
 static Boolean ReadEntry(FileRef file, UInt32 offset, ManifestEntry *entry)
 {
-    return ReadAt(file, offset, entry, sizeof(*entry)) &&
-        entry->checksum == Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0) &&
-        !entry->file.name[BEP_PATH_MAX];
+    return ReadAt(file, offset, entry, sizeof(*entry)) && ValidEntry(entry);
 }
 
 static ManifestLink *LinkSlot(Manifest *manifest, UInt32 offset)
@@ -137,7 +142,10 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
     if (VFSFileSize(file, &size) != errNone) return false;
     *sequence = 0;
     *entries = 0;
-    if (indexId && size >= START_OFFSET && ReadAt(file, 0, checkpoint, sizeof(checkpoint))) {
+    if (indexId && size >= START_OFFSET) {
+        /* A failed SD read is not evidence of a corrupt index. Leave the
+         * checkpoint and all entries intact so the next open can retry. */
+        if (!ReadAt(file, 0, checkpoint, sizeof(checkpoint))) return false;
         Boolean first = ValidCheckpoint(&checkpoint[0], size, indexId, maxSequence);
         Boolean second = ValidCheckpoint(&checkpoint[1], size, indexId, maxSequence);
         const ManifestCheckpoint *saved = !second ||
@@ -148,8 +156,9 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
         UInt32 offset = START_OFFSET;
         uint64_t previous = 0;
         while (offset < saved->end) {
-            if (saved->end - offset < sizeof(entry) ||
-                !ReadEntry(file, offset, &entry) || entry.file.sequence <= previous ||
+            if (saved->end - offset < sizeof(entry)) break;
+            if (!ReadAt(file, offset, &entry, sizeof(entry))) return false;
+            if (!ValidEntry(&entry) || entry.file.sequence <= previous ||
                 entry.file.sequence > saved->sequence ||
                 entry.blocks > (saved->end - offset - sizeof(entry)) / sizeof(BepBlock))
                 break;
@@ -277,6 +286,22 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
     return true;
 }
 
+/* An older spelling in the append log is harmless once a later record
+ * supersedes it. Only rescan the newer links on a potential case collision. */
+static ManifestResult AliasStatus(Manifest *manifest, UInt32 hash, UInt32 offset,
+                                  ManifestEntry *alias)
+{
+    UInt32 link = manifest->buckets[hash & (MANIFEST_BUCKETS - 1)];
+    Char name[BEP_PATH_MAX + 1];
+    StrCopy(name, alias->file.name);
+    while (link > offset) {
+        Boolean possible;
+        if (!ReadLink(manifest, link, hash, alias, &link, &possible)) return manifestIo;
+        if (possible && !StrCompare(alias->file.name, name)) return manifestSkip;
+    }
+    return manifestCollision;
+}
+
 ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
 {
     if (manifest->next == manifest->end) return manifestDone;
@@ -307,7 +332,8 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
             if (StrCompare(entry->file.name, probe.file.name) == 0) {
                 if (link > manifest->current) return manifestSkip;
             } else if (!probe.file.deleted && !probe.file.invalid) {
-                return manifestCollision;
+                ManifestResult status = AliasStatus(manifest, pathHash, link, &probe);
+                if (status != manifestSkip) return status;
             }
         }
         link = older;
@@ -326,14 +352,8 @@ Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
         index * sizeof(*block), block, sizeof(*block));
 }
 
-Boolean manifest_find(Manifest *manifest, const Char *path, ManifestEntry *entry)
-{
-    Boolean found;
-    return manifest_find_checked(manifest, path, entry, &found) && found;
-}
-
-Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
-                              Boolean *found)
+static Boolean FindEntry(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                         Boolean *found, uint64_t advertised)
 {
     UInt32 pathHash = PathHash(path);
     UInt32 offset = manifest->buckets[pathHash & (MANIFEST_BUCKETS - 1)];
@@ -346,18 +366,32 @@ Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntr
             return false;
         if (possible && SamePath(candidate.file.name, path)) {
             if (StrCompare(candidate.file.name, path) == 0) {
-                if (!*found) {
+                if (!*found && (!advertised || candidate.advertised == advertised)) {
                     *found = true;
                     manifest->current = offset;
                     *entry = candidate;
                 }
-            } else if (!candidate.file.deleted && !candidate.file.invalid) {
+            } else if (!candidate.file.deleted && !candidate.file.invalid &&
+                       AliasStatus(manifest, pathHash, offset, &candidate) != manifestSkip) {
                 return false;
             }
         }
         offset = older;
     }
     return true;
+}
+
+Boolean manifest_find_checked(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                              Boolean *found)
+{
+    return FindEntry(manifest, path, entry, found, 0);
+}
+
+Boolean manifest_find_advertised(Manifest *manifest, const Char *path, ManifestEntry *entry,
+                                 uint64_t indexId)
+{
+    Boolean found;
+    return indexId && FindEntry(manifest, path, entry, &found, indexId) && found;
 }
 
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId)

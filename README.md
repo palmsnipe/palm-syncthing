@@ -213,8 +213,9 @@ the number of local files checked. The Palm's result covers the entire download.
 completion also depends on what the Palm can serve, so it may still show
 **Syncing** for skipped files and conflicts. The Palm streams long block lists
 from the SD index in bounded chunks. It verifies a requested block through an
-exclusive SD handle and sends it over that same handle in 4 KiB chunks. The
-Palm finishes serving the current block before starting another folder pass.
+exclusive SD handle and sends it over that same handle in chunks of up to
+4 KiB. The Palm finishes serving the current block before starting another
+folder pass.
 The remote index checkpoint stays on the bound card, and
 the Palm requests updates as long as the peer still has the same index. In receive-only
 folders, a remote rename downloads the new path and leaves the old path on the card.
@@ -312,7 +313,8 @@ Palm and compare the restored bytes on the same retained TLS connection.
 Use `--upgrade-from /path/to/PalmSyncthing.prc` to verify that replacing a build
 using the current settings format preserves the saved identity and both folders.
 Use `--controls-test` with `--presence` to exercise **Stop**,
-**Resume Auto**, and syncing a manual-only folder. Use `--conflict-test`
+**Resume Auto**, rescanning the second folder on the same connection when
+the first is manual-only, and manually syncing the first folder. Use `--conflict-test`
 with the same option to check that a local file is preserved and the report
 names it alongside a skipped symlink.
 `--power-test` and `--card-test` exercise power cycling and card ejection.
@@ -320,7 +322,8 @@ CloudpilotEmu can reboot the TX during these tests, so they cannot establish
 that a physical TX resumes a live Bluetooth LAP or Wi-Fi session.
 
 Use `--send-receive` to exercise the preview, upload, file renames in both
-directions, and concurrent edits. Use `--versioning --versioning-mode` with
+directions, recreating deleted files with identical and changed contents,
+and concurrent edits and recreations. Use `--versioning --versioning-mode` with
 `simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
 `--device-name` checks that the Palm sends its saved name after relaunch.
 
@@ -341,6 +344,9 @@ For the VFS recovery probe, run `make storage-probe` and install
 Launch StorageProbe and check for `Storage result: 0`. The probe injects failures between
 renames and before backup removal. It also interrupts a remote deletion after
 archiving and verifies that recovery can finish the deletion and restore the old bytes.
+It checks that a failed SD read leaves the index available for retry, that
+failed restores clean up their temporary files, and that a remote deletion
+cannot remove a file through a differently capitalized parent directory.
 
 ## Sync benchmark
 
@@ -380,6 +386,8 @@ empty share before saving the fixture. Use `--send-receive` with one of these
 
 - `--workload flat-files` puts 512 files in a single directory.
 - `--workload many-files` spreads the same 512 files across eight directories.
+- `--workload two-block` uses 32 files of 256 KiB each to measure the cost
+  of hashing the first and second 128 KiB blocks during local scans.
 - `--workload large-files` uses eight 1 MiB files.
 
 The runner verifies
