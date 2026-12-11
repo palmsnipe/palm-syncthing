@@ -1,4 +1,5 @@
 SHELL := /bin/bash
+.DELETE_ON_ERROR:
 
 ROOT := $(CURDIR)
 PALM_TOOLCHAIN_ROOT ?= ../palm-toolchain
@@ -32,8 +33,11 @@ PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
 ICON_DIR := $(BUILD_DIR)/icons
 ICON_STAMP := $(ICON_DIR)/stamp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o storage.o retention.o sha256.o sha256_palm.o manifest.o)
-DEPS := $(OBJECTS:.o=.d) $(addprefix $(BUILD_DIR)/,bep.d peer_address.d discovery.d device_id.d dashboard.d sync_activity.d sd_picker.d)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o)
+BEP_OBJECTS := $(addprefix $(BUILD_DIR)/,bep.o discovery.o peer_address.o device_id.o dashboard.o sync_activity.o)
+STORAGE_OBJECTS := $(addprefix $(BUILD_DIR)/,storage.o retention.o sha256.o sha256_palm.o manifest.o sd_picker.o)
+SEGMENTS := $(addprefix $(BUILD_DIR)/,bep-segment.bin storage-segment.bin)
+DEPS := $(OBJECTS:.o=.d) $(BEP_OBJECTS:.o=.d) $(STORAGE_OBJECTS:.o=.d)
 
 SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
@@ -113,15 +117,17 @@ $(ELF): $(OBJECTS) linker.lkr
 $(CODE): $(ELF)
 	$(OBJCOPY) -O binary $< $@ -j .vec -j .text
 
-$(BUILD_DIR)/bep_vectors.o: src/bep_vectors.S | $(BUILD_DIR)
-	$(CC) $(ABI_FLAGS) -c $< -o $@
+$(BUILD_DIR)/%_vectors.o: src/segment_vectors.S src/%_vectors.inc Makefile | $(BUILD_DIR)
+	$(CC) $(ABI_FLAGS) -DVECTORS='"$*_vectors.inc"' -c $< -o $@
 
-$(BUILD_DIR)/bep-segment.elf: $(addprefix $(BUILD_DIR)/,bep_vectors.o bep.o discovery.o peer_address.o device_id.o dashboard.o sync_activity.o sd_picker.o storage.o sha256.o) bep-segment.lkr tools/check-bep-relocs.mjs
-	$(CC) $(ABI_FLAGS) -nostartfiles -Wl,--gc-sections,--emit-relocs -T bep-segment.lkr \
+$(BUILD_DIR)/bep-segment.elf: $(BUILD_DIR)/bep_vectors.o $(BEP_OBJECTS)
+$(BUILD_DIR)/storage-segment.elf: $(BUILD_DIR)/storage_vectors.o $(STORAGE_OBJECTS)
+$(BUILD_DIR)/bep-segment.elf $(BUILD_DIR)/storage-segment.elf: segment.lkr tools/check-segment-relocs.mjs
+	$(CC) $(ABI_FLAGS) -nostartfiles -Wl,--gc-sections,--emit-relocs -T segment.lkr \
 		-o $@ $(filter %.o,$^) -lgcc
-	node tools/check-bep-relocs.mjs $@ $(PREFIX)/bin/m68k-none-elf-readelf
+	node tools/check-segment-relocs.mjs $@ $(PREFIX)/bin/m68k-none-elf-readelf
 
-$(BUILD_DIR)/bep-segment.bin: $(BUILD_DIR)/bep-segment.elf
+$(BUILD_DIR)/%-segment.bin: $(BUILD_DIR)/%-segment.elf
 	$(OBJCOPY) -O binary $< $@ -j .text
 
 $(BUILD_DIR)/sha256-armlet.o: src/sha256.c src/sha256.h Makefile | $(BUILD_DIR)
@@ -146,7 +152,7 @@ $(ICON_STAMP): tools/make_launcher_icons.py | $(BUILD_DIR)
 	python3 $< $(ICON_DIR)
 	touch $@
 
-$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(BUILD_DIR)/bep-segment.bin $(ICON_STAMP) $(APP_RESOURCE) resources/resource.h resources/github-mark-1x.bmp resources/github-mark-2x.bmp
+$(RESOURCES): $(CODE) $(BUILD_DIR)/sha256-armlet.bin $(BUILD_DIR)/raw-pen.bin $(BUILD_DIR)/qr-armlet.bin $(SEGMENTS) $(ICON_STAMP) $(APP_RESOURCE) resources/resource.h resources/github-mark-1x.bmp resources/github-mark-2x.bmp
 	cd $(BUILD_DIR) && $(PILRC) -ro -o $@ -creator $(APP_CREATOR) \
 		-type $(APP_TYPE) -name '$(APP_NAME)' -I $(ROOT)/resources \
 		$(ROOT)/$(APP_RESOURCE)
@@ -160,6 +166,7 @@ $(PRC): $(RESOURCES)
 test: $(PRC) host-test
 	node $(TOOLCHAIN_ROOT)/tools/validate-prc.mjs \
 		$(PRC) '$(APP_NAME)' $(APP_TYPE) $(APP_CREATOR)
+	node tools/check-segments.mjs $(PRC)
 
 # An initialized E2 session and the emulator-only PalmTLS build are inputs.
 EMU_TEST_BUILD := $(ROOT)/build/emulator-integration
@@ -214,7 +221,7 @@ $(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h
 
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
-		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp \
+		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp SEGMENTS= \
 		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
 
 $(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)

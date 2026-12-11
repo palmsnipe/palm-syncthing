@@ -6,6 +6,7 @@
 #include <palm_tls.h>
 #include "bep.h"
 #include "storage.h"
+#include "segments.h"
 #include "sync_activity.h"
 
 #define SYNC_FOLDER_MAX 64
@@ -28,6 +29,7 @@ typedef struct {
 } SyncIdentity;
 
 typedef struct {
+    CodeSegments code;
     UInt32 address; /* IPv4 network-order value on the big-endian Palm. */
     UInt16 port;
     UInt8 peer[32];

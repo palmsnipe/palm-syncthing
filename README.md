@@ -53,6 +53,22 @@ checkout on another revision, create a detached worktree at the revision in
 [palm-tls.rev](palm-tls.rev) and pass its path as `PALM_TLS_ROOT`.
 See [releasing](docs/releases/README.md) for the public release layout.
 
+### 68K code resources
+
+The main resource (`code:1`) contains startup, forms and the sync job. Its
+65,000-byte limit leaves room for HotSync. Two position-independent resources
+hold the remaining 68K code. `ps68:1` contains the protocol, discovery, dashboard
+and sync activity. `ps68:2` contains SD storage, the folder picker, manifests,
+retention and SHA-256. Each must stay below 32 KiB so its branch table can
+reach every entry.
+
+Add cross-resource functions to [bep_vectors.inc](src/bep_vectors.inc) or
+[storage_vectors.inc](src/storage_vectors.inc). The assembler and the C callers
+use the same lists. A normal launch locks both resources until the last job
+and form close. Alarm, reset and time-change launches need only `ps68:1`.
+`make test` compares the three packaged resources with their linked binaries
+and reports the space left in each.
+
 ## Pairing
 
 The normal builds offer opt-in experimental pairing on the Tungsten E2,

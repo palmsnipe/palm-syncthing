@@ -1,6 +1,8 @@
 #ifndef PALMSYNCTHING_RESOURCES_H
 #define PALMSYNCTHING_RESOURCES_H
 #define Sha256ArmletID 2
+#define BepSegmentID 1
+#define StorageSegmentID 2
 #define MainForm 1000
 #define AddressField 1001
 #define FolderField 1002

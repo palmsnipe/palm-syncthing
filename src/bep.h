@@ -231,19 +231,4 @@ uint16_t bep_encode_error(void *output, uint16_t capacity,
 uint16_t bep_encode_ping(void *output, uint16_t capacity);
 uint16_t bep_encode_close(void *output, uint16_t capacity, const char *reason);
 
-#ifdef PALMOS
-/* Entry offsets in the independent 68K BEP resource, see bep_vectors.S. */
-enum {
-    BEP_ENTRY_parser_init = 0, BEP_ENTRY_parser_feed = 4,
-    BEP_ENTRY_encode_hello = 8, BEP_ENTRY_encode_cluster_folders = 12,
-    BEP_ENTRY_encode_empty_index = 16, BEP_ENTRY_encode_installed = 20,
-    BEP_ENTRY_encode_index_block = 24, BEP_ENTRY_encode_request = 28,
-    BEP_ENTRY_encode_response_header = 32, BEP_ENTRY_encode_error = 36,
-    BEP_ENTRY_encode_ping = 40, BEP_ENTRY_encode_close = 44,
-    BEP_ENTRY_version_compare = 48, BEP_ENTRY_version_advance = 52,
-    BEP_ENTRY_device_id_format = 56, BEP_ENTRY_device_id_parse = 60,
-    BEP_ENTRY_peer_parse_address = 64, BEP_ENTRY_discovery_parse = 68
-};
-#endif
-
 #endif

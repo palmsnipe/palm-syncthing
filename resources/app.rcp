@@ -4,7 +4,8 @@ DATA "code" ID 1 "code0001.bin"
 DATA "psha" ID Sha256ArmletID "sha256-armlet.bin"
 DATA "armc" ID 2 "raw-pen.bin"
 DATA "armc" ID 3 "qr-armlet.bin"
-DATA "ps68" ID 1 "bep-segment.bin"
+DATA "ps68" ID BepSegmentID "bep-segment.bin"
+DATA "ps68" ID StorageSegmentID "storage-segment.bin"
 // SysAppPrefsType: priority 30, 32 KiB stack, 4 KiB minimum free heap.
 HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x80 0x00 0x00 0x00 0x10 0x00
 

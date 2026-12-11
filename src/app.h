@@ -120,8 +120,7 @@ typedef struct {
     Boolean autoSync, autoSyncPaused, autoSyncWait;
     Boolean wokeUp, cardMounted;
     UInt32 autoSyncSince;
-    MemHandle uiHandle;
-    const UInt8 *ui;
+    CodeSegments code;
     SyncHistory history;
     SyncHistoryEntry historyRun;
     UInt32 historyTick;
@@ -199,18 +198,5 @@ void activity_allow_stylus_seed(App *app, Boolean allowed);
 void sd_picker_open(App *app, const Char *destination);
 Boolean sd_picker_event(App *app, EventPtr event, void (*apply)(App *, const Char *));
 void sd_picker_cards(App *app);
-
-#define UI_ENTRY_dashboard_draw 72
-#define UI_ENTRY_activity_load 76
-#define UI_ENTRY_activity_finish 80
-#define UI_ENTRY_activity_form 84
-#define UI_ENTRY_activity_alarm 88
-#define UI_ENTRY_activity_allow_stylus_seed 92
-#define UI_ENTRY_sd_picker_open 96
-#define UI_ENTRY_sd_picker_event 100
-#define UI_ENTRY_storage_bind 104
-#define UI_ENTRY_sd_picker_cards 108
-#define UI_CALL_AT(base, native) ((__typeof__(&native))((base) + UI_ENTRY_##native))
-#define UI_CALL(app, native) UI_CALL_AT((app)->ui, native)
 
 #endif

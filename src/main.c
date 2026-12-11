@@ -99,13 +99,9 @@ static void SetStatus(App *app, const Char *message)
     app->redraw = true;
 }
 
-/* PilotMain keeps ps68 locked for the entire UI session. */
-#define PROTOCOL_CALL(app, native) \
-    ((__typeof__(&native))((app)->ui + BEP_ENTRY_##native))
-
 static void FormatDeviceField(const App *app, const UInt8 *digest, Char display[DEVICE_ID_TEXT_SIZE])
 {
-    PROTOCOL_CALL(app, device_id_format)(digest, display);
+    BEP_CALL(app, device_id_format)(digest, display);
     display[23] = '\n';
     display[47] = '\n';
 }
@@ -159,10 +155,11 @@ static const Char *LoadPeer(const App *app, UInt16 index, SyncSettings *settings
     const PairedPeer *peer = &app->prefs.peers[index];
     uint32_t address;
     uint16_t port;
-    if (!PROTOCOL_CALL(app, peer_parse_address)(peer->address, &address, &port))
+    if (!BEP_CALL(app, peer_parse_address)(peer->address, &address, &port))
         return "Set an IPv4 address for this device.";
     if (MemCmp(peer->id, app->identity.fingerprint, 32) == 0)
         return "Choose a different device.";
+    settings->code = app->code;
     settings->address = address;
     settings->port = port;
     MemMove(settings->peer, peer->id, sizeof(settings->peer));
@@ -209,7 +206,7 @@ static void HistoryPhase(App *app, SyncPhase phase)
 static void HistoryFinish(App *app, SyncResult result)
 {
     HistoryPhase(app, syncPhaseCount);
-    UI_CALL(app, activity_finish)(app, result);
+    BEP_CALL(app, activity_finish)(app, result);
 }
 
 static void PresenceFailed(App *app)
@@ -284,10 +281,10 @@ static Boolean FillPeer(const App *app, const Char *address, const UInt8 digest[
     return true;
 }
 
-static const Char *ReadPeerFile(Char text[PEER_FILE_MAX + 1])
+static const Char *ReadPeerFile(const App *app, Char text[PEER_FILE_MAX + 1])
 {
     UInt16 cards[MAX_CARDS];
-    UInt16 count = storage_list_cards(cards, MAX_CARDS);
+    UInt16 count = SD_CALL(app, storage_list_cards)(cards, MAX_CARDS);
     Boolean found = false;
     for (UInt16 i = 0; i < count; ++i) {
         FileRef file;
@@ -332,7 +329,7 @@ static Char *NextPeerLine(Char *line)
 static void ImportPeer(App *app)
 {
     Char text[PEER_FILE_MAX + 1];
-    const Char *error = ReadPeerFile(text);
+    const Char *error = ReadPeerFile(app, text);
     if (error) {
         ShowNotice(error);
         return;
@@ -349,11 +346,11 @@ static void ImportPeer(App *app)
     uint16_t port;
     UInt8 digest[32];
     if (StrLen(address) >= PEER_ADDRESS_SIZE ||
-        !PROTOCOL_CALL(app, peer_parse_address)(address, &ip, &port)) {
+        !BEP_CALL(app, peer_parse_address)(address, &ip, &port)) {
         ShowNotice("PALMSYNC.TXT needs an IPv4 address and optional port.");
         return;
     }
-    if (!PROTOCOL_CALL(app, device_id_parse)(peer, digest) ||
+    if (!BEP_CALL(app, device_id_parse)(peer, digest) ||
         MemCmp(digest, app->identity.fingerprint, 32) == 0) {
         ShowNotice("PALMSYNC.TXT needs the desktop's Device ID.");
         return;
@@ -365,11 +362,11 @@ static void ImportPeer(App *app)
 static void BindingScope(const App *app, const Char *id, UInt8 digest[32])
 {
     Sha256 scope;
-    sha256_init(&scope);
-    sha256_update(&scope, app->identity.fingerprint, sizeof(app->identity.fingerprint));
-    sha256_update(&scope, app->settings.peer, sizeof(app->settings.peer));
-    sha256_update(&scope, id, StrLen(id));
-    sha256_final(&scope, digest);
+    SD_CALL(app, sha256_init)(&scope);
+    SD_CALL(app, sha256_update)(&scope, app->identity.fingerprint, sizeof(app->identity.fingerprint));
+    SD_CALL(app, sha256_update)(&scope, app->settings.peer, sizeof(app->settings.peer));
+    SD_CALL(app, sha256_update)(&scope, id, StrLen(id));
+    SD_CALL(app, sha256_final)(&scope, digest);
 }
 
 static Boolean EnsureIdentity(App *app)
@@ -412,7 +409,7 @@ static Boolean SaveFolder(App *app)
     }
     const Char *destination = FldGetTextPtr(Object(DestinationField));
     if (destination && *destination == '/') ++destination;
-    if (!storage_destination_valid(destination)) {
+    if (!SD_CALL(app, storage_destination_valid)(destination)) {
         ShowNotice("Pick or enter an SD folder path of up to 63 characters.");
         return false;
     }
@@ -436,14 +433,14 @@ static Boolean SaveFolder(App *app)
     BindingScope(app, folder.id, scope);
     UInt16 volume = app->chosenCard;
     if (volume != vfsInvalidVolRef) {
-        StorageResult result = UI_CALL(app, storage_bind)(volume, folder.destination, scope, false, &folder.binding);
+        StorageResult result = SD_CALL(app, storage_bind)(volume, folder.destination, scope, false, &folder.binding);
         if (result == storageAdoptionRequired) {
             if (FrmCustomAlert(AdoptDestinationAlert, folder.destination, "", "") != 0) return false;
             result = app->chosenCard == volume ?
-                UI_CALL(app, storage_bind)(volume, folder.destination, scope, true, &folder.binding) : storageNoCard;
+                SD_CALL(app, storage_bind)(volume, folder.destination, scope, true, &folder.binding) : storageNoCard;
         }
         if (result != storageOk) {
-            ShowNotice(storage_error_text(result));
+            ShowNotice(SD_CALL(app, storage_error_text)(result));
             return false;
         }
         folder.bound = true;
@@ -527,7 +524,7 @@ static void PeerLabels(App *app, Boolean full)
         Char id[DEVICE_ID_TEXT_SIZE];
         const Char *name = PeerName(app, i);
         if (!name[0]) {
-            PROTOCOL_CALL(app, device_id_format)(peer->id, id);
+            BEP_CALL(app, device_id_format)(peer->id, id);
             id[7] = 0;
         }
         if (full && !name[0])
@@ -559,7 +556,7 @@ static void DrawDashboard(App *app)
     SyncProgress progress;
     MemSet(&progress, sizeof(progress), 0);
     if (app->job) sync_progress(app->job, &progress);
-    UI_CALL(app, dashboard_draw)(app, &progress, TextLine, DrawBar, Ratio, FolderName);
+    BEP_CALL(app, dashboard_draw)(app, &progress, TextLine, DrawBar, Ratio, FolderName);
 }
 
 static void ShowObject(FormType *form, UInt16 id, Boolean visible)
@@ -1105,7 +1102,7 @@ static Boolean MainEvent(App *app, EventPtr event)
 static void ShowIdentityQr(App *app)
 {
     if (!EnsureIdentity(app)) return;
-    PROTOCOL_CALL(app, device_id_format)(app->identity.fingerprint, app->deviceQr.id);
+    BEP_CALL(app, device_id_format)(app->identity.fingerprint, app->deviceQr.id);
     MemHandle code = DmGetResource('armc', 3);
     Boolean generated = false;
     if (code) {
@@ -1420,7 +1417,7 @@ static void StepDiscovery(App *app)
     if (count == 0) return;
     DiscoveryPeer peer;
     if (senderLength < sizeof(sender) || sender.family != netSocketAddrINET ||
-        !PROTOCOL_CALL(app, discovery_parse)(packet, count, sender.addr, &peer) ||
+        !BEP_CALL(app, discovery_parse)(packet, count, sender.addr, &peer) ||
         MemCmp(peer.id, app->identity.fingerprint, sizeof(peer.id)) == 0)
         return;
     UInt16 item = 0;
@@ -1431,7 +1428,7 @@ static void StepDiscovery(App *app)
     else if (StrCompare(peer.address, app->discovered[item].address) == 0) return;
     app->discovered[item] = peer;
     Char id[DEVICE_ID_TEXT_SIZE];
-    PROTOCOL_CALL(app, device_id_format)(peer.id, id);
+    BEP_CALL(app, device_id_format)(peer.id, id);
     id[7] = 0;
     StrPrintF(app->discoveryRows[item], "%s  %s", id, peer.address);
     app->discoveryChoices[item] = app->discoveryRows[item];
@@ -1491,11 +1488,11 @@ static Boolean SavePeer(App *app)
     UInt8 digest[32];
     uint32_t ip;
     uint16_t port;
-    if (!address || !PROTOCOL_CALL(app, peer_parse_address)(address, &ip, &port)) {
+    if (!address || !BEP_CALL(app, peer_parse_address)(address, &ip, &port)) {
         ShowNotice("Enter an IPv4 address or find a LAN peer.");
         return false;
     }
-    if (!id || !PROTOCOL_CALL(app, device_id_parse)(id, digest) ||
+    if (!id || !BEP_CALL(app, device_id_parse)(id, digest) ||
         MemCmp(digest, app->identity.fingerprint, sizeof(digest)) == 0) {
         ShowNotice("Enter the peer's Device ID.");
         return false;
@@ -1606,7 +1603,7 @@ static Boolean VersionsEvent(App *app, const EventType *event)
         return true;
     }
     const Char *path = FldGetTextPtr(Object(VersionPathField));
-    if (!storage_path_valid(path)) {
+    if (!SD_CALL(app, storage_path_valid)(path)) {
         ShowNotice("Enter a file path relative to this folder.");
         return true;
     }
@@ -1617,17 +1614,17 @@ static Boolean VersionsEvent(App *app, const EventType *event)
     }
     const FolderDestination *folder = &app->prefs.folders[app->selectedFolder].saved;
     PalmStorage store;
-    storage_init(&store);
-    StorageResult result = folder->bound ? storage_open(&store, folder->destination,
+    SD_CALL(app, storage_init)(&store);
+    StorageResult result = folder->bound ? SD_CALL(app, storage_open)(&store, folder->destination,
         &folder->binding) : storageNoCard;
     if (result == storageOk) {
         if (button == VersionRestoreButton) {
-            result = storage_version_restore(&store, path, app->versionStamp,
+            result = SD_CALL(app, storage_version_restore)(&store, path, app->versionStamp,
                 FldGetTextPtr(Object(VersionCopyField)));
             if (result == storageOk) ShowNotice("Version saved to the new path.");
         } else {
             UInt32 found;
-            result = storage_version_find(&store, path,
+            result = SD_CALL(app, storage_version_find)(&store, path,
                 button == VersionOlderButton ? app->versionStamp : 0, &found);
             if (result == storageOk && found) {
                 app->versionStamp = found;
@@ -1642,8 +1639,8 @@ static Boolean VersionsEvent(App *app, const EventType *event)
             }
         }
     }
-    storage_close(&store);
-    if (result != storageOk) ShowNotice(storage_error_text(result));
+    SD_CALL(app, storage_close)(&store);
+    if (result != storageOk) ShowNotice(SD_CALL(app, storage_error_text)(result));
     return true;
 }
 
@@ -1666,7 +1663,7 @@ static Boolean SettingsEvent(App *app, EventPtr event)
         return true;
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == SettingsStylusCheckbox) {
-            UI_CALL(app, activity_allow_stylus_seed)(app, CtlGetValue(Object(SettingsStylusCheckbox)));
+            BEP_CALL(app, activity_allow_stylus_seed)(app, CtlGetValue(Object(SettingsStylusCheckbox)));
             return true;
         }
         if (event->data.ctlSelect.controlID == SettingsDoneButton) {
@@ -1735,7 +1732,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, folder->saved.id);
             SetField(DestinationField, folder->saved.destination);
         }
-        UI_CALL(app, sd_picker_cards)(app);
+        SD_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1744,7 +1741,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, app->offeredFolder.id);
             app->applyOffer = false;
         }
-        UI_CALL(app, sd_picker_cards)(app);
+        SD_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1766,7 +1763,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
     }
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == PickDestinationButton) {
-            UI_CALL(app, sd_picker_open)(app, FldGetTextPtr(Object(DestinationField)));
+            SD_CALL(app, sd_picker_open)(app, FldGetTextPtr(Object(DestinationField)));
             return true;
         }
         if (event->data.ctlSelect.controlID == BrowseOffersButton) {
@@ -1906,7 +1903,7 @@ static Boolean FormEvent(EventPtr event)
     switch (FrmGetActiveFormID()) {
     case HistoryForm:
     case ScheduleForm:
-        return UI_CALL(app, activity_form)(app, event);
+        return BEP_CALL(app, activity_form)(app, event);
     case AboutForm:
         if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
             FrmDrawForm(FrmGetActiveForm());
@@ -1927,7 +1924,7 @@ static Boolean FormEvent(EventPtr event)
     case DiscoveryForm: return DiscoveryEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
-    case SdPickerForm: return UI_CALL(app, sd_picker_event)(app, event, ApplyDestination);
+    case SdPickerForm: return SD_CALL(app, sd_picker_event)(app, event, ApplyDestination);
     case OffersForm: return OffersEvent(app, event);
     case ReportForm: return ReportEvent(app, event);
     default: return MainEvent(app, event);
@@ -2112,21 +2109,36 @@ static void EventLoop(App *app)
     } while (true);
 }
 
+static const UInt8 *LockSegment(UInt16 id, MemHandle *handle)
+{
+    *handle = DmGetResource('ps68', id);
+    if (!*handle) return NULL;
+    const UInt8 *base = MemHandleLock(*handle);
+    if (!base) DmReleaseResource(*handle);
+    return base;
+}
+
+static void UnlockSegment(MemHandle handle)
+{
+    MemHandleUnlock(handle);
+    DmReleaseResource(handle);
+}
+
 UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
 {
     (void)launchFlags;
+    MemHandle bepHandle, storageHandle;
     if (command == sysAppLaunchCmdAlarmTriggered || command == sysAppLaunchCmdSystemReset ||
         command == sysAppLaunchCmdTimeChange) {
-        MemHandle handle = DmGetResource('ps68', 1);
-        if (handle) {
-            const UInt8 *ui = MemHandleLock(handle);
+        const UInt8 *bep = LockSegment(BepSegmentID, &bepHandle);
+        if (bep) {
             UInt32 state;
             if (FtrGet(APP_CREATOR, APP_STATE, &state) != errNone) state = 0;
-            if (ui) {
-                UI_CALL_AT(ui, activity_alarm)((App *)state, command, commandPBP);
-                MemHandleUnlock(handle);
-            }
-            DmReleaseResource(handle);
+            /* Reset and time-change launches have different parameter blocks. */
+            SysAlarmTriggeredParamType *alarm =
+                command == sysAppLaunchCmdAlarmTriggered ? commandPBP : NULL;
+            BEP_CALL_AT(bep, activity_alarm)((App *)state, command, alarm);
+            UnlockSegment(bepHandle);
         }
         return errNone;
     }
@@ -2141,15 +2153,15 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
     App *app = MemPtrNew(sizeof(*app));
     if (!app) return memErrNotEnoughSpace;
     MemSet(app, sizeof(*app), 0);
-    app->uiHandle = DmGetResource('ps68', 1);
-    if (app->uiHandle) app->ui = MemHandleLock(app->uiHandle);
-    if (!app->ui) {
-        if (app->uiHandle) DmReleaseResource(app->uiHandle);
+    app->code.bep = LockSegment(BepSegmentID, &bepHandle);
+    if (app->code.bep) app->code.storage = LockSegment(StorageSegmentID, &storageHandle);
+    if (!app->code.storage) {
+        if (app->code.bep) UnlockSegment(bepHandle);
         MemPtrFree(app);
         return dmErrResourceNotFound;
     }
     LoadPrefs(app);
-    UI_CALL(app, activity_load)(app);
+    BEP_CALL(app, activity_load)(app);
     UInt16 namesSize = sizeof(app->names);
     if (PrefGetAppPreferences(APP_CREATOR, NAMES_PREF, &app->names, &namesSize, true)
             != NAMES_PREF_VERSION || namesSize != sizeof(app->names))
@@ -2171,24 +2183,27 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
         !app->identity.privateKeyLength)
         MemSet(&app->identity, sizeof(app->identity), 0);
 
-    UInt16 cardNo;
-    LocalID db;
-    Boolean unmount = false, mount = false, wake = false;
-    if (SysCurAppDatabase(&cardNo, &db) == errNone) {
-        unmount = SysNotifyRegister(cardNo, db, sysNotifyVolumeUnmountedEvent,
-            CardNotify, sysNotifyNormalPriority, app) == errNone;
-        mount = SysNotifyRegister(cardNo, db, sysNotifyVolumeMountedEvent,
-            CardNotify, sysNotifyNormalPriority, app) == errNone;
-        wake = SysNotifyRegister(cardNo, db, sysNotifyLateWakeupEvent,
-            WakeNotify, sysNotifyNormalPriority, app) == errNone;
-    }
     if (FtrSet(APP_CREATOR, APP_STATE, (UInt32)app) == errNone) {
+        UInt16 cardNo;
+        LocalID db;
+        Boolean unmount = false, mount = false, wake = false;
+        if (SysCurAppDatabase(&cardNo, &db) == errNone) {
+            unmount = SysNotifyRegister(cardNo, db, sysNotifyVolumeUnmountedEvent,
+                CardNotify, sysNotifyNormalPriority, app) == errNone;
+            mount = SysNotifyRegister(cardNo, db, sysNotifyVolumeMountedEvent,
+                CardNotify, sysNotifyNormalPriority, app) == errNone;
+            wake = SysNotifyRegister(cardNo, db, sysNotifyLateWakeupEvent,
+                WakeNotify, sysNotifyNormalPriority, app) == errNone;
+        }
         SetStatus(app, app->prefs.count ? (app->presencePeer ? "Auto sync is enabled." :
             "Tap Sync All when ready.") :
             app->prefs.peerCount ? "Add a folder in the Folders tab." :
             "Open Options > Settings to get started.");
         FrmGotoForm(MainForm);
         EventLoop(app);
+        if (mount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeMountedEvent, sysNotifyNormalPriority);
+        if (unmount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeUnmountedEvent, sysNotifyNormalPriority);
+        if (wake) SysNotifyUnregister(cardNo, db, sysNotifyLateWakeupEvent, sysNotifyNormalPriority);
         if (app->historyRun.started) HistoryFinish(app, syncResultStopped);
         if (app->job) sync_free(app->job);
         if (app->offersJob) sync_free(app->offersJob);
@@ -2199,12 +2214,9 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags)
         FrmCloseAllForms();
         FtrUnregister(APP_CREATOR, APP_STATE);
     }
-    if (mount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeMountedEvent, sysNotifyNormalPriority);
-    if (unmount) SysNotifyUnregister(cardNo, db, sysNotifyVolumeUnmountedEvent, sysNotifyNormalPriority);
-    if (wake) SysNotifyUnregister(cardNo, db, sysNotifyLateWakeupEvent, sysNotifyNormalPriority);
     MemSet(&app->identity, sizeof(app->identity), 0);
-    MemHandleUnlock(app->uiHandle);
-    DmReleaseResource(app->uiHandle);
+    UnlockSegment(storageHandle);
+    UnlockSegment(bepHandle);
     MemPtrFree(app);
     return errNone;
 }

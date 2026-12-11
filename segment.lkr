@@ -1,0 +1,15 @@
+ENTRY(segment_vectors)
+SECTIONS
+{
+    . = 0;
+    .text : {
+        KEEP(*(.vectors))
+        *(.text .text.* .rodata .rodata.*)
+    }
+    .data : { *(.data .data.* .got .got.*) }
+    .bss : { *(.bss .bss.* COMMON) }
+    /DISCARD/ : { *(.debug*) *(.comment) *(.note*) *(.eh_frame*) }
+}
+ASSERT(segment_vectors == 0, "68K segment entry table must be at resource start")
+ASSERT(SIZEOF(.text) < 32768, "68K segment entry branches exceed signed 16-bit range")
+ASSERT(SIZEOF(.data) + SIZEOF(.bss) == 0, "68K segment must be self-contained")
