@@ -42,7 +42,7 @@
 #define SetupAlert 1101
 #define AppName 1000
 #define AppVersion 1000
-#define AppVersionText "0.4.0"
+#define AppVersionText "0.5.0"
 
 #define StylusButton 1110
 #define StylusForm 1111
