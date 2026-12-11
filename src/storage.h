@@ -66,7 +66,7 @@ typedef struct {
     struct StorageScanCache *scanCache;
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
-    UInt32 writeTicks, writeHashTicks;
+    UInt32 writeTicks, writeHashTicks, stagedBytes;
 #endif
 } PalmStorage;
 
@@ -124,9 +124,10 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
                                  UInt32 firstBlockSize);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
-/* Read at most one slice from the exclusively open original. Repeat with
- * the same block and scratch on storageChecking. Only storageMissing
- * authorizes a peer request. A late local edit returns storageConflict. */
+/* Read at most one slice from the exclusively open original. Pass NULL for
+ * expected at block start to skip a known mismatch. Repeat with the same
+ * block and scratch on storageChecking. Only storageMissing authorizes a
+ * peer request. A late local edit returns storageConflict. */
 StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy,
                                       UInt32 offset, UInt32 size, const UInt8 expected[32],
                                       UInt8 *buffer, UInt16 capacity);

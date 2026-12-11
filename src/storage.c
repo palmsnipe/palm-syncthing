@@ -1452,6 +1452,7 @@ static StorageResult stage_slice(PalmStorage *store, const void *data, UInt32 le
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 writeDone = TimGetTicks();
     store->writeTicks += writeDone - started;
+    if (error == errNone) store->stagedBytes += length;
 #endif
     if (error == errNone) {
         if (blockHash)
@@ -1500,11 +1501,12 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
         if (result != storageOk) return result;
         return store->written == offset ? storageMissing : storageOk;
     }
-    if (store->written - offset >= size) return storageIo;
+    if (store->written - offset >= size || (!expected && store->written != offset)) return storageIo;
     Boolean prefix = store->originalCheck == checkPrefix;
     if (store->written == offset) {
         if (!store->previous) return storageMissing;
-        if (offset >= store->previousSize || size > store->previousSize - offset ||
+        /* A known mismatch skips staging, never the original-file check. */
+        if (!expected || offset >= store->previousSize || size > store->previousSize - offset ||
             (!offset && size == store->previousSize &&
              !digest_equal(expected, store->previousDigest))) {
             if (!prefix) return storageMissing;

@@ -43,6 +43,8 @@ SCAN_FIELDS = ("scan_ticks", "scan_read_ticks", "scan_hash_ticks", "scan_stage_t
 SCHEMAS = {7: FIELDS, 8: FIELDS + SCAN_FIELDS, 9: FIELDS + SCAN_FIELDS + ("scan_index_ticks",)}
 SCHEMAS[10] = SCHEMAS[9] + ("deferred_bytes", "scan_block_bytes", "check_bytes", "reuse_bytes")
 SCHEMAS[11] = SCHEMAS[10] + ("combined_bytes",)
+SCHEMAS[12] = SCHEMAS[11] + ("staged_bytes",)
+SCHEMAS[13] = SCHEMAS[12] + ("known_changed_bytes",)
 
 
 def digest(path):
@@ -141,11 +143,11 @@ def make_share(share, workload="standard"):
     return sizes
 
 
-def change_block(share, block):
+def change_blocks(share, block, count):
     path = share / DELTA_FILE
     with path.open("r+b") as stream:
         stream.seek(block * DELTA_BLOCK)
-        stream.write(random.Random(1).randbytes(DELTA_BLOCK))
+        stream.write(random.Random(1).randbytes(DELTA_BLOCK * count))
     os.utime(path, (DELTA_MTIME + 60, DELTA_MTIME + 60))
 
 
@@ -260,7 +262,7 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
     expected_bytes = total_bytes if downloading else 0
     if args.workload == "delta":
         if phase == "changed" and not args.delta_baseline:
-            expected_bytes = DELTA_BLOCK
+            expected_bytes = DELTA_BLOCK * args.delta_count
         if row["blocks"] != expected_bytes // DELTA_BLOCK:
             raise ValueError(f"unexpected network block count for {phase}: {row}")
     if (row["downloaded"], row["unchanged"], row["bytes"]) != (
@@ -276,13 +278,23 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
         raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
     if args.workload == "delta" and "check_bytes" in row:
         checked = total_bytes if phase == "changed" or (not cold and not args.send_receive) else 0
-        copied = total_bytes if phase == "changed" else 0
+        # The fixture retains the peer index and every block has the same
+        # geometry. Every replaced block should be identifiable from history.
+        history = "known_changed_bytes" in row
+        skipped = expected_bytes if history and phase == "changed" else 0
+        if row.get("known_changed_bytes", 0) != skipped:
+            raise ValueError(f"unexpected bytes skipped using prior block hashes: {row}")
+        copied = total_bytes - skipped if phase == "changed" else 0
         if (row["check_bytes"], row["reuse_bytes"], row["scan_block_bytes"]) != (checked, copied, 0):
             raise ValueError(f"unexpected SD verification or block hashing for {phase}: {row}")
         if "combined_bytes" in row:
-            combined = (args.delta_block + 1) * DELTA_BLOCK if phase == "changed" else 0
+            # Without history the first mismatch is also read and staged.
+            prefix_blocks = args.delta_block if history else args.delta_block + 1
+            combined = prefix_blocks * DELTA_BLOCK if phase == "changed" else 0
             if row["combined_bytes"] != combined:
                 raise ValueError(f"unexpected number of shared verification and reuse bytes: {row}")
+    if "staged_bytes" in row and row["staged_bytes"] != expected_bytes + row["reuse_bytes"]:
+        raise ValueError(f"unexpected temporary file write count for {phase}: {row}")
     return {"case": phase, **row, "host_seconds": round(wall, 3)}
 
 
@@ -312,7 +324,7 @@ def run(args):
                                                                cwd=ROOT))})
         if delta:
             metadata.update(delta_baseline=args.delta_baseline, changed_block=args.delta_block,
-                            block_bytes=DELTA_BLOCK)
+                            changed_blocks=args.delta_count, block_bytes=DELTA_BLOCK)
         (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
         for key in ("prc", "library"):
             shutil.copyfile(getattr(args, key), work / f"{key}.prc")
@@ -352,7 +364,7 @@ def run(args):
                                 # Retain the index within a trial. A new initial scan of the
                                 # edited share completes before we start measuring the Palm.
                                 stop(server)
-                                change_block(share, args.delta_block)
+                                change_blocks(share, args.delta_block, args.delta_count)
                                 server = start_server(args, home, server_log)
                             row = measure(args, emulator, phase, work, share, sizes, server_log)
                             if not rows:
@@ -401,7 +413,9 @@ def main():
     parser.add_argument("--delta-baseline", action="store_true",
                         help="expect the pre-optimization PRC to download all 64 blocks on the changed pass")
     parser.add_argument("--delta-block", type=int,
-                        help="zero-based block to replace for --workload delta (default 32)")
+                        help="first zero-based block to replace (default 32, or 0 for multi-block edits)")
+    parser.add_argument("--delta-count", type=int,
+                        help="number of consecutive blocks to replace for --workload delta (default 1)")
     parser.add_argument("--send-receive", action="store_true",
                         help="require a fixture already set to Send & Receive on the Palm")
     parser.add_argument("--runs", type=int, default=3)
@@ -409,10 +423,14 @@ def main():
     args = parser.parse_args()
     if args.delta_baseline and args.workload != "delta":
         parser.error("--delta-baseline requires --workload delta")
+    if args.workload != "delta" and (args.delta_block is not None or args.delta_count is not None):
+        parser.error("--delta-block and --delta-count require --workload delta")
+    if args.delta_count is None:
+        args.delta_count = 1
     if args.delta_block is None:
-        args.delta_block = DELTA_BLOCKS // 2
-    elif args.workload != "delta" or not 0 <= args.delta_block < DELTA_BLOCKS:
-        parser.error("--delta-block requires --workload delta and a block from 0 through 63")
+        args.delta_block = DELTA_BLOCKS // 2 if args.delta_count == 1 else 0
+    if args.delta_count < 1 or args.delta_block < 0 or args.delta_block + args.delta_count > DELTA_BLOCKS:
+        parser.error("the replacement must cover at least one block within blocks 0 through 63")
     if args.send_limit_kib < 0:
         parser.error("--send-limit-kib must be nonnegative")
     if min(args.mips, args.runs, args.timeout, args.port) < 1 or args.port > 65535:

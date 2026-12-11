@@ -22,6 +22,11 @@ typedef struct {
     uint64_t advertised;
 } ManifestEntry;
 
+/* A read-only view into an earlier entry in the append-only peer index. */
+typedef struct {
+    UInt32 start, count;
+} ManifestBlocks;
+
 typedef struct {
     FileRef file;
     ManifestLink *links; /* Optional zeroed cache owned by the folder pass. */
@@ -56,6 +61,11 @@ Boolean manifest_end_file(Manifest *manifest, const BepFile *file);
 ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry);
 void manifest_rewind(Manifest *manifest);
 Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block);
+void manifest_previous_blocks(Manifest *manifest, const ManifestEntry *entry,
+                              const PalmStorage *store, ManifestBlocks *previous);
+/* Only a mismatch can skip a candidate. A match still requires checking the SD bytes. */
+Boolean manifest_block_differs(const Manifest *manifest, const ManifestBlocks *previous,
+                               UInt32 index, const BepBlock *block);
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId);
 /* A peer can send a newer index entry before requesting its last verified
  * copy. Select the latest entry actually offered in this session. */

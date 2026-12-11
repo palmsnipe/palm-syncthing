@@ -61,6 +61,7 @@ typedef struct {
     UInt32 applyEnd, through;
     ManifestEntry entry;
     BepBlock block;
+    ManifestBlocks previousBlocks;
     StorageBlockCopy blockCopy;
     Sha256 blockList;
     UInt32 blockNumber, blockReceived, advertisedBlocks;
@@ -78,7 +79,7 @@ typedef struct {
     UInt32 fileReadyEventTicks, fileBlockedEventTicks, fileTlsStalls;
     UInt32 downloadReadCalls;
     UInt32 scanTicks, scanReadTicks, scanHashTicks, scanStageTicks, scanCompareTicks;
-    UInt32 scanReads, scanBytes, scanIndexTicks, deferredBytes, scanBlockBytes;
+    UInt32 scanReads, scanBytes, scanIndexTicks, deferredBytes, scanBlockBytes, knownChangedBytes;
     UInt32 localOpenTicks, deleteTicks, replayTicks, applyTicks, fileBeginTicks;
     uint64_t bytes;
 #endif
@@ -559,8 +560,16 @@ static Boolean NextBlock(SyncJob *job)
     }
 
     if (storage->previous) {
+        const UInt8 *candidate = block->hash;
+        if (!transfer->copying && SD_CALL(job, manifest_block_differs)(&transfer->manifest,
+                &transfer->previousBlocks, transfer->blockNumber, block)) {
+            candidate = NULL;
+#ifdef PALMSYNCTHING_BENCHMARK
+            transfer->knownChangedBytes += block->size;
+#endif
+        }
         StorageResult result = SD_CALL(job, storage_file_reuse_step)(storage, &transfer->blockCopy,
-            (UInt32)block->offset, block->size, block->hash, job->recordRx ? job->recordRx : job->rx,
+            (UInt32)block->offset, block->size, candidate, job->recordRx ? job->recordRx : job->rx,
             job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx));
         transfer->copying = result == storageChecking;
         if (transfer->copying) return true;
@@ -1032,6 +1041,8 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
         transfer->blockNumber = 0;
         if (transfer->storage.previous) {
             EnsureRecordBuffer(job);
+            SD_CALL(job, manifest_previous_blocks)(&transfer->manifest, &transfer->entry,
+                &transfer->storage, &transfer->previousBlocks);
             SD_CALL(job, sha256_init)(&transfer->blockList);
             /* Start the first candidate read on the next event-loop slice. */
             transfer->block.offset = 0;
@@ -2324,8 +2335,9 @@ static void SaveBenchmark(const SyncJob *job)
         transfer->scanBytes, transfer->local.scannedFiles, transfer->localOpenTicks,
         transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
         transfer->fileBeginTicks, transfer->uploads, transfer->scanIndexTicks);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
-        transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes);
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
+        transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes,
+        transfer->storage.stagedBytes, transfer->knownChangedBytes);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;

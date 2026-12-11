@@ -252,6 +252,11 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
         lines = sync_all(emulator, server_log, args.timeout)
         requests[label] = block_requests(lines, folder, name)
         screenshot(emulator, args.output, f"delta-{label}")
+        if local is not None:
+            if source.read_bytes() != revision:
+                raise RuntimeError(f"{label}: the desktop revision changed during a conflict")
+            if block_requests(lines, folder, "sibling.txt") != 1:
+                raise RuntimeError(f"{label}: expected one request for the new sibling")
         files[name] = revision if local is None else local
         emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
         with mount_card(image, mount, readonly=True):
@@ -286,15 +291,24 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
     replaced = rng.randbytes(len(first))
     sync("replace", replaced, first)
     sync("empty", b"", replaced)
-    archive = sync("refill", first, b"")
+    refilled = rng.randbytes(10 * block + 117)
+    sync("refill", refilled, b"")
+    # Change blocks 0, 3, 7, 8 and the short final block. The Palm must
+    # resume reuse across gaps as well as handle consecutive misses.
+    scattered = refilled
+    for offset in (0, 3 * block + 17, 8 * block - 1, 8 * block, len(refilled) - 1):
+        scattered = edit_byte(scattered, offset)
+    archive = sync("scattered", scattered, refilled)
 
     # Start each conflict from the same verified card. The local edit is
-    # either beyond the first mismatching block or outside the new file.
+    # beyond all changed blocks or outside the new file.
     baseline = work / "before-conflicts.img"
     image.rename(baseline)
-    local = edit_byte(first, len(first) - 1)
-    for label, revision in (("conflict", edit_byte(first, block + 9)),
-                            ("truncate-conflict", first[:block + 117])):
+    local = edit_byte(scattered, len(scattered) - 1)
+    multi = edit_byte(edit_byte(scattered, 0), 8 * block + 9)
+    for label, revision in (("conflict", edit_byte(scattered, block + 9)),
+                            ("multi-conflict", multi),
+                            ("truncate-conflict", scattered[:block + 117])):
         card = work / f"{label}.img"
         shutil.copyfile(baseline, card)
         with mount_card(card, mount):
@@ -309,11 +323,12 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
         # A fresh sibling proves that the rest of the folder still synced.
         files["sibling.txt"] = f"desktop update alongside {label}\n".encode()
         (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
-        if sync(label, revision, b"", local=local) != archive:
+        if sync(label, revision, refilled, local=local) != archive:
             raise RuntimeError(f"{label}: a conflict replaced the archived revision")
     (args.output / "delta-requests.json").write_text(json.dumps(requests, indent=2) + "\n")
     wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
-              "replace": 3, "empty": 0, "refill": 3, "conflict": 0, "truncate-conflict": 0}
+              "replace": 3, "empty": 0, "refill": 11, "scattered": 5,
+              "conflict": 0, "multi-conflict": 0, "truncate-conflict": 0}
     if requests != wanted:
         raise RuntimeError(f"Unexpected BEP block requests: {requests}, expected {wanted}")
 

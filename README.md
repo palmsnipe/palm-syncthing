@@ -238,13 +238,19 @@ folders, a remote rename downloads the new path and leaves the old path on the c
 The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
 
-When the peer updates a file at the same path, the Palm checks the original
-SD file against its last synced digest. As it reads, it can also check blocks
-at the same offsets against the peer's SHA-256 hashes and stage them in a
-temporary file. At the first difference it rewinds the temporary file to
-that block and finishes checking the original, including any tail the peer
-removed. A local edit stops replacement before the Palm requests any blocks
-for that file or archives the original.
+When the peer updates a file at the same path, the Palm looks for the
+installed revision in its saved peer index. If two blocks at the same
+offset and length have different SHA-256 hashes, the Palm skips writing
+the old block to the temporary file. It still checks the bytes of every
+block it reuses. If the old hashes are unavailable or the block boundaries
+changed, it stages candidate blocks and rewinds the temporary file on a
+mismatch.
+
+The Palm checks the entire original SD file against its last synced digest,
+including any tail the peer removed. Until the first difference, the same
+reads can also supply blocks for the temporary file. A local edit stops
+replacement before the Palm requests any blocks for that file or archives
+the original.
 
 The Palm downloads only missing or different blocks. Insertions that shift
 data and renames can still require a full download. Keep enough free space
@@ -367,7 +373,8 @@ Use `--versioning --versioning-mode` with
 `simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
 `--delta-test` counts requests from the Palm in the desktop log and checks the SD file
 and Trash Can archive after edits, growth, truncation, full replacement,
-emptying, and refilling. It also checks that a local edit after a mismatched
+emptying, and refilling. It covers consecutive and scattered changes,
+including a short final block. It also checks that a local edit after a mismatched
 block or in a truncated tail preserves the file and archive, leaves no
 temporary files or journal, and lets a sibling file sync.
 `--device-name` checks that the Palm sends its saved name after relaunch.
@@ -392,8 +399,10 @@ archiving and verifies that recovery can finish the deletion and restore the old
 It checks that a failed SD read leaves the index available for retry, that
 failed restores clean up their temporary files, and that a remote deletion
 cannot remove a file through a differently capitalized parent directory.
-For delta downloads it tests cancellation, short reads during staging and
-tail verification, a short write, a failed rewind, and interrupted publication.
+For delta downloads it checks that known mismatches cause no speculative
+writes and that missing or unreadable history falls back to checking the SD
+copy. It tests cancellation, short reads during staging and tail verification,
+a short write, a failed rewind, and interrupted publication.
 It also checks recovery when the shorter replacement is fully staged but
 the discarded tail of the original has yet to be verified.
 
@@ -439,9 +448,11 @@ empty share before saving the fixture. Use `--send-receive` with one of these
   of hashing the first and second 128 KiB blocks during local scans.
 - `--workload large-files` uses eight 1 MiB files.
 - `--workload delta` uses one 8 MiB file and adds a third sync after changing
-  one 128 KiB block in the middle. Use `--delta-block` to choose a block
-  from 0 through 63 (default 32). It requires exactly one downloaded block
-  on that pass. Add `--delta-baseline` when testing an older build that
+  one 128 KiB block in the middle. Set `--delta-count` to replace several
+  consecutive blocks. Use `--delta-block` to choose the first block from 0
+  through 63 (default 32 for one block, 0 for multiple blocks). The runner
+  requires exactly the changed blocks to be downloaded on that pass.
+  Add `--delta-baseline` when testing an older build that
   downloads all 64 blocks. Use `--send-limit-kib 256` to limit the desktop
   peer to 256 KiB/s, including on loopback.
 
@@ -465,6 +476,10 @@ read for the original-file check and for staging candidate blocks, respectively.
 Schema 11 adds `combined_bytes` for reads serving both purposes. To count
 file data read by the scan, check, and reuse steps, use
 `scan_bytes + check_bytes + reuse_bytes - combined_bytes`.
+Schema 12 adds `staged_bytes`, the bytes written to temporary download
+files, including any bytes later overwritten. Schema 13 adds
+`known_changed_bytes`, the bytes the Palm avoided staging from the old file
+by comparing the two indexed block hashes.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -494,6 +509,8 @@ The [follow-up scan benchmark](docs/benchmarks/tx-delta-scans) measures
 the effect of skipping redundant SD reads and upload hashes.
 The [combined verification benchmark](docs/benchmarks/tx-combined-verification)
 compares edits to the first, middle, and last blocks.
+The [multi-block replacement benchmark](docs/benchmarks/tx-multiblock)
+measures temporary writes when replacing 1, 8, 32, or all 64 blocks.
 
 ## License
 

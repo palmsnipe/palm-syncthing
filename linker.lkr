@@ -23,6 +23,8 @@ SECTIONS
         *job.o(.text.sync_*)
         *libc.a:*(.text .text.*)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
+        /* Keep the standalone VFS probe in range of the startup branch. */
+        *storage_probe.o(.text.PilotMain)
         *(.text .text.*)
     } > main
     .trash : { *(.init) *(.init.*) *(.fini) *(.fini.*) *(*.macsbug) } > trash

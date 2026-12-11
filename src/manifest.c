@@ -352,6 +352,44 @@ Boolean manifest_block(const Manifest *manifest, UInt32 index, BepBlock *block)
         index * sizeof(*block), block, sizeof(*block));
 }
 
+/* A peer may have sent several revisions since we installed this file. Match
+ * the catalog's ordered block digest, not just the most recent path. Never
+ * change the cursor used to fetch and advertise the incoming revision. */
+void manifest_previous_blocks(Manifest *manifest, const ManifestEntry *entry,
+                              const PalmStorage *store, ManifestBlocks *previous)
+{
+    previous->count = 0;
+    if (store->originalCheck != checkPrefix || !entry->older) return;
+    UInt32 hash = PathHash(entry->file.name);
+    UInt32 offset = entry->older;
+    while (offset) {
+        ManifestEntry prior;
+        UInt32 older;
+        Boolean possible;
+        if (!ReadLink(manifest, offset, hash, &prior, &older, &possible)) return;
+        if (possible && prior.usable && prior.file.type == BEP_REGULAR &&
+            !prior.file.deleted && !prior.file.invalid && !prior.file.encrypted &&
+            prior.file.size == store->previousSize &&
+            StrCompare(prior.file.name, entry->file.name) == 0 &&
+            MemCmp(prior.version, store->previousVersion, sizeof(prior.version)) == 0) {
+            previous->start = offset + sizeof(prior);
+            previous->count = prior.blocks;
+            return;
+        }
+        offset = older;
+    }
+}
+
+Boolean manifest_block_differs(const Manifest *manifest, const ManifestBlocks *previous,
+                               UInt32 index, const BepBlock *block)
+{
+    BepBlock prior;
+    return index < previous->count &&
+        ReadAt(manifest->file, previous->start + index * sizeof(prior), &prior, sizeof(prior)) &&
+        prior.hash_valid && prior.offset == block->offset && prior.size == block->size &&
+        MemCmp(prior.hash, block->hash, sizeof(prior.hash)) != 0;
+}
+
 static Boolean FindEntry(Manifest *manifest, const Char *path, ManifestEntry *entry,
                          Boolean *found, uint64_t advertised)
 {

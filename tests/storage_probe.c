@@ -210,6 +210,49 @@ done:
     return error;
 }
 
+static UInt16 check_known_changes(PalmStorage *store)
+{
+    const Char *path = "known.bin", *full = "/" PROBE_DESTINATION "/known.bin";
+    const Char *old = "aaabbbcccdd", *next = "aaa111222dd";
+    UInt8 version[32], hash[32], buffer[3];
+    StorageBlockCopy copy;
+    UInt16 error = 0;
+    CHECK(begin(store, path, old, 1) == storageOk && storage_file_finish(store) == storageOk, 193);
+    MemSet(version, sizeof(version), 2);
+    CHECK(storage_file_begin(store, path, 11, version, false, 3) == storageOk, 194);
+    /* A known miss at offset zero cannot bypass a failed original read. */
+    CHECK(storage_file_reuse_step(store, &copy, 0, 3, NULL, buffer, 3) == storageChecking &&
+          !store->written && !store->previousOffset, 195);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_READ) == errNone &&
+          storage_file_reuse_step(store, &copy, 0, 3, NULL, buffer, 3) == storageIo &&
+          !store->stageStarted && contents(store->volume, full, old), 196);
+
+    CHECK(storage_file_begin(store, path, 11, version, false, 3) == storageOk, 197);
+    palm_sha256_digest(&store->nativeHash, next, 3, hash);
+    CHECK(storage_file_reuse_step(store, &copy, 0, 3, hash, buffer, 3) == storageOk, 198);
+    /* Fail any speculative VFS write, including one followed by a rewind. */
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE) == errNone, 204);
+    CHECK(storage_file_reuse_step(store, &copy, 3, 3, NULL, buffer, 3) == storageChecking &&
+          store->previousOffset == 3 && storage_file_write(store, next + 3, 3, NULL) == storageIo, 199);
+    StorageResult result;
+    do {
+        result = storage_file_reuse_step(store, &copy, 3, 3, hash, buffer, 3);
+    } while (result == storageChecking);
+    CHECK(result == storageMissing && store->previousOffset == 11 &&
+          store->written == 3 && FtrUnregister(PROBE_CREATOR, PROBE_FAIL) == errNone, 200);
+    CHECK(storage_file_write(store, next + 3, 3, NULL) == storageOk &&
+          FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE) == errNone &&
+          storage_file_reuse_step(store, &copy, 6, 3, NULL, buffer, 3) == storageMissing &&
+          store->written == 6 && FtrUnregister(PROBE_CREATOR, PROBE_FAIL) == errNone, 201);
+    CHECK(storage_file_write(store, next + 6, 3, NULL) == storageOk, 202);
+    palm_sha256_digest(&store->nativeHash, next + 9, 2, hash);
+    CHECK(storage_file_reuse_step(store, &copy, 9, 2, hash, buffer, 3) == storageOk &&
+          storage_file_finish(store) == storageOk && contents(store->volume, full, next) &&
+          begin(store, path, next, 2) == storageUnchanged, 203);
+done:
+    return error;
+}
+
 static UInt16 check_truncated_prefix(PalmStorage *store, const StorageBinding *binding)
 {
     const Char *path = "prefix.bin", *full = "/" PROBE_DESTINATION "/prefix.bin";
@@ -335,6 +378,75 @@ done:
     return error;
 }
 
+static UInt16 check_previous_blocks(PalmStorage *store)
+{
+    UInt16 error = 0;
+    FileRef file;
+    Manifest index;
+    ManifestEntry entry = {.file = {.name_valid = 1, .size = 7, .block_size = 4}};
+    ManifestBlocks previous = {.count = 1};
+    BepBlock block = {.hash_valid = 1};
+    uint64_t sequence;
+    UInt32 entries;
+
+    CHECK(storage_spool_open(store, &file) == storageOk &&
+          manifest_open(&index, file, 0, 0, &sequence, &entries, NULL), 210);
+    StrCopy(entry.file.name, "blocks.bin");
+    store->originalCheck = checkPrefix;
+    store->previousSize = 7;
+    /* Only revision one was installed. Revision two differs in the first
+     * block, while revision three differs from one only in the short tail. */
+    for (UInt16 revision = 1; revision <= 3; ++revision) {
+        entry.file.sequence = revision;
+        manifest_begin_file(&index);
+        block.offset = 0;
+        block.size = 4;
+        block.hash[0] = revision == 2;
+        CHECK(manifest_add_block(&index, &block), 211);
+        block.offset = 4;
+        block.size = 3;
+        block.hash[0] = revision == 3;
+        CHECK(manifest_add_block(&index, &block) && manifest_end_file(&index, &entry.file) &&
+              manifest_next(&index, &entry) == manifestFile, 212);
+        if (revision == 1) {
+            MemMove(store->previousVersion, entry.version, sizeof(entry.version));
+            manifest_previous_blocks(&index, &entry, store, &previous);
+            CHECK(!previous.count, 213);
+        }
+    }
+    UInt32 current = index.current, next = index.next;
+    manifest_previous_blocks(&index, &entry, store, &previous);
+    CHECK(previous.count == 2 && manifest_block(&index, 0, &block) &&
+          !manifest_block_differs(&index, &previous, 0, &block), 214);
+    CHECK(manifest_block(&index, 1, &block) &&
+          manifest_block_differs(&index, &previous, 1, &block), 215);
+    --block.size;
+    CHECK(!manifest_block_differs(&index, &previous, 1, &block), 216);
+    ++block.size;
+    ++block.offset;
+    CHECK(!manifest_block_differs(&index, &previous, 1, &block), 217);
+    --block.offset;
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_READ) == errNone &&
+          !manifest_block_differs(&index, &previous, 1, &block) &&
+          manifest_block_differs(&index, &previous, 1, &block), 218);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_ENTRY_READ) == errNone, 219);
+    manifest_previous_blocks(&index, &entry, store, &previous);
+    CHECK(!previous.count && !manifest_block_differs(&index, &previous, 1, &block), 220);
+    manifest_previous_blocks(&index, &entry, store, &previous);
+    CHECK(previous.count == 2 && index.current == current && index.next == next &&
+          manifest_block_differs(&index, &previous, 1, &block), 221);
+    store->previousVersion[0] ^= 1;
+    manifest_previous_blocks(&index, &entry, store, &previous);
+    CHECK(!previous.count, 222);
+done:
+    store->originalCheck = checkDone;
+    store->previousSize = 0;
+    MemSet(store->previousVersion, sizeof(store->previousVersion), 0);
+    storage_spool_close(store);
+    (void)VFSFileDelete(store->volume, "/" PROBE_DESTINATION "/" SPOOL);
+    return error;
+}
+
 static UInt16 check_archive_pruning(PalmStorage *store)
 {
     Char directory[ARCHIVE_DIR_SIZE], path[ARCHIVE_FILE_SIZE];
@@ -424,9 +536,13 @@ static UInt16 exercise(void)
           store->catalogMask == CATALOG_COMPACT_MASK, 5);
     error = check_index_cache(store);
     if (error) goto done;
+    error = check_previous_blocks(store);
+    if (error) goto done;
     error = check_archive_pruning(store);
     if (error) goto done;
     error = check_block_reuse(store, &binding);
+    if (error) goto done;
+    error = check_known_changes(store);
     if (error) goto done;
     error = check_truncated_prefix(store, &binding);
     if (error) goto done;

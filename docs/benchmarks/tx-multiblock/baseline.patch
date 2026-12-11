@@ -1,0 +1,23 @@
+--- a/src/job.c
++++ b/src/job.c
+@@ -2326,4 +2326,5 @@
+         transfer->fileBeginTicks, transfer->uploads, transfer->scanIndexTicks);
+-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
+-        transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes);
++    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
++        transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes,
++        transfer->storage.stagedBytes);
+     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
+--- a/src/storage.c
++++ b/src/storage.c
+@@ -1454,2 +1454,3 @@
+     store->writeTicks += writeDone - started;
++    if (error == errNone) store->stagedBytes += length;
+ #endif
+--- a/src/storage.h
++++ b/src/storage.h
+@@ -68,3 +68,3 @@
+     UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
+-    UInt32 writeTicks, writeHashTicks;
++    UInt32 writeTicks, writeHashTicks, stagedBytes;
+ #endif
