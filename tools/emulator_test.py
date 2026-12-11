@@ -192,6 +192,7 @@ def sync_all(emulator, server_log, timeout):
                for line in lines):
         raise RuntimeError("Syncthing did not identify the connection as PalmSyncthing")
     time.sleep(0.6)  # Let the Palm consume the close and redraw before another tap.
+    return lines
 
 
 def verify_files(mount, expected):
@@ -222,6 +223,84 @@ def index_checkpoint(mount, destination):
     if not checkpoints:
         raise RuntimeError(f"{destination}: no persisted index checkpoint")
     return max(checkpoints), len(checkpoints)
+
+
+def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api_key):
+    folder, name = "test-a", "delta.bin"
+    destination, files = expected[folder]
+    source = shares[folder] / name
+    image, mount = work / "delta.img", work / "mount"
+    scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
+                   method="POST", data=b"", headers={"X-API-Key": api_key})
+    requests = {}
+
+    def sync(label, revision, previous=None, local=None):
+        source.write_bytes(revision)
+        with urlopen(scan, timeout=10):
+            pass
+        tap(emulator, 80, 24)  # Folders
+        lines = sync_all(emulator, server_log, args.timeout)
+        # Stock Syncthing's protocol trace logs each incoming BEP block request.
+        message = f'handle request for "{name}" in {folder} message'
+        requests[label] = sum(message in line for line in lines)
+        screenshot(emulator, args.output, f"delta-{label}")
+        files[name] = revision if local is None else local
+        emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
+        with mount_card(image, mount, readonly=True):
+            verify_files(mount, expected)
+            if previous is not None:
+                copies = list((mount / destination / ".stversions").glob("*/*"))
+                if len(copies) != 1 or copies[0].read_bytes() != previous:
+                    raise RuntimeError(f"{label}: expected the previous complete file in Trash Can")
+
+    def edit(data, offset):
+        return data[:offset] + bytes([data[offset] ^ 0xff]) + data[offset + 1:]
+
+    tap(emulator, 29, 58)  # First folder
+    tap(emulator, 62, 43)  # Edit
+    tap(emulator, 118, 132)
+    tap(emulator, 109, 100)  # Trash Can keeps the last complete revision
+    tap(emulator, 24, 149)
+    block = 128 * 1024
+    rng = random.Random(73)
+    original = rng.randbytes(2 * block + 257)
+    middle = edit(original, block + 13)
+    grown = middle + rng.randbytes(block + 384)
+    # The new partial tail is already present as a prefix of the old third block.
+    truncated = grown[:2 * block + 117]
+    first = edit(truncated, 0)
+    sync("initial", original)
+    sync("middle", middle, original)
+    sync("growth", grown, middle)
+    sync("truncate", truncated, grown)
+    sync("first", first, truncated)
+    replaced = rng.randbytes(len(first))
+    sync("replace", replaced, first)
+    sync("empty", b"", replaced)
+    sync("refill", first, b"")
+
+    # Change only the final byte on the card, then edit a different block on
+    # the desktop. A new sibling proves the folder still applied this update.
+    local = edit(first, len(first) - 1)
+    card = work / "local-edit.img"
+    shutil.copyfile(image, card)
+    with mount_card(card, mount):
+        target = mount / destination / name
+        target.write_bytes(local)
+        target.with_name("._" + name).unlink(missing_ok=True)
+    launch_app(emulator, "Launcher")
+    emulator.send("unmount", "no sd card mounted", timeout=1)
+    emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
+    time.sleep(2)
+    launch_app(emulator, "PalmSyncthing")
+    files["sibling.txt"] = b"desktop update alongside the conflict\n"
+    (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
+    sync("conflict", edit(first, block + 9), b"", local=local)
+    (args.output / "delta-requests.json").write_text(json.dumps(requests, indent=2) + "\n")
+    wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
+              "replace": 3, "empty": 0, "refill": 3, "conflict": 0}
+    if requests != wanted:
+        raise RuntimeError(f"Unexpected BEP block requests: {requests}, expected {wanted}")
 
 
 def test_versioning(args, emulator, work, server_log, shares, expected, gui_port, api_key):
@@ -893,7 +972,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         config = ET.parse(config_path)
         config.getroot().find(f"device[@id='{palm_id}']").set("compression", "metadata")
         config.write(config_path, encoding="utf-8")
-    if args.presence or args.versioning or args.send_receive:
+    if args.presence or args.versioning or args.send_receive or args.delta_test:
         path = home / "config.xml"
         config = ET.parse(path)
         gui = config.getroot().find("gui")
@@ -937,7 +1016,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         add_folders(emulator)
         screenshot(emulator, output, "folders")
     env = None
-    if args.compression == "metadata":
+    if args.compression == "metadata" or args.delta_test:
         env = {**os.environ, "STTRACE": "protocol"}
     with server_log.open("w") as log:
         server = subprocess.Popen([args.syncthing, "serve", f"--home={home}",
@@ -975,7 +1054,9 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
                 screenshot(emulator, output, "upgraded-folders")
                 (output / "upgrade-result.txt").write_text(
                     "Verified SD bytes before upgrade and the same Device ID after upgrade.\n")
-            if args.versioning:
+            if args.delta_test:
+                test_delta(args, emulator, work, server_log, shares, expected, gui_port, api_key)
+            elif args.versioning:
                 test_versioning(args, emulator, work, server_log, shares, expected, gui_port, api_key)
             elif args.send_receive:
                 test_send_receive(args, emulator, work, server_log, shares, expected, gui_port, api_key)
@@ -1038,6 +1119,8 @@ def main():
                         help="verify stock Syncthing receives the persisted Palm name")
     parser.add_argument("--send-receive", action="store_true",
                         help="verify preview and actual uploads to stock Syncthing")
+    parser.add_argument("--delta-test", action="store_true",
+                        help="verify changed-block downloads, archives, and local edit protection")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
     parser.add_argument("--timeout", type=int, help="sync timeout in seconds (600 for --serve-test, otherwise 60)")
     args = parser.parse_args()
@@ -1051,6 +1134,8 @@ def main():
         parser.error("the selected scenarios require --presence")
     if scenarios > 1:
         parser.error("run the selected scenarios separately")
+    if args.delta_test and (args.presence or args.versioning or args.send_receive or args.upgrade_from):
+        parser.error("run --delta-test separately from other sync scenarios")
     if args.upgrade_from:
         args.upgrade_from = args.upgrade_from.resolve()
         if not args.upgrade_from.is_file() or args.browse or args.discovery:
@@ -1108,7 +1193,9 @@ def main():
                 emulator.close()
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
     reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
-    if args.send_receive:
+    if args.delta_test:
+        print("PASS: Verified delta block requests, SD contents, archived revisions, and local conflict.")
+    elif args.send_receive:
         print("PASS: Preview, uploads, synchronized renames, file recreation, and conflict preservation.")
     elif args.versioning:
         print(f"PASS: {args.versioning_mode} retention and Restore as Copy.")

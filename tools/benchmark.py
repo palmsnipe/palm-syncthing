@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import platform
 import queue
 import random
@@ -18,6 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = "PSYNC.BEN"
+DELTA_FILE = "delta.bin"
+DELTA_BLOCK = 128 * 1024
+DELTA_BLOCKS = 64
+DELTA_MTIME = 1704067200  # Fixed timestamps make same-size changes visible to Syncthing.
 FIELDS = ("ticks_per_second", "setup_ticks", "tls_ticks", "index_ticks",
           "files_ticks", "total_ticks", "downloaded", "unchanged", "blocks", "bytes",
           "check_read_ticks", "check_sha256_ticks", "check_event_ticks", "check_reads",
@@ -121,23 +126,35 @@ def make_share(share, workload="standard"):
                  f"item-{i:04d}.bin": 16384 for i in range(512)}
     elif workload == "two-block":
         sizes = {f"item-{i:02d}.bin": 256 * 1024 for i in range(32)}
+    elif workload == "delta":
+        sizes = {DELTA_FILE: DELTA_BLOCKS * DELTA_BLOCK}
     else:
         sizes = {f"item-{i:02d}.bin": 1024 * 1024 for i in range(8)}
     for i, (name, size) in enumerate(sizes.items()):
         path = share / name
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(random.Random(i).randbytes(size))
+        if workload == "delta":
+            os.utime(path, (DELTA_MTIME, DELTA_MTIME))
     return sizes
+
+
+def change_middle_block(share):
+    path = share / DELTA_FILE
+    with path.open("r+b") as stream:
+        stream.seek((DELTA_BLOCKS // 2) * DELTA_BLOCK)
+        stream.write(random.Random(1).randbytes(DELTA_BLOCK))
+    os.utime(path, (DELTA_MTIME + 60, DELTA_MTIME + 60))
 
 
 def make_config(args, home, share):
     configure_syncthing(args.syncthing, home, args.palm_id, args.port,
                         {args.folder: share}, args.desktop_identity, args.compression,
-                        "sendreceive" if args.send_receive else "sendonly")
+                        "sendreceive" if args.send_receive else "sendonly", args.send_limit_kib)
 
 
 def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=None,
-                        compression="never", folder_type="sendonly"):
+                        compression="never", folder_type="sendonly", send_limit_kib=0):
     subprocess.run([binary, "generate", f"--home={home}"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     if desktop_identity is not None:
@@ -161,12 +178,36 @@ def configure_syncthing(binary, home, palm_id, port, shares, desktop_identity=No
             ET.SubElement(folder, "device", id=ident)
     root.find("gui").set("enabled", "false")
     options = root.find("options")
+    if send_limit_kib:
+        options.find("maxSendKbps").text = str(send_limit_kib)
+        options.find("limitBandwidthInLan").text = "true"
     for key, value in {"listenAddress": f"tcp://127.0.0.1:{port}",
                        "globalAnnounceEnabled": "false", "localAnnounceEnabled": "false",
                        "natEnabled": "false", "relaysEnabled": "false",
                        "crashReportingEnabled": "false", "urAccepted": "-1"}.items():
         options.find(key).text = value
     doc.write(path, encoding="utf-8")
+
+
+def start_server(args, home, server_log):
+    with server_log.open("ab") as log:
+        before = log.tell()
+        server = subprocess.Popen([args.syncthing, "serve", f"--home={home}", "--no-browser",
+                                   "--no-restart", "--no-upgrade"], stdout=log, stderr=log)
+
+    def scanned():
+        if server.poll() is not None:
+            raise RuntimeError(f"Syncthing exited during startup, see {server_log}")
+        with server_log.open("rb") as log:
+            log.seek(before)
+            return b"Completed initial scan" in log.read()
+
+    try:
+        until(scanned, 30, "Syncthing did not finish its initial scan")
+        return server
+    except BaseException:
+        stop(server)
+        raise
 
 
 def read_card(image, mount, share, sizes):
@@ -212,14 +253,22 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
     row = read_card(image, work / "mount", share, sizes)
     cold = phase == "fresh"
+    downloading = phase != "unchanged"
+    total_bytes = sum(sizes.values())
+    expected_bytes = total_bytes if downloading else 0
+    if args.workload == "delta":
+        if phase == "changed" and not args.delta_baseline:
+            expected_bytes = DELTA_BLOCK
+        if row["blocks"] != expected_bytes // DELTA_BLOCK:
+            raise ValueError(f"unexpected network block count for {phase}: {row}")
     if (row["downloaded"], row["unchanged"], row["bytes"]) != (
-            len(sizes) if cold else 0, 0 if cold else len(sizes), sum(sizes.values()) if cold else 0):
+            len(sizes) if downloading else 0, 0 if downloading else len(sizes), expected_bytes):
         raise ValueError(f"unexpected workload result for {phase}: {row}")
-    if ((row["blocks"] > 0) != cold or row["ticks_per_second"] <= 0 or
+    if ((row["blocks"] > 0) != downloading or row["ticks_per_second"] <= 0 or
             row["total_ticks"] != sum(row[field] for field in FIELDS[1:5])):
         raise ValueError(f"inconsistent timings or block count: {row}")
     if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"), row.get("uploads")) != (
-            0 if cold else len(sizes), 0 if cold else sum(sizes.values()), 0):
+            0 if cold else len(sizes), 0 if cold else total_bytes, 0):
         raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
     return {"case": phase, **row, "host_seconds": round(wall, 3)}
 
@@ -227,6 +276,8 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
 def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     server_log = args.output / "syncthing.log"
+    delta = args.workload == "delta"
+    phases = ("fresh", "unchanged", "changed") if delta else ("fresh", "unchanged")
     with tempfile.TemporaryDirectory(prefix="palmsyncthing-bench-") as temporary:
         work = Path(temporary)
         (work / "mount").mkdir()
@@ -238,6 +289,7 @@ def run(args):
         metadata.update({"mips": args.mips,
                          "device": {"e2": "Tungsten E2", "tx": "Palm TX"}[args.device],
                          "compression": args.compression, "workload": args.workload,
+                         "send_limit_kib": args.send_limit_kib,
                          "send_receive": args.send_receive,
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
@@ -245,17 +297,23 @@ def run(args):
                                                               cwd=ROOT, text=True).strip(),
                          "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"],
                                                                cwd=ROOT))})
+        if delta:
+            metadata.update(delta_baseline=args.delta_baseline, changed_block=DELTA_BLOCKS // 2,
+                            block_bytes=DELTA_BLOCK)
         (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
         for key in ("prc", "library"):
             shutil.copyfile(getattr(args, key), work / f"{key}.prc")
-        with server_log.open("w") as log:
-            server = subprocess.Popen([args.syncthing, "serve", f"--home={home}", "--no-browser",
-                                       "--no-restart", "--no-upgrade"], stdout=log, stderr=log)
         rows = []
+        server = start_server(args, home, server_log)
         try:
-            until(lambda: "Completed initial scan" in server_log.read_text(), 30,
-                  "Syncthing did not finish its initial scan")
             for run_number in range(1, args.runs + 1):
+                if delta and run_number > 1:
+                    # Never carry an edited file or an old peer index into the next trial.
+                    stop(server)
+                    share, home = work / f"share-{run_number}", work / f"syncthing-{run_number}"
+                    sizes = make_share(share, args.workload)
+                    make_config(args, home, share)
+                    server = start_server(args, home, server_log)
                 session, card = work / "session.img", work / "card.img"
                 shutil.copyfile(args.session, session)
                 shutil.copyfile(args.card, card)
@@ -276,7 +334,13 @@ def run(args):
                                              "installation successful")
                         emulator.require('launch "PalmSyncthing"', "launch successful")
                         time.sleep(1)
-                        for phase in ("fresh", "unchanged"):
+                        for phase in phases:
+                            if phase == "changed":
+                                # Retain the index within a trial. A new initial scan of the
+                                # edited share completes before we start measuring the Palm.
+                                stop(server)
+                                change_middle_block(share)
+                                server = start_server(args, home, server_log)
                             row = measure(args, emulator, phase, work, share, sizes, server_log)
                             if not rows:
                                 metadata["schema"] = next(schema for schema, fields in SCHEMAS.items()
@@ -298,11 +362,12 @@ def run(args):
                         emulator.close()
         finally:
             stop(server)
-    for phase in ("fresh", "unchanged"):
+    for phase in phases:
         samples = [r for r in rows if r["case"] == phase]
         total = statistics.median(r["total_ticks"] / r["ticks_per_second"] for r in samples)
         file_time = statistics.median(r["files_ticks"] / r["ticks_per_second"] for r in samples)
-        print(f"{phase}: {total:.2f} s total, {file_time:.2f} s checking/transferring files")
+        print(f"{phase}: {total:.2f} s total, {file_time:.2f} s checking/transferring files, "
+              f"{samples[0]['blocks']} blocks / {samples[0]['bytes']} bytes downloaded")
 
 
 def main():
@@ -316,13 +381,21 @@ def main():
     parser.add_argument("--mips", type=int, default=300)
     parser.add_argument("--device", choices=("e2", "tx"), default="e2")
     parser.add_argument("--compression", choices=("never", "metadata"), default="never")
+    parser.add_argument("--send-limit-kib", type=int, default=0,
+                        help="limit the desktop peer's send rate in KiB/s, including LAN (default unlimited)")
     parser.add_argument("--workload", default="standard",
-                        choices=("standard", "many-files", "flat-files", "two-block", "large-files"))
+                        choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta"))
+    parser.add_argument("--delta-baseline", action="store_true",
+                        help="expect the pre-optimization PRC to download all 64 blocks on the changed pass")
     parser.add_argument("--send-receive", action="store_true",
                         help="require a fixture already set to Send & Receive on the Palm")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
     args = parser.parse_args()
+    if args.delta_baseline and args.workload != "delta":
+        parser.error("--delta-baseline requires --workload delta")
+    if args.send_limit_kib < 0:
+        parser.error("--send-limit-kib must be nonnegative")
     if min(args.mips, args.runs, args.timeout, args.port) < 1 or args.port > 65535:
         parser.error("MIPS, runs, timeout, and port must be positive, and port must fit in 16 bits")
     if platform.system() != "Darwin":

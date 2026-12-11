@@ -60,9 +60,10 @@ typedef struct {
     UInt32 applyEnd, through;
     ManifestEntry entry;
     BepBlock block;
-    Sha256 blockHash;
+    StorageBlockCopy blockCopy;
+    Sha256 blockList;
     UInt32 blockNumber, blockReceived, advertisedBlocks;
-    Boolean preparing, downloading, readyToPublish, removed;
+    Boolean preparing, downloading, copying, readyToPublish, removed;
     UInt32 entries, processed;
     Char lastDownloaded[BEP_PATH_MAX + 1];
     UInt32 downloaded, unchanged, skipped, conflicts;
@@ -514,23 +515,63 @@ static void SetIndexed(SyncJob *job, Boolean indexed)
 #endif
 }
 
-static Boolean RequestBlock(SyncJob *job)
+static Boolean BadBlockIndex(SyncJob *job)
 {
     FolderTransfer *transfer = &job->transfer;
-    if (!SD_CALL(job, manifest_block)(&transfer->manifest, transfer->blockNumber, &transfer->block))
-        return FolderFail(job, "Could not read SD index.", 0);
+    if (transfer->storage.spool) SD_CALL(job, manifest_discard_checkpoint)(&transfer->manifest);
+    return FolderFail(job, "Invalid SD block index. File was not installed.", 0);
+}
 
-    SD_CALL(job, sha256_init)(&transfer->blockHash);
-    transfer->blockReceived = 0;
-    if (!transfer->block.size) {
-        UInt8 digest[32];
-        SD_CALL(job, sha256_final)(&transfer->blockHash, digest);
-        if (transfer->entry.file.size || transfer->entry.blocks != 1 ||
-            MemCmp(digest, transfer->block.hash, sizeof(digest)) != 0)
-            return FolderFail(job, "Empty file block has an invalid hash.", 0);
-        transfer->readyToPublish = true;
-        return true;
+static void BlockComplete(FolderTransfer *transfer)
+{
+    ++transfer->blockNumber;
+    transfer->readyToPublish = transfer->blockNumber == transfer->entry.blocks;
+}
+
+static Boolean NextBlock(SyncJob *job)
+{
+    FolderTransfer *transfer = &job->transfer;
+    PalmStorage *storage = &transfer->storage;
+    BepBlock *block = &transfer->block;
+    if (!transfer->copying) {
+        if (!SD_CALL(job, manifest_block)(&transfer->manifest, transfer->blockNumber, block))
+            return FolderFail(job, "Could not read SD index.", 0);
+        if (!block->hash_valid || block->offset != storage->written ||
+            block->size > BEP_BLOCK_MAX || block->size > storage->size - storage->written ||
+            (transfer->blockNumber + 1 == transfer->entry.blocks &&
+             block->size != storage->size - storage->written))
+            return BadBlockIndex(job);
+        transfer->blockReceived = 0;
+        if (storage->previous)
+            SD_CALL(job, sha256_update)(&transfer->blockList, block->hash, sizeof(block->hash));
+        if (!block->size) {
+            UInt8 digest[32];
+            SD_CALL(job, storage_file_prefix_digest)(storage, digest);
+            if (storage->size || transfer->entry.blocks != 1 ||
+                MemCmp(digest, block->hash, sizeof(digest)) != 0)
+                return BadBlockIndex(job);
+            BlockComplete(transfer);
+            return true;
+        }
     }
+
+    if (storage->previous) {
+        StorageResult result = SD_CALL(job, storage_file_reuse_step)(storage, &transfer->blockCopy,
+            (UInt32)block->offset, block->size, block->hash, job->recordRx ? job->recordRx : job->rx,
+            job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx));
+        transfer->copying = result == storageChecking;
+        if (transfer->copying) return true;
+        if (result == storageOk) {
+            transfer->blockReceived = block->size;
+            BlockComplete(transfer);
+            return true;
+        }
+        if (result != storageMissing)
+            return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
+    }
+
+    /* A nonmatching candidate has already been rewound to this block's start. */
+    if (transfer->blockNumber) SD_CALL(job, sha256_init)(&transfer->blockCopy.hash);
 
     UInt16 capacity;
     UInt8 *out = TxSpace(job, &capacity);
@@ -707,7 +748,7 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         if (length > transfer->block.size - transfer->blockReceived) break;
         /* The file digest starts at the first block, so one hash is enough
          * until the next block starts with a fresh state. */
-        Sha256 *blockHash = transfer->blockNumber ? &transfer->blockHash : NULL;
+        Sha256 *blockHash = transfer->blockNumber ? &transfer->blockCopy.hash : NULL;
         StorageResult result = SD_CALL(job, storage_file_write)(&transfer->storage, data, length, blockHash);
         if (result != storageOk) FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
         else transfer->blockReceived += length;
@@ -731,7 +772,7 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
             transfer->blockReceived != transfer->block.size) break;
         UInt8 digest[32];
         if (transfer->blockNumber)
-            SD_CALL(job, sha256_final)(&transfer->blockHash, digest);
+            SD_CALL(job, sha256_final)(&transfer->blockCopy.hash, digest);
         else
             SD_CALL(job, storage_file_prefix_digest)(&transfer->storage, digest);
         if (MemCmp(digest, transfer->block.hash, sizeof(digest)) != 0) {
@@ -739,12 +780,11 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
             FolderFail(job, "Block hash mismatch. File was not installed.", 0);
             return 0;
         }
-        ++transfer->blockNumber;
+        BlockComplete(transfer);
 #ifdef PALMSYNCTHING_BENCHMARK
         ++transfer->blocks;
         transfer->bytes += transfer->blockReceived;
 #endif
-        transfer->readyToPublish = transfer->blockNumber == transfer->entry.blocks;
         return 0;
     }
     case BEP_REQUEST:
@@ -983,7 +1023,14 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
     if (result == storageOk) {
         transfer->downloading = true;
         transfer->blockNumber = 0;
-        return RequestBlock(job);
+        if (transfer->storage.previous) {
+            SD_CALL(job, sha256_init)(&transfer->blockList);
+            /* The conflict check just consumed this slice's SD read. */
+            transfer->block.offset = 0;
+            transfer->blockReceived = 0;
+            return true;
+        }
+        return NextBlock(job);
     }
     if (result == storageUnchanged) {
         ++transfer->unchanged;
@@ -1698,7 +1745,15 @@ static Boolean BepStep(SyncJob *job)
             job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx)));
     }
     if (transfer->downloading) {
-        if (!transfer->readyToPublish) return RequestBlock(job);
+        if (!transfer->readyToPublish) return NextBlock(job);
+        /* Reused blocks need no peer response. Bind the hashes read from
+         * the SD index back to the checked entry before publishing. */
+        if (transfer->storage.previous) {
+            UInt8 version[32];
+            SD_CALL(job, sha256_final)(&transfer->blockList, version);
+            if (MemCmp(version, transfer->entry.version, sizeof(version)) != 0)
+                return BadBlockIndex(job);
+        }
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
@@ -2022,7 +2077,8 @@ void sync_status(const SyncJob *job, Char *out)
     } else if (!transfer->indexed) {
         StrCopy(out, "Reading shared folder index...");
     } else if (transfer->downloading) {
-        StrCopy(out, transfer->readyToPublish ? "Saving to SD..." : "Downloading...");
+        StrCopy(out, transfer->readyToPublish ? "Saving to SD..." :
+            transfer->copying ? "Checking SD blocks..." : "Downloading...");
     } else {
         StrCopy(out, "Checking files...");
     }

@@ -7,6 +7,7 @@
 static Err probe_rename(UInt16 volume, const Char *path, const Char *name);
 static Err probe_delete(UInt16 volume, const Char *path);
 static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count);
+static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset);
 static Err probe_close(FileRef file);
 #define PROBE_DESTINATION "PalmSyncthing"
 #define PROBE_CREATOR 'PsPb'
@@ -15,21 +16,30 @@ static Err probe_close(FileRef file);
 #define FAIL_CHECKPOINT_READ 4
 #define FAIL_ENTRY_READ 5
 #define FAIL_ARCHIVE_CLOSE 6
+#define FAIL_REUSE_READ 7
+#define FAIL_REUSE_REWIND 8
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
+#define VFSFileSeek probe_seek
 #define VFSFileClose probe_close
 #include "../src/storage.c"
 #include "../src/manifest.c"
 #undef VFSFileRename
 #undef VFSFileDelete
 #undef VFSFileRead
+#undef VFSFileSeek
 #undef VFSFileClose
 
 static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
 {
     UInt32 failure = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure);
+    if (failure == FAIL_REUSE_READ) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        *count = 0;
+        return vfsErrFileEOF;
+    }
     if (failure == FAIL_CHECKPOINT_READ || (failure == FAIL_ENTRY_READ && size == sizeof(ManifestEntry))) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrFileGeneric;
@@ -40,6 +50,16 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
     }
     return VFSFileRead(file, size, data, count);
+}
+
+static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset)
+{
+    UInt32 failure;
+    if (FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure) == errNone && failure == FAIL_REUSE_REWIND) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrFileGeneric;
+    }
+    return VFSFileSeek(file, origin, offset);
 }
 
 static Err probe_close(FileRef file)
@@ -97,6 +117,69 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 }
 
 #define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
+
+static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *binding)
+{
+    const Char *path = "delta.bin", *full = "/" PROBE_DESTINATION "/delta.bin";
+    const Char *old = "abcdefghijklmno", *next = "abcde12345klmno!";
+    UInt8 version[32], hash[32], buffer[3];
+    StorageBlockCopy copy;
+    UInt16 error = 0;
+    CHECK(begin(store, path, old, 1) == storageOk && storage_file_finish(store) == storageOk, 160);
+    MemSet(version, sizeof(version), 2);
+    /* Limit each call to three bytes, including a mismatch with an unaligned
+     * prefix. Rewinding must restore the buffered bytes of the file digest. */
+    for (UInt16 trial = 0; trial < 5; ++trial) {
+        StorageResult result = storage_file_begin(store, path, StrLen(next), version, false);
+        CHECK(result == storageChecking, 161);
+        while (result == storageChecking)
+            result = storage_file_prepare_step(store, buffer, sizeof(buffer));
+        CHECK(result == storageOk && !store->written, 162);
+        palm_sha256_digest(&store->nativeHash, next, 5, hash);
+        CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageChecking &&
+              store->written == 3, 163);
+        if (trial == 0 || trial == 1) {
+            if (trial == 1) {
+                CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_READ) == errNone, 164);
+                CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageIo, 165);
+            }
+            storage_file_abort(store);
+            CHECK(contents(store->volume, full, old) &&
+                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" TEMP_NAME) == errNone, 166);
+            continue;
+        }
+        CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageOk, 167);
+        palm_sha256_digest(&store->nativeHash, next + 5, 5, hash);
+        CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageChecking, 168);
+        if (trial == 2) {
+            CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_REWIND) == errNone, 169);
+            CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageIo, 170);
+            storage_file_abort(store);
+            CHECK(contents(store->volume, full, old), 171);
+            continue;
+        }
+        CHECK(storage_file_reuse_step(store, &copy, 5, 5, hash, buffer, 3) == storageMissing &&
+              store->written == 5, 172);
+        CHECK(storage_file_write(store, next + 5, 5, NULL) == storageOk, 173);
+        palm_sha256_digest(&store->nativeHash, next + 10, 5, hash);
+        CHECK(storage_file_reuse_step(store, &copy, 10, 5, hash, buffer, 3) == storageChecking &&
+              storage_file_reuse_step(store, &copy, 10, 5, hash, buffer, 3) == storageOk, 174);
+        CHECK(storage_file_reuse_step(store, &copy, 15, 1, hash, buffer, 3) == storageMissing &&
+              storage_file_write(store, next + 15, 1, NULL) == storageOk, 175);
+        if (trial == 3) {
+            CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 1) == errNone &&
+                  storage_file_finish(store) == storageRecoveryNeeded, 176);
+            storage_close(store);
+            CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
+                  contents(store->volume, full, old), 177);
+        } else {
+            CHECK(storage_file_finish(store) == storageOk && contents(store->volume, full, next) &&
+                  begin(store, path, next, 2) == storageUnchanged, 178);
+        }
+    }
+done:
+    return error;
+}
 
 static UInt16 check_index_cache(PalmStorage *store)
 {
@@ -274,6 +357,8 @@ static UInt16 exercise(void)
     error = check_index_cache(store);
     if (error) goto done;
     error = check_archive_pruning(store);
+    if (error) goto done;
+    error = check_block_reuse(store, &binding);
     if (error) goto done;
     UInt32 processor;
     if (FtrGet(sysFtrCreator, sysFtrNumProcessorID, &processor) == errNone &&

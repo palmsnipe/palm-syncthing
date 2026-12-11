@@ -238,6 +238,15 @@ folders, a remote rename downloads the new path and leaves the old path on the c
 The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
 
+When a peer updates a file at the same path, the Palm first checks the whole
+SD copy against its last synced digest. A local edit stops replacement. For
+each block in the new version, the Palm checks the bytes at the same offset
+on the card against the peer's SHA-256 hash. It downloads only missing or
+different blocks. Insertions that shift data and renames can still require a
+full download. Keep enough free space for a complete temporary copy. The Palm
+stages blocks in that file as it checks them and overwrites any mismatches
+with verified data from the peer before installing the new version.
+
 To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
 **Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
 would send. Cancel the confirmation to inspect the paths under **Details**, or enable
@@ -341,6 +350,9 @@ Use `--send-receive` to exercise the preview, upload, file renames in both
 directions, recreating deleted files with identical and changed contents,
 and concurrent edits and recreations. Use `--versioning --versioning-mode` with
 `simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
+`--delta-test` counts requests from the Palm in the desktop log and checks the SD file
+and Trash Can archive after edits, growth, truncation, full replacement,
+emptying, refilling, and a conflicting local edit.
 `--device-name` checks that the Palm sends its saved name after relaunch.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
@@ -363,6 +375,9 @@ archiving and verifies that recovery can finish the deletion and restore the old
 It checks that a failed SD read leaves the index available for retry, that
 failed restores clean up their temporary files, and that a remote deletion
 cannot remove a file through a differently capitalized parent directory.
+For delta downloads it tests cancellation, a short read from the original,
+a failed rewind of the temporary file, and recovery after an interrupted
+replacement containing both copied and downloaded bytes.
 
 ## Sync benchmark
 
@@ -405,6 +420,11 @@ empty share before saving the fixture. Use `--send-receive` with one of these
 - `--workload two-block` uses 32 files of 256 KiB each to measure the cost
   of hashing the first and second 128 KiB blocks during local scans.
 - `--workload large-files` uses eight 1 MiB files.
+- `--workload delta` uses one 8 MiB file and adds a third sync after changing
+  one 128 KiB block in the middle. It requires exactly one downloaded block
+  on that pass. Add `--delta-baseline` when testing an older build that
+  downloads all 64 blocks. Use `--send-limit-kib 256` to limit the desktop
+  peer to 256 KiB/s, including on loopback.
 
 The runner verifies
 that the unchanged pass scans all expected files and downloads no blocks.
@@ -442,6 +462,8 @@ The [Palm TX file verification profile](docs/benchmarks/tx-file-verification)
 measures native hashing and larger SD reads with Metadata Only compression.
 The [Palm TX Send & Receive profile](docs/benchmarks/tx-send-receive) compares
 file scanning and index work across file counts and directory layouts.
+The [Palm TX delta download benchmark](docs/benchmarks/tx-delta-downloads)
+compares file data transferred and elapsed time after a one-block edit.
 
 ## License
 

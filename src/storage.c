@@ -1353,6 +1353,7 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     }
     MemMove(store->previousDigest, record.digest, sizeof(store->previousDigest));
     MemMove(store->previousVersion, record.version, sizeof(store->previousVersion));
+    store->previousSize = store->remainingToCheck;
     sha256_init(&store->digest);
     return storageChecking;
 }
@@ -1403,6 +1404,7 @@ StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt1
         storage_file_abort(store);
         return storageUnchanged;
     }
+    store->previousOffset = store->previousSize;
     return prepare_temporary(store);
 }
 
@@ -1438,6 +1440,55 @@ void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_D
 {
     Sha256 snapshot = store->digest;
     sha256_final(&snapshot, digest);
+}
+
+StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy,
+                                      UInt32 offset, UInt32 size, const UInt8 expected[32],
+                                      UInt8 *buffer, UInt16 capacity)
+{
+    if (!store->volume) return storageNoCard;
+    if (!store->file || !capacity || !size || offset > store->written ||
+        offset > store->size || size > store->size - offset ||
+        store->written - offset >= size) return storageIo;
+    if (store->written == offset) {
+        if (!store->previous || offset >= store->previousSize ||
+            size > store->previousSize - offset) return storageMissing;
+        /* The conflict check already hashed the entire old file. Avoid a
+         * speculative SD write for an ordinary single-block replacement. */
+        if (!offset && size == store->previousSize &&
+            !digest_equal(expected, store->previousDigest)) return storageMissing;
+        /* A mismatch rewinds only the output. Keep reading the old file
+         * sequentially across block boundaries, including after a miss. */
+        if (store->previousOffset != offset) {
+            Err error = VFSFileSeek(store->previous, vfsOriginBeginning, (Int32)offset);
+            if (error != errNone) return from_vfs(error);
+            store->previousOffset = offset;
+        }
+        copy->prefix = store->digest;
+        if (offset) sha256_init(&copy->hash);
+    }
+
+    UInt32 remaining = size - (store->written - offset);
+    UInt16 count = remaining < capacity ? (UInt16)remaining : capacity;
+    Err error = read_exact(store->previous, buffer, count);
+    if (error != errNone) return from_vfs(error);
+    store->previousOffset += count;
+    StorageResult result = storage_file_write(store, buffer, count, offset ? &copy->hash : NULL);
+    if (result != storageOk) return result;
+    if (count < remaining) return storageChecking;
+
+    UInt8 digest[STORAGE_DIGEST_SIZE];
+    if (offset) sha256_final(&copy->hash, digest);
+    else storage_file_prefix_digest(store, digest);
+    if (digest_equal(digest, expected)) return storageOk;
+
+    /* Only the journaled temporary file was touched. The peer must overwrite
+     * this entire range before the file can be published. */
+    error = VFSFileSeek(store->file, vfsOriginBeginning, (Int32)offset);
+    if (error != errNone) return from_vfs(error);
+    store->digest = copy->prefix;
+    store->written = offset;
+    return storageMissing;
 }
 
 StorageResult storage_file_finish(PalmStorage *store)

@@ -35,6 +35,12 @@ typedef struct {
     UInt8 id[STORAGE_BINDING_SIZE];
 } StorageBinding;
 
+/* Scratch space for one block, independent of the file and block sizes. */
+typedef struct {
+    Sha256 prefix;
+    Sha256 hash;
+} StorageBlockCopy;
+
 typedef struct {
     UInt16 volume;
     Char root[STORAGE_ROOT_MAX + 1];
@@ -47,6 +53,7 @@ typedef struct {
     UInt8 previousVersion[STORAGE_DIGEST_SIZE];
     UInt32 size;
     UInt32 written;
+    UInt32 previousSize, previousOffset;
     UInt32 remainingToCheck;
     Boolean replacing;
     Boolean stageStarted;
@@ -114,6 +121,11 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
                                  const UInt8 version[STORAGE_DIGEST_SIZE], Boolean expectAbsent);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
+/* Stage one slice from the verified, exclusively open original. Continue on
+ * storageChecking. On storageMissing, fetch this block at the same offset. */
+StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy,
+                                      UInt32 offset, UInt32 size, const UInt8 expected[32],
+                                      UInt8 *buffer, UInt16 capacity);
 /* Also update the optional caller-owned block hash after a successful write. */
 StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 length,
                                  Sha256 *blockHash);
