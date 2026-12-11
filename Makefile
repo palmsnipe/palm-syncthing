@@ -195,9 +195,10 @@ test-stylus-pairing: check-e2-session
 		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$$tls_prc"
 
 HOST_CC ?= cc
-host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
+host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_scan_cache $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
 	$(BUILD_DIR)/test_sha256_unrolled $(BUILD_DIR)/test_discovery
 	$(BUILD_DIR)/test_bep
+	$(BUILD_DIR)/test_scan_cache
 	$(BUILD_DIR)/test_device_id
 	$(BUILD_DIR)/test_sha256
 	$(BUILD_DIR)/test_sha256_unrolled
@@ -208,6 +209,9 @@ $(BUILD_DIR)/test_discovery: tests/test_discovery.c src/discovery.c src/discover
 
 $(BUILD_DIR)/test_bep: tests/test_bep.c src/bep.c src/bep.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_bep.c src/bep.c -o $@
+
+$(BUILD_DIR)/test_scan_cache: tests/test_scan_cache.c src/scan_cache.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_scan_cache.c -o $@
 
 $(BUILD_DIR)/test_device_id: tests/test_device_id.c src/device_id.c src/device_id.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_device_id.c src/device_id.c -o $@

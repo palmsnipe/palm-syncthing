@@ -1037,6 +1037,17 @@ int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64
     return 1;
 }
 
+int bep_version_edit_conflicts(const BepFile *installed, const BepFile *peer,
+                               const uint8_t device[BEP_ID_SIZE])
+{
+    if (bep_version_compare(installed, peer) != BEP_VERSION_OLDER) return 0;
+    /* Try the smallest possible increment. If that leaves both devices
+     * ahead on different counters, a later clock cannot change the result. */
+    BepFile edit = *installed;
+    return bep_version_advance(&edit, device, 1) &&
+           bep_version_compare(&edit, peer) == BEP_VERSION_CONCURRENT;
+}
+
 static uint16_t checked_length(const char *value, uint16_t maximum)
 {
     if (!value) return 0;

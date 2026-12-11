@@ -257,6 +257,14 @@ it tracked in this mode, after scanning the bound SD card successfully. The Palm
 publishes files and their contents. Empty directories created on the Palm are skipped,
 and a remote folder removal can leave an empty directory on the card.
 
+For tracked files larger than 128 KiB, the Palm can check the whole-file
+digest before building an upload block list. If a same-length local edit
+needs a new list, it reuses the first block's hash and rereads the rest
+through the same exclusive handle. New and resized files get both hashes
+in one pass. On a manual sync, a newer peer revision can take over the
+local check when any Palm edit would be a conflict. The replacement still
+requires a full digest match before the first block request.
+
 New folder bindings use a compact catalog with up to 64 bucket files.
 Existing bindings continue to use their original catalog layout. A folder
 bound with the compact layout requires a PalmSyncthing build that supports it.
@@ -348,7 +356,10 @@ that a physical TX resumes a live Bluetooth LAP or Wi-Fi session.
 
 Use `--send-receive` to exercise the preview, upload, file renames in both
 directions, recreating deleted files with identical and changed contents,
-and concurrent edits and recreations. Use `--versioning --versioning-mode` with
+and concurrent edits and recreations. It also checks that a middle-block
+edit uploads from the Palm, a desktop tail edit needs one request, and a
+subsequent conflict preserves both revisions without requesting any blocks.
+Use `--versioning --versioning-mode` with
 `simple`, `trash`, or `staggered` to check archive retention and Restore as Copy.
 `--delta-test` counts requests from the Palm in the desktop log and checks the SD file
 and Trash Can archive after edits, growth, truncation, full replacement,
@@ -439,6 +450,10 @@ wall time is a comparison baseline and does not predict physical Palm speeds.
 For existing-file verification, the CSV records SD reads and time spent
 reading, hashing, and waiting for events. For downloads, it also separates TLS
 reads, SD writes, time for both download digests, event waits, and publishing.
+In schema 10, `deferred_bytes` counts bytes left for the exclusive file
+check instead of the local scan. `scan_block_bytes` counts data hashed
+separately for upload blocks. `check_bytes` and `reuse_bytes` count bytes
+read for the original-file check and for staging candidate blocks, respectively.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -464,6 +479,8 @@ The [Palm TX Send & Receive profile](docs/benchmarks/tx-send-receive) compares
 file scanning and index work across file counts and directory layouts.
 The [Palm TX delta download benchmark](docs/benchmarks/tx-delta-downloads)
 compares file data transferred and elapsed time after a one-block edit.
+The [follow-up scan benchmark](docs/benchmarks/tx-delta-scans) measures
+the effect of skipping redundant SD reads and upload hashes.
 
 ## License
 

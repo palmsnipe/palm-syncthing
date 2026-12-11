@@ -127,6 +127,10 @@ BepVersionOrder bep_version_compare(const BepFile *left, const BepFile *right);
 /* Advance a single device's counter while preserving the other counters.
  * Return false if the vector is malformed or the new encoding cannot fit. */
 int bep_version_advance(BepFile *file, const uint8_t device[BEP_ID_SIZE], uint64_t unix_time);
+/* True only if the peer supersedes the installed version and an edit on
+ * this device would necessarily be concurrent with that peer revision. */
+int bep_version_edit_conflicts(const BepFile *installed, const BepFile *peer,
+                               const uint8_t device[BEP_ID_SIZE]);
 
 /* Data is borrowed for the duration of the callback. FILE_BEGIN carries the
  * current BepIndex. Other BEGIN events and PING have no payload. RESPONSE_DATA

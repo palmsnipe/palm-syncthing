@@ -522,6 +522,12 @@ static void test_versions(void)
     concurrent = first;
     assert(bep_version_advance(&concurrent, peer, 102));
     assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_CONCURRENT);
+    assert(bep_version_edit_conflicts(&first, &concurrent, local));
+    assert(bep_version_edit_conflicts(&empty, &first, peer));
+    assert(!bep_version_edit_conflicts(&first, &edited, local));
+    assert(!bep_version_edit_conflicts(&edited, &concurrent, local));
+    assert(!bep_version_edit_conflicts(&concurrent, &first, local));
+    assert(!bep_version_edit_conflicts(&first, &first, local));
     assert(bep_version_advance(&edited, peer, 102));
     assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_NEWER);
     assert(bep_version_advance(&concurrent, local, 101));
@@ -530,6 +536,7 @@ static void test_versions(void)
     assert(!memcmp(edited.version, concurrent.version, edited.version_len));
     --concurrent.version_len;
     assert(bep_version_compare(&edited, &concurrent) == BEP_VERSION_INVALID);
+    assert(!bep_version_edit_conflicts(&first, &concurrent, local));
     assert(!bep_version_advance(&concurrent, local, 200));
 }
 

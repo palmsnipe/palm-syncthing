@@ -225,6 +225,16 @@ def index_checkpoint(mount, destination):
     return max(checkpoints), len(checkpoints)
 
 
+def edit_byte(data, offset):
+    return data[:offset] + bytes([data[offset] ^ 0xff]) + data[offset + 1:]
+
+
+def block_requests(lines, folder, name):
+    # Stock Syncthing's protocol trace logs each incoming BEP block request.
+    message = f'handle request for "{name}" in {folder} message'
+    return sum(message in line for line in lines)
+
+
 def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api_key):
     folder, name = "test-a", "delta.bin"
     destination, files = expected[folder]
@@ -240,9 +250,7 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
             pass
         tap(emulator, 80, 24)  # Folders
         lines = sync_all(emulator, server_log, args.timeout)
-        # Stock Syncthing's protocol trace logs each incoming BEP block request.
-        message = f'handle request for "{name}" in {folder} message'
-        requests[label] = sum(message in line for line in lines)
+        requests[label] = block_requests(lines, folder, name)
         screenshot(emulator, args.output, f"delta-{label}")
         files[name] = revision if local is None else local
         emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
@@ -253,9 +261,6 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
                 if len(copies) != 1 or copies[0].read_bytes() != previous:
                     raise RuntimeError(f"{label}: expected the previous complete file in Trash Can")
 
-    def edit(data, offset):
-        return data[:offset] + bytes([data[offset] ^ 0xff]) + data[offset + 1:]
-
     tap(emulator, 29, 58)  # First folder
     tap(emulator, 62, 43)  # Edit
     tap(emulator, 118, 132)
@@ -264,11 +269,11 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
     block = 128 * 1024
     rng = random.Random(73)
     original = rng.randbytes(2 * block + 257)
-    middle = edit(original, block + 13)
+    middle = edit_byte(original, block + 13)
     grown = middle + rng.randbytes(block + 384)
     # The new partial tail is already present as a prefix of the old third block.
     truncated = grown[:2 * block + 117]
-    first = edit(truncated, 0)
+    first = edit_byte(truncated, 0)
     sync("initial", original)
     sync("middle", middle, original)
     sync("growth", grown, middle)
@@ -281,7 +286,7 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
 
     # Change only the final byte on the card, then edit a different block on
     # the desktop. A new sibling proves the folder still applied this update.
-    local = edit(first, len(first) - 1)
+    local = edit_byte(first, len(first) - 1)
     card = work / "local-edit.img"
     shutil.copyfile(image, card)
     with mount_card(card, mount):
@@ -295,7 +300,7 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
     launch_app(emulator, "PalmSyncthing")
     files["sibling.txt"] = b"desktop update alongside the conflict\n"
     (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
-    sync("conflict", edit(first, block + 9), b"", local=local)
+    sync("conflict", edit_byte(first, block + 9), b"", local=local)
     (args.output / "delta-requests.json").write_text(json.dumps(requests, indent=2) + "\n")
     wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
               "replace": 3, "empty": 0, "refill": 3, "conflict": 0}
@@ -370,10 +375,15 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     emulator.require(f"save-sd {cli_path(card)}", "wrote SD image to")
     payload = random.Random(31).randbytes(300000)
     fragmented = payload[:24577]
+    # Palm VFS enumerates this FAT short name in uppercase. Match the
+    # spelling Syncthing sees when counting individual block requests.
+    tracked = shares[folder] / "TRACKED.BIN"
+    original = random.Random(32).randbytes(len(payload))
     with mount_card(card, work / "mount"):
         local = work / "mount" / destination
         (local / "from-palm.bin").write_bytes(payload)
         (local / "fragmented.bin").write_bytes(fragmented)
+        (local / tracked.name).write_bytes(original)
         (local / "same.txt").write_bytes(b"edited on Palm\n")
         (local / "empty.txt").write_bytes(b"")
         for sidecar in local.glob("._*"):
@@ -404,6 +414,7 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         empty = shares[folder] / "empty.txt"
         return (file.is_file() and file.read_bytes() == payload and
                 partial.is_file() and partial.read_bytes() == fragmented and
+                tracked.is_file() and tracked.read_bytes() == original and
                 empty.is_file() and empty.stat().st_size == 0 and
                 (shares[folder] / "same.txt").read_bytes() == b"edited on Palm\n")
     until(uploaded, args.timeout, "Stock Syncthing did not receive the new and edited Palm files")
@@ -414,12 +425,15 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     files["same.txt"] = b"edited on Palm\n"
     files["empty.txt"] = b""
     screenshot(emulator, args.output, "send-receive-complete")
-    # Edit the on-card copy after Syncthing accepted the preceding local version.
+    # Edit the middle block of a tracked file without changing its length.
+    palm_edit = edit_byte(original, 128 * 1024 + 13)
     changed_card = work / "renamed.img"
     emulator.require(f"save-sd {cli_path(changed_card)}", "wrote SD image to")
     with mount_card(changed_card, work / "mount"):
         local = work / "mount" / destination
         (local / "from-palm.bin").rename(local / "renamed.bin")
+        (local / tracked.name).write_bytes(palm_edit)
+        (local / ("._" + tracked.name)).unlink(missing_ok=True)
     launch_app(emulator, "Launcher")
     emulator.send("unmount", "no sd card mounted", timeout=1)
     emulator.send(f"mount {cli_path(changed_card)}", "sd card already mounted", timeout=2)
@@ -427,18 +441,23 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     launch_app(emulator, "PalmSyncthing")
     tap(emulator, 80, 24)
     tap(emulator, 22, 58)
+    offset = server_log.stat().st_size
     tap(emulator, 31, 149)
     until(lambda: (shares[folder] / "renamed.bin").is_file() and
           (shares[folder] / "renamed.bin").read_bytes() == payload and
           not (shares[folder] / "from-palm.bin").exists(), args.timeout,
           "Stock Syncthing did not apply the Palm rename")
+    until(lambda: tracked.is_file() and tracked.read_bytes() == palm_edit, args.timeout,
+          "Stock Syncthing did not receive the Palm's middle-block edit")
     del files["from-palm.bin"]
     files["renamed.bin"] = payload
     screenshot(emulator, args.output, "send-receive-rename")
     # Issue the reverse rename from the desktop after the Palm session closes.
-    offset = server_log.stat().st_size
     wait_for_sync(server_log, offset, args.timeout)
     time.sleep(0.8)
+    # A desktop change to the short last block must preserve the Palm edit.
+    desktop_edit = edit_byte(palm_edit, len(palm_edit) - 1)
+    tracked.write_bytes(desktop_edit)
     renamed = next(path for path in shares[folder].iterdir() if path.name.lower() == "renamed.bin")
     renamed.rename(shares[folder] / "desktop-renamed.bin")
     (shares[folder] / "fragmented.bin").unlink()
@@ -450,7 +469,10 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     tap(emulator, 80, 24)
     tap(emulator, 22, 58)
     tap(emulator, 31, 149)
-    wait_for_sync(server_log, offset, args.timeout)
+    lines = wait_for_sync(server_log, offset, args.timeout)
+    requested = block_requests(lines, folder, tracked.name)
+    if requested != 1:
+        raise RuntimeError(f"Expected one request for the edited tail block, got {requested}")
     time.sleep(0.8)
     archive = work / "removed-with-archive.img"
     emulator.require(f"save-sd {cli_path(archive)}", "wrote SD image to")
@@ -460,6 +482,8 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
             raise RuntimeError("The Palm did not archive the desktop-deleted version")
         if (versions.parent / "fragmented.bin").exists():
             raise RuntimeError("The Palm did not apply the desktop deletion")
+        if (versions.parent / tracked.name).read_bytes() != desktop_edit:
+            raise RuntimeError("The Palm did not combine both edits to the tracked file")
     del files["renamed.bin"]
     files["desktop-renamed.bin"] = payload
     screenshot(emulator, args.output, "desktop-rename")
@@ -471,6 +495,11 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     desktop_copy = b"recreated on desktop\n"
     (shares[folder] / "fragmented.bin").write_bytes(desktop_copy)
     (shares[folder] / "same.txt").write_bytes(b"conflicting desktop edit\n")
+    # The last download is now the common baseline. An edit near EOF must
+    # protect the Palm copy even when the desktop changed the first block.
+    desktop_conflict = edit_byte(desktop_edit, 0)
+    palm_conflict = edit_byte(desktop_edit, len(desktop_edit) - 2)
+    tracked.write_bytes(desktop_conflict)
     with urlopen(Request(scan.full_url, method="POST", data=b"",
                          headers={"X-API-Key": api_key}), timeout=10):
         pass
@@ -480,7 +509,8 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         local_file = work / "mount" / destination / "same.txt"
         local_file.write_bytes(b"conflicting Palm edit\n")
         local_file.with_name("._same.txt").unlink(missing_ok=True)
-        for name, data in {**recreated, "fragmented.bin": fragmented}.items():
+        edits = {**recreated, "fragmented.bin": fragmented, tracked.name: palm_conflict}
+        for name, data in edits.items():
             (local_file.parent / name).write_bytes(data)
             (local_file.parent / ("._" + name)).unlink(missing_ok=True)
     launch_app(emulator, "Launcher")
@@ -492,7 +522,11 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
     tap(emulator, 80, 24)
     tap(emulator, 22, 58)
     tap(emulator, 31, 149)
-    wait_for_sync(server_log, offset, args.timeout)
+    lines = wait_for_sync(server_log, offset, args.timeout)
+    if block_requests(lines, folder, tracked.name):
+        raise RuntimeError("The Palm requested blocks for a conflicting tracked file")
+    if tracked.read_bytes() != desktop_conflict:
+        raise RuntimeError("The Palm overwrote the conflicting multi-block desktop edit")
     if (shares[folder] / "same.txt").read_bytes() != b"conflicting desktop edit\n":
         raise RuntimeError("A concurrent edit overwrote the desktop file")
     if (shares[folder] / "fragmented.bin").read_bytes() != desktop_copy:
@@ -502,6 +536,7 @@ def test_send_receive(args, emulator, work, server_log, shares, expected, gui_po
         if not target.is_file() or target.read_bytes() != data:
             raise RuntimeError(f"The Palm did not republish recreated file {name}")
     files.update(recreated)
+    files[tracked.name] = palm_conflict
     files["same.txt"] = b"conflicting Palm edit\n"
     screenshot(emulator, args.output, "send-receive-conflict")
 
@@ -1016,7 +1051,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         add_folders(emulator)
         screenshot(emulator, output, "folders")
     env = None
-    if args.compression == "metadata" or args.delta_test:
+    if args.compression == "metadata" or args.delta_test or args.send_receive:
         env = {**os.environ, "STTRACE": "protocol"}
     with server_log.open("w") as log:
         server = subprocess.Popen([args.syncthing, "serve", f"--home={home}",
@@ -1196,7 +1231,7 @@ def main():
     if args.delta_test:
         print("PASS: Verified delta block requests, SD contents, archived revisions, and local conflict.")
     elif args.send_receive:
-        print("PASS: Preview, uploads, synchronized renames, file recreation, and conflict preservation.")
+        print("PASS: Preview, uploads, two-way block edits, renames, recreation, and conflict preservation.")
     elif args.versioning:
         print(f"PASS: {args.versioning_mode} retention and Restore as Copy.")
     elif args.serve_test:

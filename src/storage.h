@@ -65,7 +65,7 @@ typedef struct {
     PalmSha256 nativeHash;
     struct StorageScanCache *scanCache;
 #ifdef PALMSYNCTHING_BENCHMARK
-    UInt32 readTicks, hashTicks, readCalls;
+    UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes;
     UInt32 writeTicks, writeHashTicks;
 #endif
 } PalmStorage;

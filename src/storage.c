@@ -1376,6 +1376,7 @@ StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt1
         UInt32 readDone = TimGetTicks();
         store->readTicks += readDone - started;
         ++store->readCalls;
+        store->checkBytes += count;
 #endif
         if (error != errNone) {
             storage_file_abort(store);
@@ -1473,6 +1474,9 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
     Err error = read_exact(store->previous, buffer, count);
     if (error != errNone) return from_vfs(error);
     store->previousOffset += count;
+#ifdef PALMSYNCTHING_BENCHMARK
+    store->reuseBytes += count;
+#endif
     StorageResult result = storage_file_write(store, buffer, count, offset ? &copy->hash : NULL);
     if (result != storageOk) return result;
     if (count < remaining) return storageChecking;

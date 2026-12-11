@@ -41,6 +41,7 @@ SCAN_FIELDS = ("scan_ticks", "scan_read_ticks", "scan_hash_ticks", "scan_stage_t
                "local_open_ticks", "delete_ticks", "replay_ticks", "apply_ticks",
                "file_begin_ticks", "uploads")
 SCHEMAS = {7: FIELDS, 8: FIELDS + SCAN_FIELDS, 9: FIELDS + SCAN_FIELDS + ("scan_index_ticks",)}
+SCHEMAS[10] = SCHEMAS[9] + ("deferred_bytes", "scan_block_bytes", "check_bytes", "reuse_bytes")
 
 
 def digest(path):
@@ -267,9 +268,16 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
     if ((row["blocks"] > 0) != downloading or row["ticks_per_second"] <= 0 or
             row["total_ticks"] != sum(row[field] for field in FIELDS[1:5])):
         raise ValueError(f"inconsistent timings or block count: {row}")
-    if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"), row.get("uploads")) != (
-            0 if cold else len(sizes), 0 if cold else total_bytes, 0):
+    deferred = total_bytes if phase == "changed" and args.send_receive and "deferred_bytes" in row else 0
+    if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"),
+                              row.get("deferred_bytes", 0), row.get("uploads")) != (
+            0 if cold else len(sizes), 0 if cold else total_bytes - deferred, deferred, 0):
         raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
+    if args.workload == "delta" and "check_bytes" in row:
+        checked = total_bytes if phase == "changed" or (not cold and not args.send_receive) else 0
+        copied = total_bytes if phase == "changed" else 0
+        if (row["check_bytes"], row["reuse_bytes"], row["scan_block_bytes"]) != (checked, copied, 0):
+            raise ValueError(f"unexpected SD verification or block hashing for {phase}: {row}")
     return {"case": phase, **row, "host_seconds": round(wall, 3)}
 
 

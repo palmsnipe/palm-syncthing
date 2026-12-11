@@ -16,9 +16,11 @@ SECTIONS
         . = ALIGN(4);
         *startup.o(.text .text.*)
         *main.o(.rodata .rodata.* .text .text.*)
-        /* Both halves of the app must reach the public job API and runtime. */
-        *job.o(.text.sync_*)
+        /* Keep arithmetic helpers within signed 16-bit reach of early UI code
+         * even as the public sync entry points grow. */
         *libgcc.a:*(.text .text.*)
+        *job.o(.text.sync_free .text.sync_card_removed)
+        *job.o(.text.sync_*)
         *libc.a:*(.text .text.*)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *(.text .text.*)
