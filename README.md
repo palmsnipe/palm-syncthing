@@ -252,10 +252,28 @@ reads can also supply blocks for the temporary file. A local edit stops
 replacement before the Palm requests any blocks for that file or archives
 the original.
 
-The Palm downloads only missing or different blocks. Insertions that shift
-data and renames can still require a full download. Keep enough free space
-for a complete temporary copy. If the card fills during staging, the Palm
-can report a space error before it detects a conflict.
+With versioning off, the Palm can update small edits **in place**. Both
+files must have the same length and block boundaries, with verified index
+history, at most 32 MiB and at most 256 blocks. Up to eight changed blocks
+can qualify if they cover less than a third of the file. The Palm saves
+both the old and the new bytes for those blocks. A single 128 KiB edit
+needs about 256 KiB of temporary space plus metadata. Other replacements
+still need room for a complete temporary copy. The Palm downloads only
+missing or different blocks. Insertions that shift data and renames can
+still require a full download.
+
+Before writing in place, the Palm closes and checks the saved data and
+publishes a recovery record. After writing, it reopens the file and checks
+every block against the expected version before updating the catalog.
+**Stop** cancels an uncommitted edit or finishes a committed edit locally.
+If power is lost, the file may contain a partial update until PalmSyncthing
+opens the folder again. Reinsert the same card and open the folder in
+this version of PalmSyncthing before editing the file or downgrading.
+Recovery works offline. It discards uncommitted data and completes a
+committed update from the card. Leave the `PSYNC.*` files in place.
+If the card filled, free space outside the sync folder and try again.
+If recovery detects damaged saved data or an unexpected local change,
+it stops and preserves the recovery files.
 
 To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
 **Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
@@ -377,6 +395,13 @@ emptying, and refilling. It covers consecutive and scattered changes,
 including a short final block. It also checks that a local edit after a mismatched
 block or in a truncated tail preserves the file and archive, leaves no
 temporary files or journal, and lets a sibling file sync.
+`--inplace-test` checks the original FAT allocation across same-size edits,
+including a short tail and a card with too little space for a full copy.
+It also exercises dense replacement and conflict handling with versioning
+off. Run `--inplace-power-test` separately on a Tungsten E2. It captures
+the SD image during a partial overwrite, kills the writer, then opens that
+image in an independent session. The test checks offline recovery, journal
+cleanup and zero repeat requests on the next sync.
 `--device-name` checks that the Palm sends its saved name after relaunch.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
@@ -405,6 +430,9 @@ copy. It tests cancellation, short reads during staging and tail verification,
 a short write, a failed rewind, and interrupted publication.
 It also checks recovery when the shorter replacement is fully staged but
 the discarded tail of the original has yet to be verified.
+The in-place cases interrupt the commit marker, block writes, catalog
+append, cleanup and recovery itself. They also cover a damaged payload,
+edits inside and outside a patched range, and an orderly close mid-write.
 
 ## Sync benchmark
 
@@ -480,6 +508,12 @@ Schema 12 adds `staged_bytes`, the bytes written to temporary download
 files, including any bytes later overwritten. Schema 13 adds
 `known_changed_bytes`, the bytes the Palm avoided staging from the old file
 by comparing the two indexed block hashes.
+Schema 14 adds `undo_bytes` for the original bytes saved before a patch,
+`inplace_bytes` for writes to the installed file and `patch_read_bytes`
+for payload checks, application and installed-file verification. For total
+file-data writes, add `staged_bytes + undo_bytes + inplace_bytes`. Add
+`patch_read_bytes` to the schema 11 read formula for total file-data reads.
+These counts exclude metadata and any writes inside the SD controller.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -511,6 +545,8 @@ The [combined verification benchmark](docs/benchmarks/tx-combined-verification)
 compares edits to the first, middle, and last blocks.
 The [multi-block replacement benchmark](docs/benchmarks/tx-multiblock)
 measures temporary writes when replacing 1, 8, 32, or all 64 blocks.
+The [in-place benchmark](docs/benchmarks/tx-inplace) compares total reads,
+writes and sync time and records the power-loss recovery tests.
 
 ## License
 

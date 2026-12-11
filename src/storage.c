@@ -6,6 +6,7 @@
 #define CATALOG "PSYNC.C00"
 #define JOURNAL_A "PSYNC.J0"
 #define JOURNAL_B "PSYNC.J1"
+#define JOURNAL_TEMP "PSYNC.JT"
 #define TEMP_NAME "PSYNC.NEW"
 #define BACKUP_NAME "PSYNC.OLD"
 /* PSYNC02 combines four legacy buckets in each catalog file. */
@@ -17,6 +18,7 @@
 #define JOURNAL_STARTED 1
 #define JOURNAL_READY 2
 #define JOURNAL_DELETE 3
+#define JOURNAL_PATCH 4
 #define VERSIONS ".stversions"
 #define ARCHIVE_DIR_SIZE (STORAGE_ROOT_MAX + sizeof("/" VERSIONS "/") + 64)
 #define ARCHIVE_FILE_SIZE (ARCHIVE_DIR_SIZE + sizeof("/4294967295"))
@@ -783,8 +785,17 @@ static Err write_journal(const PalmStorage *store, const Char *name, const Journ
     MemMove(buffer, record, sizeof(*record));
     palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), buffer + sizeof(*record));
     Char path[INTERNAL_PATH_SIZE];
-    full_path(store, path, name);
-    return write_new(store->volume, path, buffer, sizeof(buffer));
+    /* A reset during a marker write must never publish a partial record.
+     * Only the closed, checked marker authorizes the next operation. */
+    full_path(store, path, JOURNAL_TEMP);
+    Err error = write_new(store->volume, path, buffer, sizeof(buffer));
+    if (error != errNone) return error;
+    JournalRecord checked;
+    error = read_journal(store, JOURNAL_TEMP, &checked);
+    if (!error && !bytes_equal(&checked, record, sizeof(checked))) error = vfsErrBadData;
+    if (!error) error = VFSFileRename(store->volume, path, name);
+    if (error) (void)remove_owned(store->volume, path);
+    return error;
 }
 
 static Err clear_journal(const PalmStorage *store)
@@ -799,12 +810,16 @@ static Err clear_journal(const PalmStorage *store)
     return error;
 }
 
+#include "storage_patch.inc"
+
 static StorageResult recover(PalmStorage *store)
 {
     Char final[FULL_PATH_SIZE], backup[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];
     PathDigest current, old;
     JournalRecord record;
     StorageResult status;
+    full_path(store, temporary, JOURNAL_TEMP);
+    if (remove_owned(store->volume, temporary) != errNone) return storageRecoveryNeeded;
     Err error = read_journal(store, JOURNAL_B, &record);
 
     if (!missing(error) && error != errNone) return storageRecoveryNeeded;
@@ -820,6 +835,7 @@ static StorageResult recover(PalmStorage *store)
         if (error == errNone) error = clear_journal(store);
         return error == errNone ? storageOk : storageRecoveryNeeded;
     }
+    if (record.stage == JOURNAL_PATCH) return recover_patch(store, &record);
     if (record.stage != JOURNAL_READY && record.stage != JOURNAL_DELETE)
         return storageRecoveryNeeded;
 
@@ -898,6 +914,7 @@ void storage_on_unmount(PalmStorage *store, UInt16 volume)
 {
     /* The notification is sent after VFS has invalidated every opened handle. */
     if (store->volume == volume) {
+        release_patch(store);
         storage_cache_catalog(store, false);
         palm_sha256_close(&store->nativeHash);
         storage_init(store);
@@ -1344,16 +1361,25 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     MemSet(store->previousDigest, sizeof(store->previousDigest), 0);
     store->size = size;
     store->replacing = exists;
+    store->writableOriginal = false;
     store->originalCheck = checkDone;
     if (!exists) return prepare_temporary(store);
 
-    error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
+    if (store->versioning == VERSIONING_OFF && firstBlockSize && firstBlockSize < size &&
+        !digest_equal(record.version, version) &&
+        VFSFileOpen(store->volume, final, vfsModeReadWrite, &store->previous) == errNone) {
+        store->writableOriginal = true;
+        error = errNone;
+    } else {
+        error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
+    }
     if (error == errNone) error = VFSFileSize(store->previous, &store->previousSize);
     if (error != errNone) {
         storage_file_abort(store);
         return from_vfs(error);
     }
     MemMove(store->previousDigest, record.digest, sizeof(store->previousDigest));
+    if (size != store->previousSize) store->writableOriginal = false;
     MemMove(store->previousVersion, record.version, sizeof(store->previousVersion));
     store->previousOffset = 0;
     /* Only stage early when the first block might be reusable. A whole
@@ -1395,7 +1421,15 @@ static StorageResult verify_original_step(PalmStorage *store, Sha256 *original,
     UInt32 remaining = store->previousSize - store->previousOffset;
     if (remaining) {
         UInt16 count = remaining > capacity ? capacity : (UInt16)remaining;
+        Boolean save = store->patch && patch_slice(store->patch, store->previousOffset, &count);
         Err error = read_original(store, buffer, count);
+        if (!error && save) {
+            error = write_exact(store->file, buffer, count);
+            if (!error) palm_sha256_update(&store->nativeHash, &store->digest, buffer, count);
+#ifdef PALMSYNCTHING_BENCHMARK
+            if (!error) store->undoBytes += count;
+#endif
+        }
         if (error != errNone) {
             storage_file_abort(store);
             return from_vfs(error);
@@ -1429,8 +1463,13 @@ StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt1
 {
     if (!store->volume) return storageNoCard;
     if (!store->previous || store->originalCheck != checkOriginal || !capacity) return storageIo;
-    StorageResult result = verify_original_step(store, &store->digest, buffer, capacity);
+    StorageResult result = verify_original_step(store,
+        store->patch ? &store->patch->block : &store->digest, buffer, capacity);
     if (result != storageOk) return result;
+    if (store->patch) {
+        store->patch->range = 0;
+        return storageOk;
+    }
     if (digest_equal(store->version, store->previousVersion)) {
         storage_file_abort(store);
         return storageUnchanged;
@@ -1471,6 +1510,8 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
                                  Sha256 *blockHash)
 {
     if (store->originalCheck != checkDone) return storageIo;
+    if (store->patch && (!blockHash || length > store->patch->remaining)) return storageIo;
+    if (store->patch) store->patch->remaining -= length;
     return stage_slice(store, data, length, blockHash);
 }
 
@@ -1496,6 +1537,20 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
     if (!store->volume) return storageNoCard;
     if (!store->file || !capacity || !size || offset > store->written ||
         offset > store->size || size > store->size - offset) return storageIo;
+    if (store->patch) {
+        StoragePatch *patch = store->patch;
+        if (store->originalCheck != checkDone || patch->remaining || store->written != offset ||
+            size != patch_length(&patch->plan, offset)) return storageIo;
+        if (patch->range < patch->plan.count && patch->plan.offsets[patch->range] == offset) {
+            ++patch->range;
+            patch->remaining = size;
+            return storageMissing;
+        }
+        /* Unchanged bytes stay in place. Verify the resulting ordered
+         * block hashes before recording or advertising the new version. */
+        store->written += size;
+        return storageOk;
+    }
     if (store->originalCheck == checkTail) {
         StorageResult result = verify_original_step(store, &copy->hash, buffer, capacity);
         if (result != storageOk) return result;
@@ -1564,7 +1619,7 @@ StorageResult storage_file_finish(PalmStorage *store)
     Err error;
 
     if (!store->volume) return storageNoCard;
-    if (!store->file || store->originalCheck != checkDone || store->written != store->size)
+    if (store->patch || !store->file || store->originalCheck != checkDone || store->written != store->size)
         return storageIo;
     error = VFSFileClose(store->file);
     store->file = vfsInvalidFileRef;
@@ -1611,6 +1666,7 @@ StorageResult storage_file_finish(PalmStorage *store)
 void storage_file_abort(PalmStorage *store)
 {
     Char final[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];
+    release_patch(store);
     store->originalCheck = checkDone;
     if (store->previous) {
         (void)VFSFileClose(store->previous);
@@ -1634,6 +1690,7 @@ void storage_file_abort(PalmStorage *store)
 
 void storage_close(PalmStorage *store)
 {
+    if (store->patch) drain_patch(store);
     storage_cache_catalog(store, false);
     storage_file_abort(store);
     storage_spool_close(store);

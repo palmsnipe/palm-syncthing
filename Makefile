@@ -228,7 +228,7 @@ storage-probe:
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp SEGMENTS= \
 		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
 
-$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c src/storage.c src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)
+$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c tests/patch_probe.inc src/storage.c src/storage_patch.inc src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

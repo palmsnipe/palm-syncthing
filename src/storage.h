@@ -14,6 +14,14 @@
 #define STORAGE_DIGEST_SIZE 32
 #define STORAGE_SCAN_CACHE_SIZE (48UL * 1024)
 #define STORAGE_FOLDER_PAGE 6
+#define STORAGE_PATCH_BLOCKS 8
+
+/* The patch payload is this fixed 68K header, then the original bytes of
+ * the selected blocks in order, then their verified replacements. */
+typedef struct {
+    UInt32 size, blockSize, bytes, catalogEnd, count;
+    UInt32 offsets[STORAGE_PATCH_BLOCKS];
+} StoragePatchPlan;
 
 typedef enum {
     storageOk,
@@ -58,6 +66,8 @@ typedef struct {
     Boolean replacing;
     Boolean stageStarted;
     Boolean ownsTemporary;
+    Boolean writableOriginal;
+    struct StoragePatch *patch;
     Boolean allowMissing;
     UInt8 catalogMask;
     VersioningMode versioning;
@@ -67,6 +77,7 @@ typedef struct {
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
     UInt32 writeTicks, writeHashTicks, stagedBytes;
+    UInt32 undoBytes, inplaceBytes, patchReadBytes;
 #endif
 } PalmStorage;
 
@@ -124,6 +135,10 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
                                  UInt32 firstBlockSize);
 /* Call once per event-loop slice while the previous call returns storageChecking. */
 StorageResult storage_file_prepare_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
+/* Optional after begin, before the first read. A declined plan leaves the
+ * normal copy path intact. A selected plan returns storageChecking. */
+StorageResult storage_patch_begin(PalmStorage *store, StoragePatchPlan *plan);
+StorageResult storage_patch_finish_step(PalmStorage *store, UInt8 *buffer, UInt16 capacity);
 /* Read at most one slice from the exclusively open original. Pass NULL for
  * expected at block start to skip a known mismatch. Repeat with the same
  * block and scratch on storageChecking. Only storageMissing authorizes a

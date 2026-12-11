@@ -65,7 +65,7 @@ typedef struct {
     StorageBlockCopy blockCopy;
     Sha256 blockList;
     UInt32 blockNumber, blockReceived, advertisedBlocks;
-    Boolean preparing, downloading, copying, readyToPublish, removed;
+    Boolean preparing, downloading, copying, readyToPublish, publishing, removed;
     UInt32 entries, processed;
     Char lastDownloaded[BEP_PATH_MAX + 1];
     UInt32 downloaded, unchanged, skipped, conflicts;
@@ -561,7 +561,7 @@ static Boolean NextBlock(SyncJob *job)
 
     if (storage->previous) {
         const UInt8 *candidate = block->hash;
-        if (!transfer->copying && SD_CALL(job, manifest_block_differs)(&transfer->manifest,
+        if (!storage->patch && !transfer->copying && SD_CALL(job, manifest_block_differs)(&transfer->manifest,
                 &transfer->previousBlocks, transfer->blockNumber, block)) {
             candidate = NULL;
 #ifdef PALMSYNCTHING_BENCHMARK
@@ -584,10 +584,13 @@ static Boolean NextBlock(SyncJob *job)
         }
         if (result != storageMissing)
             return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
+#ifdef PALMSYNCTHING_BENCHMARK
+        if (storage->patch) transfer->knownChangedBytes += block->size;
+#endif
     }
 
     /* A nonmatching candidate has already been rewound to this block's start. */
-    if (transfer->blockNumber) SD_CALL(job, sha256_init)(&transfer->blockCopy.hash);
+    if (transfer->blockNumber || storage->patch) SD_CALL(job, sha256_init)(&transfer->blockCopy.hash);
 
     UInt16 capacity;
     UInt8 *out = TxSpace(job, &capacity);
@@ -762,9 +765,9 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         if (!job->request) break;
         if (transfer->error || transfer->removed) return 0;
         if (length > transfer->block.size - transfer->blockReceived) break;
-        /* The file digest starts at the first block, so one hash is enough
-         * until the next block starts with a fresh state. */
-        Sha256 *blockHash = transfer->blockNumber ? &transfer->blockCopy.hash : NULL;
+        /* A packed patch has a header and undo bytes before block zero. */
+        Sha256 *blockHash = transfer->blockNumber || transfer->storage.patch ?
+            &transfer->blockCopy.hash : NULL;
         StorageResult result = SD_CALL(job, storage_file_write)(&transfer->storage, data, length, blockHash);
         if (result != storageOk) FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
         else transfer->blockReceived += length;
@@ -787,7 +790,7 @@ static int Receive(void *context, BepEvent event, const void *data, uint16_t len
         if (response->data_size != transfer->block.size ||
             transfer->blockReceived != transfer->block.size) break;
         UInt8 digest[32];
-        if (transfer->blockNumber)
+        if (transfer->blockNumber || transfer->storage.patch)
             SD_CALL(job, sha256_final)(&transfer->blockCopy.hash, digest);
         else
             SD_CALL(job, storage_file_prefix_digest)(&transfer->storage, digest);
@@ -1041,8 +1044,19 @@ static Boolean FilePrepared(SyncJob *job, StorageResult result)
         transfer->blockNumber = 0;
         if (transfer->storage.previous) {
             EnsureRecordBuffer(job);
-            SD_CALL(job, manifest_previous_blocks)(&transfer->manifest, &transfer->entry,
-                &transfer->storage, &transfer->previousBlocks);
+            if (!transfer->storage.patch) {
+                SD_CALL(job, manifest_previous_blocks)(&transfer->manifest, &transfer->entry,
+                    &transfer->storage, &transfer->previousBlocks);
+                result = SD_CALL(job, manifest_plan_patch)(&transfer->manifest, &transfer->entry,
+                    &transfer->previousBlocks, &transfer->storage);
+                if (result != storageOk) {
+                    transfer->downloading = false;
+                    if (result != storageChecking)
+                        return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
+                    transfer->preparing = true;
+                    return true;
+                }
+            }
             SD_CALL(job, sha256_init)(&transfer->blockList);
             /* Start the first candidate read on the next event-loop slice. */
             transfer->block.offset = 0;
@@ -1860,7 +1874,7 @@ static Boolean BepStep(SyncJob *job)
         if (!transfer->readyToPublish) return NextBlock(job);
         /* Reused blocks need no peer response. Bind the hashes read from
          * the SD index back to the checked entry before publishing. */
-        if (transfer->storage.previous) {
+        if (transfer->storage.previous && !transfer->publishing) {
             UInt8 version[32];
             SD_CALL(job, sha256_final)(&transfer->blockList, version);
             if (MemCmp(version, transfer->entry.version, sizeof(version)) != 0)
@@ -1869,10 +1883,16 @@ static Boolean BepStep(SyncJob *job)
 #ifdef PALMSYNCTHING_BENCHMARK
         UInt32 started = TimGetTicks();
 #endif
-        StorageResult result = SD_CALL(job, storage_file_finish)(&transfer->storage);
+        StorageResult result = transfer->storage.patch ?
+            SD_CALL(job, storage_patch_finish_step)(&transfer->storage,
+                job->recordRx ? job->recordRx : job->rx,
+                job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx)) :
+            SD_CALL(job, storage_file_finish)(&transfer->storage);
 #ifdef PALMSYNCTHING_BENCHMARK
         transfer->publishTicks += TimGetTicks() - started;
 #endif
+        transfer->publishing = result == storageChecking;
+        if (transfer->publishing) return true;
         if (result != storageOk) return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
         transfer->readyToPublish = transfer->downloading = false;
         ++transfer->downloaded;
@@ -2022,6 +2042,17 @@ Boolean sync_step(SyncJob *job)
 {
     job->waitingForTls = false;
     if (job->stop) {
+        /* Before J1 we can cancel outright. Once committed, finish this
+         * patch without requesting or advertising anything else. */
+        FolderTransfer *transfer = &job->transfer;
+        if (transfer->publishing && transfer->storage.patch && !transfer->storage.stageStarted &&
+            !transfer->error) {
+            StorageResult result = SD_CALL(job, storage_patch_finish_step)(&transfer->storage,
+                job->recordRx ? job->recordRx : job->rx,
+                job->recordRx ? RX_RECORD_SIZE : sizeof(job->rx));
+            if (result == storageChecking) return true;
+            if (result != storageOk) FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
+        }
         job->finish = true;
         return false;
     }
@@ -2306,7 +2337,7 @@ static void SaveBenchmark(const SyncJob *job)
     PalmTlsSessionProfile profile = { .structSize = PALM_TLS_SESSION_PROFILE_SIZE };
     if (PalmTlsLibGetSessionProfile(job->tls.ref, job->session, &profile) != errNone ||
         !profile.handshake.complete) return;
-    Char record[704];
+    Char record[768];
     /* The fixed workload fits a 32-bit byte count on Palm OS. */
     StrPrintF(record,
         "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu"
@@ -2335,9 +2366,11 @@ static void SaveBenchmark(const SyncJob *job)
         transfer->scanBytes, transfer->local.scannedFiles, transfer->localOpenTicks,
         transfer->deleteTicks, transfer->replayTicks, transfer->applyTicks,
         transfer->fileBeginTicks, transfer->uploads, transfer->scanIndexTicks);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu\n", transfer->deferredBytes, transfer->scanBlockBytes,
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        transfer->deferredBytes, transfer->scanBlockBytes,
         transfer->storage.checkBytes, transfer->storage.reuseBytes, transfer->storage.combinedBytes,
-        transfer->storage.stagedBytes, transfer->knownChangedBytes);
+        transfer->storage.stagedBytes, transfer->knownChangedBytes, transfer->storage.undoBytes,
+        transfer->storage.inplaceBytes, transfer->storage.patchReadBytes);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;

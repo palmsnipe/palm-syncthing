@@ -66,6 +66,8 @@ void manifest_previous_blocks(Manifest *manifest, const ManifestEntry *entry,
 /* Only a mismatch can skip a candidate. A match still requires checking the SD bytes. */
 Boolean manifest_block_differs(const Manifest *manifest, const ManifestBlocks *previous,
                                UInt32 index, const BepBlock *block);
+StorageResult manifest_plan_patch(const Manifest *manifest, const ManifestEntry *entry,
+                                  const ManifestBlocks *previous, PalmStorage *store);
 Boolean manifest_advertise(Manifest *manifest, uint64_t indexId);
 /* A peer can send a newer index entry before requesting its last verified
  * copy. Select the latest entry actually offered in this session. */

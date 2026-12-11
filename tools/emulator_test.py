@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, suppress
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -235,7 +236,144 @@ def block_requests(lines, folder, name):
     return sum(message in line for line in lines)
 
 
+def check_no_journal(directory, label):
+    for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1", "PSYNC.JT"):
+        if (directory / internal).exists():
+            raise RuntimeError(f"{label}: left {internal} on the card")
+
+
+def test_interrupted_patch(args, emulator, work, server_log, shares, expected, gui_port, api_key):
+    """Recover a FAT image taken during a real write with no app memory carried over."""
+    folder, name = "test-a", "delta.bin"
+    destination, files = expected[folder]
+    baseline, cut = work / "original.img", work / "interrupted.img"
+    session, mount = work / "paired.session", work / "mount"
+    scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
+                   method="POST", data=b"", headers={"X-API-Key": api_key})
+
+    def publish(data):
+        (shares[folder] / name).write_bytes(data)
+        with urlopen(scan, timeout=10):
+            pass
+        files[name] = data
+
+    block = 128 * 1024
+    rng = random.Random(183)
+    original = rng.randbytes(25 * block)
+    changed = 8 * block
+    revision = rng.randbytes(changed) + original[changed:]
+    publish(original)
+    if block_requests(sync_all(emulator, server_log, args.timeout), folder, name) != 25:
+        raise RuntimeError("expected a complete initial download")
+    launch_app(emulator, "Launcher")
+    emulator.require(f"save-sd {cli_path(baseline)}", "wrote SD image to")
+    emulator.send("unmount", "no sd card mounted", 1)
+    time.sleep(1)
+    emulator.require(f"save-session {cli_path(session)}", "wrote session to")
+    with mount_card(baseline, mount, readonly=True):
+        verify_files(mount, expected)
+    # Locate two sectors by their random contents, so a fragmented file
+    # also works. Detect an actual partial overwrite before killing the VM.
+    with baseline.open("rb") as image, mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as card:
+        first = card.find(original[:512])
+        last = card.find(original[changed - 512:changed])
+    if min(first, last) < 0:
+        raise RuntimeError("could not locate changed sectors on the SD image")
+
+    publish(revision)
+    with (args.output / "power.log").open("w", buffering=1) as log:
+        writer = Emulator([str(args.emulator), "--device", args.device, "--net-native", "--no-sound",
+                           "--mips", "180", str(session)], log)
+        try:
+            until(lambda: writer.send("automation-status", "automation ready", 1), 30,
+                  "copy of the paired session did not start")
+            time.sleep(1)
+            writer.send(f"mount {cli_path(baseline)}", "CMD5", 3)
+            time.sleep(2)
+            launch_app(writer, "PalmSyncthing")
+            time.sleep(1)
+            tap(writer, 80, 24)
+            offset = server_log.stat().st_size
+            tap(writer, 115, 149)
+
+            def messages():
+                with server_log.open("rb") as trace:
+                    trace.seek(offset)
+                    return trace.read().decode(errors="replace").splitlines()
+
+            until(lambda: block_requests(messages(), folder, name) >= 8, args.timeout,
+                  "the interrupted sync never requested all eight blocks")
+            for _ in range(50):
+                writer.require(f"save-sd {cli_path(cut)}", "wrote SD image to")
+                with cut.open("rb") as image:
+                    image.seek(first)
+                    start = image.read(512)
+                    image.seek(last)
+                    end = image.read(512)
+                if start == revision[:512] and end == original[changed - 512:changed]:
+                    writer.process.kill()
+                    break
+                if end == revision[changed - 512:changed]:
+                    raise RuntimeError("missed the partial-write window")
+                time.sleep(0.15)
+            else:
+                raise RuntimeError("failed to capture an interrupted in-place write")
+        finally:
+            writer.close()
+
+    with mount_card(cut, mount, readonly=True):
+        folder_path = mount / destination
+        partial = (folder_path / name).read_bytes()
+        if partial in (original, revision) or len(partial) != len(original):
+            raise RuntimeError("the interrupted file was not a mix of old and new data")
+        if not all((folder_path / item).exists() for item in ("PSYNC.J0", "PSYNC.J1", "PSYNC.NEW")):
+            raise RuntimeError("interrupted update was missing its journal or payload")
+
+    # Find latest opens the bound folder without starting a sync. Recovery
+    # must finish using only the saved card, before the peer is contacted.
+    offset = server_log.stat().st_size
+    emulator.send(f"mount {cli_path(cut)}", "CMD5", 3)
+    time.sleep(2)
+    launch_app(emulator, "PalmSyncthing")
+    time.sleep(1)
+    tap(emulator, 80, 24)
+    tap(emulator, 29, 58)
+    tap(emulator, 135, 43)
+    tap(emulator, 30, 35)
+    type_text(emulator, name)
+    tap(emulator, 34, 52)
+    recovered = work / "recovered.img"
+    for _ in range(30):
+        time.sleep(1)
+        emulator.require(f"save-sd {cli_path(recovered)}", "wrote SD image to")
+        with recovered.open("rb") as image:
+            image.seek(last)
+            if image.read(512) != revision[changed - 512:changed]:
+                continue
+        with mount_card(recovered, mount, readonly=True):
+            if (mount / destination / "PSYNC.J0").exists():
+                continue
+            verify_files(mount, expected)
+            check_no_journal(mount / destination, "recovered")
+            break
+    else:
+        raise RuntimeError("offline recovery did not finish")
+    screenshot(emulator, args.output, "offline-recovered")
+    if b"Established secure connection" in server_log.read_bytes()[offset:]:
+        raise RuntimeError("the Palm contacted the peer during offline recovery")
+    tap(emulator, 24, 147)  # Dismiss the no-archive alert
+    tap(emulator, 118, 149)  # Back to Folders
+    lines = sync_all(emulator, server_log, args.timeout)
+    if block_requests(lines, folder, name):
+        raise RuntimeError("the recovered file needed another download")
+    stats = {"changed_bytes": changed,
+             "partial_bytes_different": sum(a != b for a, b in zip(partial, original)),
+             "recovery_requests": 0}
+    (args.output / "power-recovery.json").write_text(json.dumps(stats, indent=2) + "\n")
+
+
 def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api_key):
+    inplace = args.delta_test == "inplace"
     folder, name = "test-a", "delta.bin"
     destination, files = expected[folder]
     source = shares[folder] / name
@@ -243,6 +381,13 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
     scan = Request(f"http://127.0.0.1:{gui_port}/rest/db/scan?folder={folder}",
                    method="POST", data=b"", headers={"X-API-Key": api_key})
     requests = {}
+
+    def insert_card(card):
+        launch_app(emulator, "Launcher")
+        emulator.send("unmount", "no sd card mounted", timeout=1)
+        emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
+        time.sleep(2)
+        launch_app(emulator, "PalmSyncthing")
 
     def sync(label, revision, previous=None, local=None):
         source.write_bytes(revision)
@@ -261,49 +406,94 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
         emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
         with mount_card(image, mount, readonly=True):
             verify_files(mount, expected)
-            for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1"):
-                if (mount / destination / internal).exists():
-                    raise RuntimeError(f"{label}: left {internal} on the card")
+            check_no_journal(mount / destination, label)
+            if inplace:
+                if (mount / destination / ".stversions").exists():
+                    raise RuntimeError(f"{label}: unexpected archive with versioning off")
+                # macOS derives a nonempty FAT16 file's inode from its first
+                # cluster. A staged replacement must allocate a different one
+                # while the original is still present, even for identical sizes.
+                return (mount / destination / name).stat().st_ino
             if previous is not None:
                 copies = list((mount / destination / ".stversions").glob("*/*"))
                 if len(copies) != 1 or copies[0].read_bytes() != previous:
                     raise RuntimeError(f"{label}: expected the previous complete file in Trash Can")
                 return copies[0].relative_to(mount)
 
-    tap(emulator, 29, 58)  # First folder
-    tap(emulator, 62, 43)  # Edit
-    tap(emulator, 118, 132)
-    tap(emulator, 109, 100)  # Trash Can keeps the last complete revision
-    tap(emulator, 24, 149)
     block = 128 * 1024
     rng = random.Random(73)
-    original = rng.randbytes(2 * block + 257)
-    middle = edit_byte(original, block + 13)
-    grown = middle + rng.randbytes(block + 384)
-    # The new partial tail is already present as a prefix of the old third block.
-    truncated = grown[:2 * block + 117]
-    first = edit_byte(truncated, 0)
-    sync("initial", original)
-    sync("middle", middle, original)
-    sync("growth", grown, middle)
-    sync("truncate", truncated, grown)
-    sync("first", first, truncated)
-    replaced = rng.randbytes(len(first))
-    sync("replace", replaced, first)
-    sync("empty", b"", replaced)
-    refilled = rng.randbytes(10 * block + 117)
-    sync("refill", refilled, b"")
-    # Change blocks 0, 3, 7, 8 and the short final block. The Palm must
-    # resume reuse across gaps as well as handle consecutive misses.
-    scattered = refilled
-    for offset in (0, 3 * block + 17, 8 * block - 1, 8 * block, len(refilled) - 1):
-        scattered = edit_byte(scattered, offset)
-    archive = sync("scattered", scattered, refilled)
+    if inplace:
+        # An ordinary folder defaults to versioning off. First exercise
+        # both sides of the sparse/dense cutoff on the same installed path.
+        original = rng.randbytes(10 * block + 117)
+        initial = sync("initial", original)
+        refilled = rng.randbytes(len(original))
+        installed = sync("replace", refilled)
+        if installed == initial:
+            raise RuntimeError("full replacement did not use a temporary copy")
+        wanted = {"initial": 11, "replace": 11}
+        scattered = refilled
+        for label, offsets in (("first", (0,)), ("middle", (5 * block + 13,)),
+                               ("last", (len(refilled) - 1,)),
+                               ("scattered", (0, 7 * block, 8 * block, len(refilled) - 1)),
+                               ("unchanged", ())):
+            for offset in offsets:
+                scattered = edit_byte(scattered, offset)
+            wanted[label] = len(offsets)
+            if sync(label, scattered) != installed:
+                raise RuntimeError(f"{label}: the original FAT allocation was replaced")
+        # Limit free space on a copy of the exported card. Two 128 KiB
+        # edits and their backups fit, but a full 1.25 MiB copy cannot.
+        limited = work / "low-space.img"
+        image.rename(limited)
+        with mount_card(limited, mount):
+            with (mount / "reserve.bin").open("wb") as filler:
+                filler.truncate(shutil.disk_usage(mount).free - 1024 * 1024)
+            if shutil.disk_usage(mount).free >= len(scattered):
+                raise RuntimeError("could not constrain free space on the FAT image")
+        insert_card(limited)
+        scattered = edit_byte(edit_byte(scattered, block + 1), 3 * block + 5)
+        wanted["low-space"] = 2
+        if sync("low-space", scattered) != installed:
+            raise RuntimeError("low-space: the original FAT allocation was replaced")
+    else:
+        tap(emulator, 29, 58)  # First folder
+        tap(emulator, 62, 43)  # Edit
+        tap(emulator, 118, 132)
+        tap(emulator, 109, 100)  # Trash Can keeps the last complete revision
+        tap(emulator, 24, 149)
+        original = rng.randbytes(2 * block + 257)
+        middle = edit_byte(original, block + 13)
+        grown = middle + rng.randbytes(block + 384)
+        # The new partial tail is already present as a prefix of the old third block.
+        truncated = grown[:2 * block + 117]
+        first = edit_byte(truncated, 0)
+        sync("initial", original)
+        sync("middle", middle, original)
+        sync("growth", grown, middle)
+        sync("truncate", truncated, grown)
+        sync("first", first, truncated)
+        replaced = rng.randbytes(len(first))
+        sync("replace", replaced, first)
+        sync("empty", b"", replaced)
+        refilled = rng.randbytes(10 * block + 117)
+        sync("refill", refilled, b"")
+        # Change blocks 0, 3, 7, 8 and the short final block. The Palm must
+        # resume reuse across gaps as well as handle consecutive misses.
+        scattered = refilled
+        for offset in (0, 3 * block + 17, 8 * block - 1, 8 * block, len(refilled) - 1):
+            scattered = edit_byte(scattered, offset)
+        archive = sync("scattered", scattered, refilled)
+        wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
+                  "replace": 3, "empty": 0, "refill": 11, "scattered": 5}
 
     # Start each conflict from the same verified card. The local edit is
     # beyond all changed blocks or outside the new file.
     baseline = work / "before-conflicts.img"
     image.rename(baseline)
+    if inplace:
+        with mount_card(baseline, mount):
+            (mount / "reserve.bin").unlink()
     local = edit_byte(scattered, len(scattered) - 1)
     multi = edit_byte(edit_byte(scattered, 0), 8 * block + 9)
     for label, revision in (("conflict", edit_byte(scattered, block + 9)),
@@ -315,20 +505,15 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
             target = mount / destination / name
             target.write_bytes(local)
             target.with_name("._" + name).unlink(missing_ok=True)
-        launch_app(emulator, "Launcher")
-        emulator.send("unmount", "no sd card mounted", timeout=1)
-        emulator.send(f"mount {cli_path(card)}", "sd card already mounted", timeout=2)
-        time.sleep(2)
-        launch_app(emulator, "PalmSyncthing")
+        insert_card(card)
         # A fresh sibling proves that the rest of the folder still synced.
         files["sibling.txt"] = f"desktop update alongside {label}\n".encode()
         (shares[folder] / "sibling.txt").write_bytes(files["sibling.txt"])
-        if sync(label, revision, refilled, local=local) != archive:
+        result = sync(label, revision, refilled, local=local)
+        if not inplace and result != archive:
             raise RuntimeError(f"{label}: a conflict replaced the archived revision")
     (args.output / "delta-requests.json").write_text(json.dumps(requests, indent=2) + "\n")
-    wanted = {"initial": 3, "middle": 1, "growth": 2, "truncate": 0, "first": 1,
-              "replace": 3, "empty": 0, "refill": 11, "scattered": 5,
-              "conflict": 0, "multi-conflict": 0, "truncate-conflict": 0}
+    wanted.update({"conflict": 0, "multi-conflict": 0, "truncate-conflict": 0})
     if requests != wanted:
         raise RuntimeError(f"Unexpected BEP block requests: {requests}, expected {wanted}")
 
@@ -1114,7 +1299,9 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
                 screenshot(emulator, output, "upgraded-folders")
                 (output / "upgrade-result.txt").write_text(
                     "Verified SD bytes before upgrade and the same Device ID after upgrade.\n")
-            if args.delta_test:
+            if args.delta_test == "power":
+                test_interrupted_patch(args, emulator, work, server_log, shares, expected, gui_port, api_key)
+            elif args.delta_test:
                 test_delta(args, emulator, work, server_log, shares, expected, gui_port, api_key)
             elif args.versioning:
                 test_versioning(args, emulator, work, server_log, shares, expected, gui_port, api_key)
@@ -1179,8 +1366,13 @@ def main():
                         help="verify stock Syncthing receives the persisted Palm name")
     parser.add_argument("--send-receive", action="store_true",
                         help="verify preview and actual uploads to stock Syncthing")
-    parser.add_argument("--delta-test", action="store_true",
+    deltas = parser.add_mutually_exclusive_group()
+    deltas.add_argument("--delta-test", action="store_const", const="versioned",
                         help="verify changed-block downloads, archives, and local edit protection")
+    deltas.add_argument("--inplace-test", dest="delta_test", action="store_const", const="inplace",
+                        help="verify sparse edits keep the FAT allocation and preserve local conflicts")
+    deltas.add_argument("--inplace-power-test", dest="delta_test", action="store_const", const="power",
+                        help="interrupt an E2 emulator during a write and verify offline SD recovery")
     parser.add_argument("--output", type=Path, help="new directory for logs and screenshots")
     parser.add_argument("--timeout", type=int, help="sync timeout in seconds (600 for --serve-test, otherwise 60)")
     args = parser.parse_args()
@@ -1195,7 +1387,9 @@ def main():
     if scenarios > 1:
         parser.error("run the selected scenarios separately")
     if args.delta_test and (args.presence or args.versioning or args.send_receive or args.upgrade_from):
-        parser.error("run --delta-test separately from other sync scenarios")
+        parser.error("run a delta test separately from other sync scenarios")
+    if args.delta_test == "power" and args.device != "e2":
+        parser.error("--inplace-power-test requires an E2 session")
     if args.upgrade_from:
         args.upgrade_from = args.upgrade_from.resolve()
         if not args.upgrade_from.is_file() or args.browse or args.discovery:
@@ -1253,7 +1447,11 @@ def main():
                 emulator.close()
     setup = "Selected a LAN peer" if args.discovery else "Saved SD import"
     reseed = " after relaunch without redrawing" if args.reuse_stylus_seed else ""
-    if args.delta_test:
+    if args.delta_test == "power":
+        print("PASS: Captured a partial write, recovered offline, and synced without a repeat download.")
+    elif args.delta_test == "inplace":
+        print("PASS: In-place edits, low space, full replacement fallback, block requests, and local conflicts.")
+    elif args.delta_test:
         print("PASS: Verified delta block requests, SD contents, archived revisions, and local conflict.")
     elif args.send_receive:
         print("PASS: Preview, uploads, two-way block edits, renames, recreation, and conflict preservation.")

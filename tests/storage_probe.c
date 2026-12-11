@@ -20,6 +20,11 @@ static Err probe_close(FileRef file);
 #define FAIL_REUSE_READ 7
 #define FAIL_REUSE_REWIND 8
 #define FAIL_REUSE_WRITE 9
+#define FAIL_PATCH_MARKER 10
+#define FAIL_PATCH_CATALOG 11
+#define FAIL_PATCH_DELETE 12
+#define FAIL_PATCH_CLEANUP 13
+#define FAIL_PATCH_TORN_ROW 14
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
@@ -58,8 +63,17 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
 
 static Err probe_write(FileRef file, UInt32 size, const void *data, UInt32 *count)
 {
-    UInt32 failure;
-    if (size && FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure) == errNone && failure == FAIL_REUSE_WRITE) {
+    UInt32 failure = 0;
+    (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure);
+    if (size == sizeof(CatalogRow) && failure == FAIL_PATCH_TORN_ROW) {
+        CatalogRow torn = *(const CatalogRow *)data;
+        torn.hash[0] ^= 1;
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        (void)VFSFileWrite(file, size, &torn, count);
+        return vfsErrFileGeneric;
+    }
+    if (size && (failure == FAIL_REUSE_WRITE ||
+                 (failure == FAIL_PATCH_CATALOG && size == sizeof(CatalogRow)))) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         --size;  /* A successful VFS call can still leave a short write. */
     }
@@ -91,6 +105,12 @@ static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
 {
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
+    if (failPublish == FAIL_PATCH_MARKER && !StrCompare(name, JOURNAL_B)) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        /* The rename made it to the card but its acknowledgement did not. */
+        (void)VFSFileRename(volume, path, name);
+        return vfsErrVolumeBadRef;
+    }
     if (failPublish == 1 && StrCompare(base_name(path), TEMP_NAME) == 0) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrVolumeBadRef;
@@ -103,6 +123,8 @@ static Err probe_delete(UInt16 volume, const Char *path)
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
     if ((failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) ||
+        (failPublish == FAIL_PATCH_DELETE && !StrCompare(base_name(path), JOURNAL_B)) ||
+        (failPublish == FAIL_PATCH_CLEANUP && !StrCompare(base_name(path), TEMP_NAME)) ||
         (failPublish == 3 && StrCompare(base_name(path), "delete.txt") == 0)) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrVolumeBadRef;
@@ -131,6 +153,8 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 }
 
 #define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
+
+#include "patch_probe.inc"
 
 static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *binding)
 {
@@ -537,6 +561,8 @@ static UInt16 exercise(void)
     error = check_index_cache(store);
     if (error) goto done;
     error = check_previous_blocks(store);
+    if (error) goto done;
+    error = check_patch_recovery(store, &binding);
     if (error) goto done;
     error = check_archive_pruning(store);
     if (error) goto done;

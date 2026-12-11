@@ -390,6 +390,45 @@ Boolean manifest_block_differs(const Manifest *manifest, const ManifestBlocks *p
         MemCmp(prior.hash, block->hash, sizeof(prior.hash)) != 0;
 }
 
+/* Unlike a speculative skip, a patch must account for every unchanged
+ * block. Bind BOTH lists back to their saved digests and require identical
+ * geometry. Bound the optional preflight work on the Palm event loop. */
+StorageResult manifest_plan_patch(const Manifest *manifest, const ManifestEntry *entry,
+                                  const ManifestBlocks *previous, PalmStorage *store)
+{
+    if (!store->writableOriginal || !previous->count || previous->count != entry->blocks ||
+        entry->blocks > 256 || !entry->file.block_size) return storageOk;
+    StoragePatchPlan plan = {.size = store->size, .blockSize = entry->file.block_size};
+    Sha256 oldList, newList;
+    sha256_init(&oldList);
+    sha256_init(&newList);
+    UInt32 at = 0;
+    for (UInt32 i = 0; i < entry->blocks; ++i) {
+        BepBlock old, next;
+        UInt32 size = plan.size - at;
+        if (size > plan.blockSize) size = plan.blockSize;
+        if (!size || !ReadAt(manifest->file, previous->start + i * sizeof(old), &old, sizeof(old)) ||
+            !manifest_block(manifest, i, &next) || !old.hash_valid || !next.hash_valid ||
+            old.offset != at || next.offset != at || old.size != size || next.size != size)
+            return storageOk;
+        sha256_update(&oldList, old.hash, sizeof(old.hash));
+        sha256_update(&newList, next.hash, sizeof(next.hash));
+        if (MemCmp(old.hash, next.hash, sizeof(old.hash))) {
+            plan.bytes += size;
+            if (plan.count == STORAGE_PATCH_BLOCKS || plan.bytes > (plan.size - 1) / 3)
+                return storageOk;
+            plan.offsets[plan.count++] = at;
+        }
+        at += size;
+    }
+    UInt8 digest[32];
+    sha256_final(&oldList, digest);
+    if (!plan.count || at != plan.size || MemCmp(digest, store->previousVersion, 32)) return storageOk;
+    sha256_final(&newList, digest);
+    if (MemCmp(digest, store->version, 32)) return storageOk;
+    return storage_patch_begin(store, &plan);
+}
+
 static Boolean FindEntry(Manifest *manifest, const Char *path, ManifestEntry *entry,
                          Boolean *found, uint64_t advertised)
 {

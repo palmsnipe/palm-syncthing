@@ -45,6 +45,7 @@ SCHEMAS[10] = SCHEMAS[9] + ("deferred_bytes", "scan_block_bytes", "check_bytes",
 SCHEMAS[11] = SCHEMAS[10] + ("combined_bytes",)
 SCHEMAS[12] = SCHEMAS[11] + ("staged_bytes",)
 SCHEMAS[13] = SCHEMAS[12] + ("known_changed_bytes",)
+SCHEMAS[14] = SCHEMAS[13] + ("undo_bytes", "inplace_bytes", "patch_read_bytes")
 
 
 def digest(path):
@@ -276,6 +277,19 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
                               row.get("deferred_bytes", 0), row.get("uploads")) != (
             0 if cold else len(sizes), 0 if cold else total_bytes - deferred, deferred, 0):
         raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
+    # The paired fixture has versioning off, an intact peer index, and fixed
+    # block boundaries. Require eligible edits to exercise the in-place path.
+    patch = ("inplace_bytes" in row and phase == "changed" and
+             args.delta_count <= 8 and 3 * expected_bytes < total_bytes)
+    if "inplace_bytes" in row:
+        payload = expected_bytes if patch else 0
+        if (row["undo_bytes"], row["inplace_bytes"]) != (payload, payload):
+            raise ValueError(f"unexpected undo or in-place write count for {phase}: {row}")
+        # Read back undo and replacement data, replay the replacement, and
+        # verify the installed file. Metadata is excluded from these counts.
+        patch_reads = total_bytes + 3 * payload if patch else 0
+        if row["patch_read_bytes"] != patch_reads:
+            raise ValueError(f"unexpected in-place read count for {phase}: {row}")
     if args.workload == "delta" and "check_bytes" in row:
         checked = total_bytes if phase == "changed" or (not cold and not args.send_receive) else 0
         # The fixture retains the peer index and every block has the same
@@ -284,13 +298,13 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
         skipped = expected_bytes if history and phase == "changed" else 0
         if row.get("known_changed_bytes", 0) != skipped:
             raise ValueError(f"unexpected bytes skipped using prior block hashes: {row}")
-        copied = total_bytes - skipped if phase == "changed" else 0
+        copied = total_bytes - skipped if phase == "changed" and not patch else 0
         if (row["check_bytes"], row["reuse_bytes"], row["scan_block_bytes"]) != (checked, copied, 0):
             raise ValueError(f"unexpected SD verification or block hashing for {phase}: {row}")
         if "combined_bytes" in row:
             # Without history the first mismatch is also read and staged.
             prefix_blocks = args.delta_block if history else args.delta_block + 1
-            combined = prefix_blocks * DELTA_BLOCK if phase == "changed" else 0
+            combined = prefix_blocks * DELTA_BLOCK if phase == "changed" and not patch else 0
             if row["combined_bytes"] != combined:
                 raise ValueError(f"unexpected number of shared verification and reuse bytes: {row}")
     if "staged_bytes" in row and row["staged_bytes"] != expected_bytes + row["reuse_bytes"]:
