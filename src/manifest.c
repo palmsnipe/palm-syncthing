@@ -25,12 +25,15 @@ static Boolean SamePath(const Char *a, const Char *b)
 
 static ManifestLink *LinkSlot(Manifest *manifest, UInt32 offset)
 {
-    ManifestLink *links = manifest->links;
-    if (!links) return NULL;
-    /* Spread both the 422-byte local and 468-byte one-block strides. */
-    UInt16 slot = (offset * UINT32_C(0x7feb352d)) >> (32 - MANIFEST_CACHE_BITS);
+    ManifestLinks *cache = manifest->links;
+    if (!cache) return NULL;
+    ManifestLink *links = cache->slots;
+    UInt16 mask = (1U << cache->bits) - 1;
+    /* Fold the same eleven bits into either table. The 468-byte stride
+     * visits every slot, and the 422-byte stride needs few extra probes. */
+    UInt16 slot = ((offset * UINT32_C(0x572287a9)) >> (32 - MANIFEST_MAX_BITS)) & mask;
     for (UInt16 i = 1; i < 4 && links[slot].offset && links[slot].offset != offset; ++i)
-        slot = (slot + 1) & (MANIFEST_CACHE_SLOTS - 1);
+        slot = (slot + 1) & mask;
     return &links[slot];
 }
 
@@ -73,7 +76,7 @@ static Boolean ValidCheckpoint(const ManifestCheckpoint *checkpoint, UInt32 size
 }
 
 Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
-                      uint64_t *sequence, UInt32 *entries, ManifestLink *links)
+                      uint64_t *sequence, UInt32 *entries, ManifestLinks *links)
 {
     MemSet(manifest, sizeof(*manifest), 0);
     manifest->file = file;
@@ -163,7 +166,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
 reset:
     manifest->superseded = 0;
     manifest->replayable = false;
-    if (links) MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    if (links) MemSet(links->slots, (1UL << links->bits) * sizeof(ManifestLink), 0);
     if (VFSFileResize(file, 0) != errNone) return false;
     manifest->checkpointSlot = 0;
     MemSet(checkpoint, sizeof(checkpoint), 0);

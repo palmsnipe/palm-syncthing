@@ -15,7 +15,7 @@ static UInt16 __attribute__((noinline)) check_manifest_history(PalmStorage *stor
     Manifest index;
     ManifestEntry entry;
     ManifestBlocks prior;
-    ManifestLink *links = MemPtrNew(MANIFEST_CACHE_SLOTS * sizeof(*links));
+    ManifestLinks *links = MemPtrNew(MANIFEST_LINK_BYTES(MANIFEST_CACHE_BITS));
     BepFile item = {.name_valid = 1, .size = 1, .block_size = 4};
     BepBlock block = {.hash_valid = 1, .size = 1};
     UInt32 count, size;
@@ -50,7 +50,8 @@ static UInt16 __attribute__((noinline)) check_manifest_history(PalmStorage *stor
           !manifest_end_file(&index, &item) && index.end == saved, 264);
     CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_ENTRY_READ) == errNone &&
           !manifest_open(&index, file, 1, 40, &sequence, &count, NULL), 265);
-    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    MemSet(links, MANIFEST_LINK_BYTES(MANIFEST_CACHE_BITS), 0);
+    links->bits = MANIFEST_CACHE_BITS;
     CHECK(manifest_open(&index, file, 1, 40, &sequence, &count, links) &&
           sequence == 40 && count == 40 && VFSFileSize(file, &size) == errNone && size == saved, 266);
     ManifestLink *first = LinkSlot(&index, START_OFFSET);

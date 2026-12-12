@@ -6,11 +6,19 @@
 
 #define MANIFEST_BUCKETS 64
 #define MANIFEST_CACHE_BITS 10
-#define MANIFEST_CACHE_SLOTS (1U << MANIFEST_CACHE_BITS)
+#define MANIFEST_MAX_BITS 11
 
 typedef struct {
     UInt32 offset, older, pathHash;
 } ManifestLink;
+
+/* One table per index. Two maximum-size tables fit in one Palm allocation. */
+typedef struct {
+    UInt16 bits;
+    ManifestLink slots[];
+} ManifestLinks;
+
+#define MANIFEST_LINK_BYTES(bits) (sizeof(ManifestLinks) + (1UL << (bits)) * sizeof(ManifestLink))
 
 typedef struct {
     BepFile file;
@@ -29,7 +37,7 @@ typedef struct {
 
 typedef struct {
     FileRef file;
-    ManifestLink *links; /* Optional zeroed cache owned by the folder pass. */
+    ManifestLinks *links; /* Optional cache owned by the folder pass. */
     Err error;
     UInt32 buckets[MANIFEST_BUCKETS];
     UInt32 superseded; /* Estimated revisions older than the newest two. */
@@ -50,9 +58,9 @@ typedef enum {
     manifestFile, manifestSkip, manifestCollision, manifestDone, manifestIo
 } ManifestResult;
 
-/* links is NULL or a zeroed array of MANIFEST_CACHE_SLOTS entries. */
+/* links is NULL or a table with bits set and all slots zeroed. */
 Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64_t maxSequence,
-                      uint64_t *sequence, UInt32 *entries, ManifestLink *links);
+                      uint64_t *sequence, UInt32 *entries, ManifestLinks *links);
 Boolean manifest_checkpoint(Manifest *manifest, uint64_t indexId, uint64_t sequence);
 void manifest_discard_checkpoint(Manifest *manifest);
 void manifest_begin_file(Manifest *manifest);

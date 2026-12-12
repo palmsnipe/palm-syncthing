@@ -69,6 +69,7 @@ typedef struct {
     Boolean writableOriginal;
     struct StoragePatch *patch;
     Boolean allowMissing;
+    Boolean rootBackupAbsent;
     UInt8 catalogMask;
     /* Root is also used while recovering an older card. The directory
      * is created lazily and one guard covers the entire writing pass. */

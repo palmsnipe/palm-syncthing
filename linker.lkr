@@ -19,8 +19,9 @@ SECTIONS
         /* The standalone probe uses signed 16-bit PC-relative calls. Put
          * exercise between the manifest tests and the storage tests, with
          * shared helpers and constants near the center of the resource. */
-        *storage_probe.o(.text.[A-Z]* .text.manifest_* .text.check_manifest* .text.check_sha*)
-        *storage_probe.o(.text.exercise)
+        *storage_probe.o(.text.[A-Z]* .text.manifest_* .text.check_manifest*)
+        *storage_probe.o(.text.check_sha* .text.exercise)
+        *storage_probe.o(.text.check_metadata .text.check_block_reuse)
         *storage_probe.o(.text.probe_* .text.archive* .text.prune* .text.catalog*)
         *storage_probe.o(.text.hash* .text.digest* .text.*_exact)
         *storage_probe.o(.text.contents .text.write_new .text.begin .text.ensure_absent)
@@ -34,6 +35,11 @@ SECTIONS
         *retention.o(.text .text.*)
         *sha256.o(.text .text.*)
         *sha256_palm.o(.text .text.*)
+        *storage_probe.o(.text.storage_open .text.storage_close .text.finish_handle .text.lookup_bucket)
+        *storage_probe.o(.text.storage_path* .text.storage_spool* .text.simulate_reset .text.stage_patch)
+        *storage_probe.o(.text.storage_init .text.storage_list_cards .text.storage_bind .text.storage_local_index)
+        *storage_probe.o(.text.storage_file_*)
+        *storage_probe.o(.text.check_patch_recovery)
         *storage_probe.o(.text.storage_* .text.check_*)
         *(.text .text.*)
     } > main

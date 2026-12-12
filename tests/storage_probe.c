@@ -36,6 +36,7 @@ static Err probe_close(FileRef file);
 #define FAIL_META_INSTALL 20
 #define FAIL_META_CLEAN 21
 #define FAIL_META_RECOVER 22
+#define SHORT_CATALOG_BATCH 23
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
@@ -59,6 +60,10 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         *count = 0;
         return vfsErrFileEOF;
+    }
+    if (failure == SHORT_CATALOG_BATCH && size > sizeof(CatalogRow)) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        size = sizeof(CatalogRow) + 1; /* Split a row inside a batch. */
     }
     if (failure == FAIL_CHECKPOINT_READ || (failure == FAIL_ENTRY_READ && size >= sizeof(ManifestEntry))) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
@@ -360,7 +365,7 @@ static UInt16 check_index_cache(PalmStorage *store)
 {
     UInt16 error = 0;
     FileRef file = vfsInvalidFileRef;
-    ManifestLink *links = MemPtrNew(MANIFEST_CACHE_SLOTS * sizeof(*links));
+    ManifestLinks *links = MemPtrNew(MANIFEST_LINK_BYTES(MANIFEST_MAX_BITS));
     Manifest index;
     ManifestEntry entry;
     BepFile item = {.name_valid = 1, .invalid = 1, .type = BEP_DIRECTORY, .sequence = 1};
@@ -369,19 +374,39 @@ static UInt16 check_index_cache(PalmStorage *store)
     Boolean found;
 
     CHECK(links, 87);
-    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    /* Exercise both capacities without thousands of VFS writes. Count
+     * distinct slots rather than successful probes, including wraparound. */
+    index.links = links;
+    for (UInt16 bits = MANIFEST_CACHE_BITS; bits <= MANIFEST_MAX_BITS; ++bits) {
+        UInt16 count = 1U << bits;
+        for (UInt16 blocks = 0; blocks <= 1; ++blocks) {
+            MemSet(links, MANIFEST_LINK_BYTES(bits), 0);
+            links->bits = bits;
+            UInt32 at = START_OFFSET;
+            UInt16 retained = 0;
+            for (UInt16 i = 0; i < count; ++i) {
+                ManifestLink *slot = LinkSlot(&index, at);
+                if (!slot->offset) ++retained;
+                slot->offset = at;
+                at += sizeof(ManifestEntry) + blocks * sizeof(BepBlock);
+            }
+            CHECK(retained >= count - 4, 420);
+        }
+    }
+    MemSet(links, MANIFEST_LINK_BYTES(MANIFEST_MAX_BITS), 0);
+    links->bits = MANIFEST_MAX_BITS;
     CHECK(storage_local_index(store, &file) == storageOk &&
           manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links), 88);
     StrCopy(item.name, "notes");
     manifest_begin_file(&index);
     CHECK(manifest_end_file(&index, &item) &&
           manifest_checkpoint(&index, 1, item.sequence), 89);
-    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    MemSet(links->slots, (1UL << links->bits) * sizeof(ManifestLink), 0);
     CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
           entries == 1 && sequence == 1 && !index.replayable, 90);
     UInt16 warmed = 0;
-    for (UInt16 i = 0; i < MANIFEST_CACHE_SLOTS; ++i)
-        warmed += links[i].offset != 0;
+    for (UInt16 i = 0; i < (1U << links->bits); ++i)
+        warmed += links->slots[i].offset != 0;
     CHECK(warmed == 1 && manifest_find_checked(&index, "notes", &entry, &found) && found, 99);
 
     StrCopy(item.name, "NOTES");
@@ -397,7 +422,7 @@ static UInt16 check_index_cache(PalmStorage *store)
         CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, NULL) &&
               entries == 2 && sequence == 2, 142);
     }
-    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    MemSet(links->slots, (1UL << links->bits) * sizeof(ManifestLink), 0);
     CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
           entries == 2 && index.replayable && !manifest_find_checked(&index, "notes", &entry, &found), 93);
 
@@ -430,11 +455,11 @@ static UInt16 check_index_cache(PalmStorage *store)
     checksum ^= 1;
     CHECK(VFSFileSeek(file, vfsOriginBeginning, offset) == errNone &&
           write_exact(file, &checksum, sizeof(checksum)) == errNone, 97);
-    MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    MemSet(links->slots, (1UL << links->bits) * sizeof(ManifestLink), 0);
     CHECK(manifest_open(&index, file, 1, INT64_MAX, &sequence, &entries, links) &&
-          !entries && !sequence && !index.replayable, 98);
-    for (UInt16 i = 0; i < MANIFEST_CACHE_SLOTS; ++i)
-        CHECK(!links[i].offset, 95);
+          !entries && !sequence && !index.replayable && links->bits == MANIFEST_MAX_BITS, 98);
+    for (UInt16 i = 0; i < (1U << links->bits); ++i)
+        CHECK(!links->slots[i].offset, 95);
 
 done:
     if (file) VFSFileClose(file);
@@ -822,16 +847,24 @@ static UInt16 exercise(void)
     MemSet(version, sizeof(version), 16);
     CHECK(catalog_read(store, neighbor, &installed, &found) == errNone && found &&
           digest_equal(installed.version, version), 79);
-    store->scanCache->used = STORAGE_SCAN_CACHE_SIZE - sizeof(*store->scanCache);
+    store->scanCache->used = ((catalogPages - 1U) << pageShift) + (STORAGE_SCAN_CACHE_SIZE >> 2);
     CHECK(catalog_read(store, "checked.txt", &installed, &found) == errNone && found &&
           !store->scanCache->heads[catalog_bucket(store, "checked.txt")], 82);
+    /* A failed fill must not retry allocation for each subsequent path.
+     * Existing buckets stay usable, even when the cache is full. */
+    store->scanCache->used = cachedBytes;
+    CHECK(!catalog_read(store, "checked.txt", &installed, &found) && found &&
+          store->scanCache->used == cachedBytes &&
+          !catalog_read(store, neighbor, &installed, &found) && found &&
+          digest_equal(installed.version, version), 412);
 
     /* Keep complete records before a torn append, then reject a full bad row. */
     Char bucket[INTERNAL_PATH_SIZE];
     catalog_path(store, bucket, catalog_bucket(store, cached));
-    UInt32 end = 9 * sizeof(CatalogRow), position;
+    UInt32 end, position;
     CatalogRow bad;
     CHECK(VFSFileOpen(cards[0], bucket, vfsModeReadWrite, &fd) == errNone &&
+          !VFSFileSize(fd, &end) && end >= 9 * sizeof(bad) && !(end % sizeof(bad)) &&
           read_exact(fd, &bad, sizeof(bad)) == errNone, 100);
     bad.hash[0] ^= 1;
     Err seek = VFSFileSeek(fd, vfsOriginBeginning, end);
@@ -844,13 +877,26 @@ static UInt16 exercise(void)
     storage_cache_catalog(store, true);
     CHECK(store->scanCache && catalog_read(store, cached, &installed, &found) == errNone &&
           found && installed.version[0] == 17, 104);
-    /* Reloading nine rows for two paths must use the same space as live updates. */
+    /* Rebuilding the bucket must use the same space as live updates, even
+     * when earlier fixtures share the bucket on a smaller catalog layout. */
     CHECK(store->scanCache->used == cachedBytes &&
           catalog_read(store, neighbor, &installed, &found) == errNone &&
           found && installed.version[0] == 16, 139);
+    /* A forced lookup must issue a multi-row read even with a warm cache.
+     * The hook fires only for a batch, and leaves the next row incomplete. */
+    CHECK(!FtrSet(PROBE_CREATOR, PROBE_FAIL, SHORT_CATALOG_BATCH) &&
+          !lookup_bucket(store, NULL, cached, &installed, &found) && found &&
+          installed.version[0] == 17 && store->scanCache->used == cachedBytes &&
+          FtrGet(PROBE_CREATOR, PROBE_FAIL, &position) != errNone, 380);
     CHECK(VFSFileOpen(cards[0], bucket, vfsModeWrite, &fd) == errNone &&
           VFSFileSeek(fd, vfsOriginBeginning, end) == errNone, 105);
     CHECK(finish_handle(fd, write_exact(fd, &bad, sizeof(bad))) == errNone, 106);
+    /* The cache still contains a valid baseline. A replacement must reject
+     * the later corrupt row before staging anything over the current file. */
+    CHECK(!write_new(cards[0], PROBE_ROOT("cached.txt"), "keep", 4) &&
+          storage_file_begin(store, cached, 4, version, false, 0) == storageRecoveryNeeded &&
+          !store->stageStarted && contents(cards[0], PROBE_ROOT("cached.txt"), "keep") &&
+          !VFSFileDelete(cards[0], PROBE_ROOT("cached.txt")), 381);
     storage_cache_catalog(store, true);
     CHECK(store->scanCache && catalog_read(store, cached, &installed, &found) == vfsErrBadData &&
           !store->scanCache->used && !store->scanCache->heads[catalog_bucket(store, cached)], 107);
@@ -864,12 +910,18 @@ static UInt16 exercise(void)
     storage_on_unmount(store, cards[0]);
     CHECK(storage_spool_open(store, &fd) == storageNoCard && !store->scanCache, 28);
 
-    /* An older binding still uses the full bucket number after upgrading. */
+    /* Reject unknown markers. Reopening or rebinding an older folder
+     * must preserve its original mapping. */
     CHECK(storage_bind(cards[0], "Other Share", scope, false, &second) == storageOk, 52);
     const Char *legacyMarker = "/Other Share/" MARKER;
-    CHECK(VFSFileOpen(cards[0], legacyMarker, vfsModeWrite, &fd) == errNone &&
-          VFSFileSeek(fd, vfsOriginBeginning, 6) == errNone, 108);
-    CHECK(finish_handle(fd, write_exact(fd, "1", 1)) == errNone, 109);
+    CHECK(change_byte(cards[0], legacyMarker, 6, '3') &&
+          !storage_binding_matches(cards[0], "Other Share", &second) &&
+          storage_open(store, "Other Share", &second) == storageNoCard, 411);
+    CHECK(change_byte(cards[0], legacyMarker, 6, '2') &&
+          storage_bind(cards[0], "Other Share", scope, false, &second) == storageOk &&
+          storage_open(store, "Other Share", &second) == storageOk &&
+          store->catalogMask == CATALOG_COMPACT_MASK, 108);
+    CHECK(change_byte(cards[0], legacyMarker, 6, '1'), 109);
     CHECK(storage_bind(cards[0], "other share", scope, false, &second) == storageConflict, 53);
     CHECK(storage_open(store, "Other Share", &binding) == storageNoCard, 54);
     CHECK(storage_open(store, "Other Share", &second) == storageOk &&

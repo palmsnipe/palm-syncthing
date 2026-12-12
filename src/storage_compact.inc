@@ -109,7 +109,7 @@ StorageResult storage_compact_catalog(PalmStorage *store)
         /* Successful scan appends can grow a previously small bucket. */
         UInt16 count = 0;
         for (UInt16 link = head; link > 1 && count <= 64; ++count) {
-            CachedCatalogRecord *item = (void *)(cache->records + link - 2);
+            CachedCatalogRecord *item = cache_item(cache, link);
             link = item->older;
         }
         if (count > 64) continue;
@@ -118,7 +118,7 @@ StorageResult storage_compact_catalog(PalmStorage *store)
         Sha256 hash;
         sha256_init(&hash);
         while (head > 1) {
-            CachedCatalogRecord *item = (void *)(cache->records + head - 2);
+            CachedCatalogRecord *item = cache_item(cache, head);
             CatalogRow row;
             MemSet(&row.item, sizeof(row.item), 0);
             StrCopy(row.item.path, item->path);

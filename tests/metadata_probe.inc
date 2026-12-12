@@ -69,6 +69,75 @@ done:
     return error;
 }
 
+/* A pre-existing sibling must stop staging before J0 can claim it.
+ * The write fault must still be armed when begin returns. */
+static Boolean staging_blocked(PalmStorage *store, const Char *name, const Char *sibling)
+{
+    UInt16 volume = store->volume;
+    if (write_new(volume, sibling, "keep", 4) ||
+        FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE)) return false;
+    StorageResult status = begin(store, name, "incoming", 2);
+    return !FtrUnregister(PROBE_CREATOR, PROBE_FAIL) && status == storageRecoveryNeeded &&
+           !store->rootBackupAbsent && !store->stageStarted && !store->file && !store->previous &&
+           !ensure_absent(volume, PROBE_JOURNAL(JOURNAL_A)) &&
+           !ensure_absent(volume, PROBE_JOURNAL(JOURNAL_B)) &&
+           contents(volume, sibling, "keep") && !VFSFileDelete(volume, sibling);
+}
+
+static Boolean publish_root(PalmStorage *store, UInt16 slot)
+{
+    Char name[] = "slot0.bin";
+    name[4] += slot;
+    return begin(store, name, "first", 1) == storageOk && !store->rootBackupAbsent &&
+           store->journal == journalActive && storage_file_finish(store) == storageOk &&
+           store->journal == journalClean && store->rootBackupAbsent;
+}
+
+static UInt16 __attribute__((noinline)) check_root_backup(PalmStorage *store,
+                                                         const StorageBinding *binding)
+{
+    UInt16 error = 0, volume = store->volume, slot = 0;
+    const Char *fresh = "pending.bin", *nested = "nested/test.bin";
+    CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
+          storage_make_directory(store, "nested") == storageOk, 390);
+    for (UInt16 temp = 0; temp < 2; ++temp) {
+        const Char *root = temp ? PROBE_ROOT(TEMP_NAME) : PROBE_ROOT(BACKUP_NAME);
+        const Char *child = temp ? PROBE_ROOT("nested/" TEMP_NAME) : PROBE_ROOT("nested/" BACKUP_NAME);
+        CHECK(!store->rootBackupAbsent && staging_blocked(store, fresh, root), 391 + temp);
+        CHECK(publish_root(store, slot++) && staging_blocked(store, nested, child) &&
+              !ensure_absent(volume, PROBE_ROOT("nested/test.bin")), 393 + temp);
+        CHECK(publish_root(store, slot++) && staging_blocked(store, "slot0.bin", root) &&
+              contents(volume, PROBE_ROOT("slot0.bin"), "first"), 395 + temp);
+        CHECK(publish_root(store, slot++), 397 + temp);
+        if (temp) storage_on_unmount(store, volume);
+        else storage_close(store);
+        CHECK(!store->rootBackupAbsent &&
+              storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
+              !store->rootBackupAbsent && staging_blocked(store, fresh, root) &&
+              !ensure_absent(volume, PROBE_ROOT("pending.bin")), 399 + temp);
+    }
+    /* Even consecutive root installs must check NEW. Abort, a nested
+     * install and a replacement must all leave the next check enabled. */
+    CHECK(publish_root(store, slot++) && staging_blocked(store, fresh, PROBE_ROOT(TEMP_NAME)), 401);
+    CHECK(publish_root(store, slot++) && begin(store, fresh, "partial", 1) == storageOk &&
+          !store->rootBackupAbsent, 402);
+    storage_file_abort(store);
+    CHECK(!store->rootBackupAbsent && staging_blocked(store, fresh, PROBE_ROOT(BACKUP_NAME)), 403);
+    CHECK(publish_root(store, slot++) && publish_root(store, slot) &&
+          begin(store, nested, "nested", 1) == storageOk && storage_file_finish(store) == storageOk &&
+          !store->rootBackupAbsent, 404);
+    CHECK(begin(store, fresh, "fresh", 1) == storageOk && storage_file_finish(store) == storageOk &&
+          store->rootBackupAbsent && begin(store, "slot0.bin", "updated", 2) == storageOk &&
+          !store->rootBackupAbsent && storage_file_finish(store) == storageOk &&
+          !store->rootBackupAbsent && contents(volume, PROBE_ROOT("slot0.bin"), "updated"), 405);
+    CHECK(begin(store, "another.bin", "new", 1) == storageOk &&
+          storage_file_finish(store) == storageOk && store->rootBackupAbsent &&
+          storage_delete_received(store, fresh) == storageOk && !store->rootBackupAbsent &&
+          staging_blocked(store, "after.bin", PROBE_ROOT(BACKUP_NAME)), 406);
+done:
+    return error;
+}
+
 /* Exercise marker postconditions and both sides of the metadata swap on
  * a real VFS volume. Reopen from the card after each interrupted write. */
 static UInt16 check_metadata(PalmStorage *store, const StorageBinding *binding)
@@ -110,7 +179,12 @@ static UInt16 check_metadata(PalmStorage *store, const StorageBinding *binding)
     }
     for (UInt16 fault = FAIL_META_INSTALL; fault <= FAIL_META_CLEAN; ++fault) {
         storage_cache_catalog(store, true);
-        CHECK(store->scanCache && !catalog_read(store, history, &latest, &found) && found &&
+        /* Force the rebuilt bucket onto a second page. Compaction must
+         * follow the encoded link and preserve its latest baseline. */
+        CHECK(store->scanCache, 410);
+        store->scanCache->used = (STORAGE_SCAN_CACHE_SIZE - sizeof(*store->scanCache)) >> 2;
+        CHECK(!catalog_read(store, history, &latest, &found) && found &&
+              store->scanCache->pages[1] && (store->scanCache->used >> pageShift) == 1 &&
               digest_equal(latest.version, id), 308);
         CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, fault) == errNone &&
               storage_compact_catalog(store) == storageRecoveryNeeded, 309);
@@ -146,6 +220,7 @@ static UInt16 check_metadata(PalmStorage *store, const StorageBinding *binding)
           storage_open(store, PROBE_DESTINATION, binding) == storageRecoveryNeeded &&
           contents(volume, orphan, "unknown") && !VFSFileDelete(volume, orphan) &&
           storage_open(store, PROBE_DESTINATION, binding) == storageOk, 314);
+    error = check_root_backup(store, binding);
 done:
     FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
     return error;

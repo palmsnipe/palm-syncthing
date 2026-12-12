@@ -20,6 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = "PSYNC.BEN"
 JOURNAL_DIR = "PSYNC.JRN"
+SMALL_WORKLOADS = ("many-files", "flat-files")
+SMALL_COUNTS = (512, 1024, 2048)
 DELTA_FILE = "delta.bin"
 DELTA_BLOCK = 128 * 1024
 DELTA_BLOCKS = 64
@@ -129,14 +131,16 @@ def cli_path(path):
     return f'"{path}"'
 
 
-def make_share(share, workload="standard"):
+def make_share(share, workload="standard", file_count=512, replace_all=False):
     share.mkdir()
     if workload == "standard":
         sizes = {"large.bin": 2 * 1024 * 1024}
         sizes.update({f"notes/item-{i:02d}.txt": 4096 for i in range(16)})
-    elif workload in ("many-files", "flat-files"):
+    elif workload in SMALL_WORKLOADS:
+        # Keep the payload at 8 MiB and each many-files directory at 64 files.
+        size = 8 * 1024 * 1024 // file_count
         sizes = {(f"group-{i // 64:02d}/" if workload == "many-files" else "") +
-                 f"item-{i:04d}.bin": 16384 for i in range(512)}
+                 f"item-{i:04d}.bin": size for i in range(file_count)}
     elif workload == "two-block":
         sizes = {f"item-{i:02d}.bin": 256 * 1024 for i in range(32)}
     elif workload == "delta":
@@ -145,7 +149,7 @@ def make_share(share, workload="standard"):
         sizes = {f"note{i:02d}.txt": 4096 for i in range(16)}
     else:
         sizes = {f"item-{i:02d}.bin": 1024 * 1024 for i in range(8)}
-    write_share(share, sizes, 0 if workload in ("delta", "aging") else None)
+    write_share(share, sizes, 0 if replace_all or workload in ("delta", "aging") else None)
     return sizes
 
 
@@ -325,7 +329,8 @@ def measure(args, emulator, phase, work, share, sizes, server_log, previous=None
     downloading = phase in ("fresh", "changed")
     total_bytes = sum(sizes.values())
     expected_bytes = total_bytes if downloading else 0
-    if aging and row["blocks"] != (len(sizes) if downloading else 0):
+    single_block = aging or args.workload in SMALL_WORKLOADS
+    if single_block and row["blocks"] != (len(sizes) if downloading else 0):
         raise ValueError(f"expected one block per changed file for {phase}: {row}")
     if args.workload == "delta":
         if phase == "changed" and not args.delta_baseline:
@@ -340,6 +345,15 @@ def measure(args, emulator, phase, work, share, sizes, server_log, previous=None
         raise ValueError(f"inconsistent timings or block count: {row}")
     delta_edit = args.workload == "delta" and phase == "changed"
     deferred = total_bytes if delta_edit and args.send_receive and "deferred_bytes" in row else 0
+    if args.replace_all and phase == "changed":
+        # A cache miss can force an immediate scan. Every replaced file
+        # still needs a complete original check under its exclusive handle.
+        deferred = row.get("deferred_bytes", 0)
+        if not 0 <= deferred <= total_bytes or deferred % (total_bytes // len(sizes)) or (
+                deferred and not args.send_receive):
+            raise ValueError(f"unexpected deferred scan bytes for {phase}: {row}")
+        if "check_bytes" in row and row["check_bytes"] != total_bytes:
+            raise ValueError(f"expected every original to be verified for {phase}: {row}")
     if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"),
                               row.get("deferred_bytes", 0), row.get("uploads")) != (
             0 if cold else len(sizes), 0 if cold else total_bytes - deferred, deferred, 0):
@@ -390,14 +404,16 @@ def run(args):
     server_log = args.output / "syncthing.log"
     delta = args.workload == "delta"
     aging = args.workload == "aging"
-    phases = ("fresh", "unchanged", "changed") if delta else ("fresh", "unchanged")
+    phases = ("fresh", "unchanged")
+    if delta or args.replace_all:
+        phases += ("changed",)
     if aging:
         phases += ("changed",) * args.revisions + ("aged",)
     with tempfile.TemporaryDirectory(prefix="palmsyncthing-bench-") as temporary:
         work = Path(temporary)
         (work / "mount").mkdir()
         share, home = work / "share", work / "syncthing"
-        sizes = make_share(share, args.workload)
+        sizes = make_share(share, args.workload, args.file_count, args.replace_all)
         make_config(args, home, share)
         inputs = ("emulator", "syncthing", "session", "card", "prc", "library")
         metadata = {name + "_sha256": digest(getattr(args, name)) for name in inputs}
@@ -418,18 +434,21 @@ def run(args):
                             changed_blocks=args.delta_count, block_bytes=DELTA_BLOCK)
         if aging:
             metadata["revisions"] = args.revisions
-        (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        if args.workload in SMALL_WORKLOADS:
+            metadata.update(file_count=len(sizes), replace_all=args.replace_all, phases=phases)
+        metadata_path = args.output / "metadata.json"
+        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
         for key in ("prc", "library"):
             shutil.copyfile(getattr(args, key), work / f"{key}.prc")
         rows = []
         server = start_server(args, home, server_log)
         try:
             for run_number in range(1, args.runs + 1):
-                if (delta or aging) and run_number > 1:
+                if "changed" in phases and run_number > 1:
                     # Never carry an edited file or an old peer index into the next trial.
                     stop(server)
                     share, home = work / f"share-{run_number}", work / f"syncthing-{run_number}"
-                    sizes = make_share(share, args.workload)
+                    sizes = make_share(share, args.workload, args.file_count, args.replace_all)
                     make_config(args, home, share)
                     server = start_server(args, home, server_log)
                 session, card = work / "session.img", work / "card.img"
@@ -459,10 +478,14 @@ def run(args):
                                 # edited share completes before we start measuring the Palm.
                                 stop(server)
                                 revision += 1
-                                if aging:
-                                    write_share(share, sizes, revision)
-                                else:
+                                if delta:
                                     change_blocks(share, args.delta_block, args.delta_count)
+                                else:
+                                    write_share(share, sizes, revision)
+                                if args.replace_all and run_number == 1:
+                                    metadata["changed_fixture_sha256"] = {
+                                        name: digest(share / name) for name in sizes}
+                                    metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
                                 server = start_server(args, home, server_log)
                             try:
                                 previous = rows[-1] if phase != "fresh" else None
@@ -478,8 +501,7 @@ def run(args):
                             if not rows:
                                 metadata["schema"] = max(schema for schema, fields in SCHEMAS.items()
                                                          if row.keys() >= set(fields))
-                                (args.output / "metadata.json").write_text(
-                                    json.dumps(metadata, indent=2) + "\n")
+                                metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
                             row = {"run": run_number, **row}
                             if aging:
                                 row["revision"] = revision
@@ -521,6 +543,10 @@ def main():
                         help="limit the desktop peer's send rate in KiB/s, including LAN (default unlimited)")
     parser.add_argument("--workload", default="standard",
                         choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta", "aging"))
+    parser.add_argument("--file-count", type=int, choices=SMALL_COUNTS,
+                        help="spread 8 MiB over this many files in flat-files or many-files (default 512)")
+    parser.add_argument("--replace-all", action="store_true",
+                        help="rewrite every flat-files or many-files file after the unchanged sync")
     parser.add_argument("--require-journal-dir", action="store_true",
                         help=f"require an empty {JOURNAL_DIR} directory after each sync")
     parser.add_argument("--revisions", type=int,
@@ -536,6 +562,10 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
     args = parser.parse_args()
+    if (args.file_count is not None or args.replace_all) and args.workload not in SMALL_WORKLOADS:
+        parser.error("--file-count and --replace-all require --workload flat-files or many-files")
+    if args.file_count is None:
+        args.file_count = 512
     if args.revisions is not None and (args.workload != "aging" or args.revisions < 1):
         parser.error("--revisions requires --workload aging and a positive count")
     if args.revisions is None:

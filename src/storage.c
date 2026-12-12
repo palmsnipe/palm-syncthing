@@ -71,9 +71,14 @@ typedef struct {
     Char path[];
 } CachedCatalogRecord;
 
+enum { catalogPages = 4, pageShift = 14, pageMask = (1U << pageShift) - 1 };
+_Static_assert(STORAGE_SCAN_CACHE_SIZE / 4 + 2 < (1UL << pageShift),
+               "Cache page offsets must fit alongside the page number");
+
 typedef struct StorageScanCache {
     UInt16 used, heads[256], next;
-    UInt8 compact[32];
+    UInt8 compact[32], bypass[32];
+    UInt8 *pages[catalogPages];
     CatalogRow batch[8];
     UInt8 records[];
 } StorageScanCache;
@@ -633,34 +638,79 @@ static void catalog_path(const PalmStorage *store, Char *output, UInt8 bucket)
 
 void storage_cache_catalog(PalmStorage *store, Boolean enable)
 {
-    if (store->scanCache) MemPtrFree(store->scanCache);
+    if (store->scanCache) {
+        for (UInt16 i = 1; i < catalogPages; ++i)
+            if (store->scanCache->pages[i]) MemPtrFree(store->scanCache->pages[i]);
+        MemPtrFree(store->scanCache);
+    }
     store->scanCache = enable ? MemPtrNew(STORAGE_SCAN_CACHE_SIZE) : NULL;
-    if (store->scanCache) MemSet(store->scanCache, offsetof(StorageScanCache, batch), 0);
+    if (store->scanCache) {
+        MemSet(store->scanCache, offsetof(StorageScanCache, batch), 0);
+        store->scanCache->pages[0] = store->scanCache->records;
+    }
+}
+
+/* A 16-bit link holds a two-bit page and an offset in four-byte units.
+ * Reserve links 0 and 1 for uncached and end-of-list. Pages stay below
+ * Palm's single-allocation limit, and no record straddles a page. */
+static CachedCatalogRecord *cache_item(StorageScanCache *cache, UInt16 link)
+{
+    UInt16 at = link - 2;
+    return (void *)(cache->pages[at >> pageShift] + ((at & pageMask) << 2));
+}
+
+static UInt16 cache_reserve(StorageScanCache *cache, UInt16 bytes)
+{
+    UInt16 page = cache->used >> pageShift;
+    UInt16 offset = (cache->used & pageMask) << 2;
+    UInt16 capacity = STORAGE_SCAN_CACHE_SIZE - (page ? 0 : sizeof(*cache));
+    bytes = (bytes + 3) & ~3U;
+    if (offset + bytes > capacity) {
+        if (++page == catalogPages) return 0;
+        if (!cache->pages[page]) {
+            /* Keep the 64 KiB receive reserve, 64 KiB LZ4 history and
+             * space for the record buffer and allocation overhead. */
+            UInt32 freeBytes, largest;
+            if (MemHeapFreeBytes(MemPtrHeapID(cache), &freeBytes, &largest) ||
+                freeBytes < STORAGE_SCAN_CACHE_SIZE + 160UL * 1024 ||
+                largest < STORAGE_SCAN_CACHE_SIZE) return 0;
+            cache->pages[page] = MemPtrNew(STORAGE_SCAN_CACHE_SIZE);
+            if (!cache->pages[page]) return 0;
+        }
+        cache->used = page << pageShift;
+    }
+    UInt16 link = cache->used + 2;
+    cache->used += bytes >> 2;
+    return link;
 }
 
 static CachedCatalogRecord *catalog_cached(StorageScanCache *cache, UInt16 head, const Char *path)
 {
     while (head > 1) {
-        CachedCatalogRecord *item = (void *)(cache->records + head - 2);
+        CachedCatalogRecord *item = cache_item(cache, head);
         if (StrCompare(path, item->path) == 0) return item;
         head = item->older;
     }
     return NULL;
 }
 
-static UInt16 catalog_cache_record(StorageScanCache *cache, UInt16 head, const CatalogRecord *record)
+static UInt16 catalog_cache_record(StorageScanCache *cache, UInt8 number, UInt16 head,
+                                   const CatalogRecord *record)
 {
     /* Buckets are append logs. Keep only the newest baseline for each path,
      * both when warming the cache and when appending during a scan. */
     CachedCatalogRecord *item = catalog_cached(cache, head, record->path);
     if (!item) {
-        UInt16 bytes = (offsetof(CachedCatalogRecord, path) + StrLen(record->path) + 2) & ~1U;
-        if (bytes > STORAGE_SCAN_CACHE_SIZE - sizeof(*cache) - cache->used) return 0;
-        item = (void *)(cache->records + cache->used);
+        UInt16 link = cache_reserve(cache, offsetof(CachedCatalogRecord, path) + StrLen(record->path) + 1);
+        if (!link) {
+            /* Rebuilding this bucket cannot fit again in this pass. */
+            cache->bypass[number / 8] |= 1U << (number % 8);
+            return 0;
+        }
+        item = cache_item(cache, link);
         item->older = head;
         StrCopy(item->path, record->path);
-        head = cache->used + 2;
-        cache->used += bytes;
+        head = link;
     }
     MemMove(&item->baseline, &record->baseline, sizeof(item->baseline));
     return head;
@@ -677,6 +727,7 @@ static Err lookup_bucket(PalmStorage *store, StorageScanCache *cache, const Char
     CatalogRow single;
     Err error;
     const UInt8 number = catalog_bucket(store, path);
+    if (cache && (cache->bypass[number / 8] & (1U << (number % 8)))) cache = NULL;
     UInt16 head = cache ? cache->heads[number] : 0;
     *found = false;
     if (head) {
@@ -704,11 +755,14 @@ static Err lookup_bucket(PalmStorage *store, StorageScanCache *cache, const Char
     UInt16 pending = 0, unique = 0;
     UInt32 rows = 0;
     Boolean eof = false;
-    const UInt16 capacity = cache ? sizeof(cache->batch) : sizeof(single);
+    /* A forced reload bypasses cached baselines, but can borrow the same
+     * scratch space without reading or changing any cached bucket links. */
+    StorageScanCache *scratch = store->scanCache;
+    const UInt16 capacity = scratch ? sizeof(scratch->batch) : sizeof(single);
     while (error == errNone) {
         if (!pending) {
             if (eof) break;
-            row = cache ? cache->batch : &single;
+            row = scratch ? scratch->batch : &single;
             UInt32 received = 0;
             do {
                 UInt32 count = 0;
@@ -738,7 +792,7 @@ static Err lookup_bucket(PalmStorage *store, StorageScanCache *cache, const Char
         }
         if (head) {
             UInt16 before = cache->used;
-            head = catalog_cache_record(cache, head, &row->item);
+            head = catalog_cache_record(cache, number, head, &row->item);
             if (cache->used != before) ++unique;
             ++rows;
         }
@@ -796,7 +850,7 @@ static Err append_row(const PalmStorage *store, const CatalogRecord *record)
     if (error == errNone) error = write_exact(file, &row, recordSize);
     error = finish_handle(file, error);
     if (head && error == errNone)
-        cache->heads[number] = catalog_cache_record(cache, head, record);
+        cache->heads[number] = catalog_cache_record(cache, number, head, record);
     return error;
 }
 
@@ -880,6 +934,9 @@ static Err publish_marker(PalmStorage *store, const Char *name, const UInt8 *buf
 
 static Err write_journal(PalmStorage *store, const Char *name, const JournalRecord *record)
 {
+    /* Any intervening transaction, including a deletion or compaction,
+     * ends a run of fresh root downloads. */
+    store->rootBackupAbsent = false;
     if (store->journal == journalCreate) {
         Char directory[INTERNAL_PATH_SIZE];
         full_path(store, directory, JOURNAL_DIR);
@@ -1475,9 +1532,17 @@ static StorageResult prepare_temporary(PalmStorage *store)
     journal.replacing = store->replacing;
 
     full_path(store, final, store->path);
-    sibling_path(backup, final, BACKUP_NAME);
     sibling_path(temporary, final, TEMP_NAME);
-    error = ensure_absent(store->volume, backup);
+    /* A fresh publication never touches OLD. Share its absence check only
+     * across consecutive clean installs in the same root. Always check NEW
+     * before publishing J0, which authorizes removal of that file on reset. */
+    Boolean reuse = store->rootBackupAbsent && store->journal == journalClean &&
+                    !store->replacing && !StrChr(store->path, '/');
+    error = errNone;
+    if (!reuse) {
+        sibling_path(backup, final, BACKUP_NAME);
+        error = ensure_absent(store->volume, backup);
+    }
     if (error == errNone) error = ensure_absent(store->volume, temporary);
     if (error == errNone) error = write_journal(store, JOURNAL_A, &journal);
     if (error == errNone) {
@@ -1819,7 +1884,7 @@ StorageResult storage_file_finish(PalmStorage *store)
     if (error != errNone) return storageRecoveryNeeded;
 
     full_path(store, final, store->path);
-    sibling_path(backup, final, BACKUP_NAME);
+    if (store->replacing) sibling_path(backup, final, BACKUP_NAME);
     sibling_path(temporary, final, TEMP_NAME);
     store->path[0] = 0;
     if (store->previous) {
@@ -1831,6 +1896,8 @@ StorageResult storage_file_finish(PalmStorage *store)
     if (error == errNone) error = catalog_append(store, &journal.installed);
     if (error == errNone && store->replacing) error = remove_owned(store->volume, backup);
     if (error == errNone) error = clear_journal(store);
+    if (!error && !store->replacing && !StrChr(journal.installed.path, '/'))
+        store->rootBackupAbsent = true;
     if (error == errNone && store->replacing && store->versioning != VERSIONING_OFF) {
         Char directory[ARCHIVE_DIR_SIZE];
         archive_directory(store, journal.installed.path, directory);
@@ -1842,6 +1909,7 @@ StorageResult storage_file_finish(PalmStorage *store)
 void storage_file_abort(PalmStorage *store)
 {
     Char final[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];
+    store->rootBackupAbsent = false;
     release_patch(store);
     store->originalCheck = checkDone;
     if (store->previous) {

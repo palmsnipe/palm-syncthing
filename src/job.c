@@ -50,7 +50,7 @@ typedef struct {
     Boolean matchingLocal;
     enum { scanFull, scanCheck, scanBlocks } hashMode;
     Char path[STORAGE_PATH_MAX + 1];
-    UInt32 *scanOffsets;
+    ScanOffsets *scanOffsets;
 } LocalScan;
 
 typedef struct {
@@ -140,7 +140,7 @@ struct SyncJob {
     UInt32 responseSize, lastServed;
     UInt16 responseVolume, responseAt, responseEnd;
     Boolean triedRecordRx;
-    ManifestLink *manifestLinks;
+    ManifestLinks *manifestLinks;
     UInt32 lastOffer;
 };
 
@@ -1250,12 +1250,44 @@ static Boolean NextFile(SyncJob *job)
     return true;
 }
 
-static void AllocateManifestLinks(SyncJob *job, UInt32 reserve)
+static ManifestLinks *LocalLinks(ManifestLinks *peer)
 {
-    const UInt32 size = 2UL * MANIFEST_CACHE_SLOTS * sizeof(ManifestLink);
-    if (BufferSpace(job, size + reserve))
-        job->manifestLinks = MemPtrNew(size);
-    if (job->manifestLinks) MemSet(job->manifestLinks, size, 0);
+    return peer ? (ManifestLinks *)((UInt8 *)peer + MANIFEST_LINK_BYTES(peer->bits)) : NULL;
+}
+
+static void AllocateManifestLinks(SyncJob *job, UInt32 reserve, Boolean large)
+{
+    for (UInt16 bits = large ? MANIFEST_MAX_BITS : MANIFEST_CACHE_BITS;
+         bits >= MANIFEST_CACHE_BITS; --bits) {
+        UInt32 size = 2UL * MANIFEST_LINK_BYTES(bits);
+        UInt32 extra = bits > MANIFEST_CACHE_BITS ? STORAGE_SCAN_CACHE_SIZE : 0;
+        if (!BufferSpace(job, size + reserve + extra)) continue;
+        ManifestLinks *links = MemPtrNew(size);
+        if (!links) continue;
+        MemSet(links, size, 0);
+        links->bits = bits;
+        LocalLinks(links)->bits = bits;
+        job->manifestLinks = links;
+        return;
+    }
+}
+
+static ScanOffsets *AllocateScanOffsets(SyncJob *job, UInt32 entries)
+{
+    /* Grow at three-quarters occupancy, up to 4,096 offsets per side. */
+    UInt16 bits = SCANNED_BITS;
+    while (bits < SCANNED_MAX_BITS && entries > (3UL << (bits - 2))) ++bits;
+    for (; bits >= SCANNED_BITS; --bits) {
+        UInt32 size = SCANNED_BYTES(bits);
+        UInt32 extra = bits > SCANNED_BITS ? STORAGE_SCAN_CACHE_SIZE + BEP_LZ4_CHUNKS * BEP_LZ4_CHUNK : 0;
+        if (!BufferSpace(job, size + extra)) continue;
+        ScanOffsets *offsets = MemPtrNew(size);
+        if (!offsets) continue;
+        MemSet(offsets, size, 0);
+        offsets->bits = bits;
+        return offsets;
+    }
+    return NULL;
 }
 
 /* Only the first open on a connection can renumber offsets. Later
@@ -1290,8 +1322,8 @@ static Boolean CompactAtOpen(SyncJob *job, Boolean local, uint64_t indexId,
         SD_CALL(job, storage_spool_open)(store, &reopened);
     if (status != storageOk) return false;
     *file = reopened;
-    ManifestLink *links = source->links;
-    if (links) MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
+    ManifestLinks *links = source->links;
+    if (links) MemSet(links->slots, (1UL << links->bits) * sizeof(ManifestLink), 0);
     uint64_t saved;
     return SD_CALL(job, manifest_open)(source, reopened, indexId, sequence, &saved, entries, links) &&
         saved == sequence;
@@ -1306,16 +1338,13 @@ static Boolean StartLocal(SyncJob *job)
     if (result != storageOk) return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
     if (job->scanLocal) {
         EnsureRecordBuffer(job);
-        const UInt32 size = 2UL * SCANNED_SLOTS * sizeof(UInt32);
-        if (BufferSpace(job, size))
-            scan->scanOffsets = MemPtrNew(size);
-        if (scan->scanOffsets) MemSet(scan->scanOffsets, size, 0);
+        scan->scanOffsets = AllocateScanOffsets(job, transfer->entries);
         if (!job->manifestLinks) {
-            AllocateManifestLinks(job, 0);
+            AllocateManifestLinks(job, 0, transfer->entries > 768);
             transfer->manifest.links = job->manifestLinks;
         }
     }
-    ManifestLink *links = job->manifestLinks ? job->manifestLinks + MANIFEST_CACHE_SLOTS : NULL;
+    ManifestLinks *links = LocalLinks(job->manifestLinks);
     if (!SD_CALL(job, manifest_open)(&scan->manifest, scan->file, LOCAL_INDEX_ID, INT64_MAX,
         &scan->sequence, &entries, links))
         return FolderFail(job, "Could not open the Palm file index.", 0);
@@ -1826,13 +1855,13 @@ static Boolean BeginFolder(SyncJob *job)
     FileRef spool;
     result = SD_CALL(job, storage_spool_open)(&transfer->storage, &spool);
     if (result != storageOk) return FolderFail(job, SD_CALL(job, storage_error_text)(result), 0);
-    /* A peer can still send a compressed index. Give its history and the
-     * scan's I/O buffers priority over preloading the optional link cache. */
+    /* The sequence is a sizing hint until the exact record count is
+     * available. Give compressed index history and I/O buffers priority. */
+    uint64_t target = remote->shared ? remote->peerSequence : remote->info.max_sequence;
     if (job->scanLocal && folder->direction != SYNC_RECEIVE_ONLY)
         AllocateManifestLinks(job, BEP_LZ4_CHUNKS * BEP_LZ4_CHUNK + RX_RECORD_SIZE +
-                              2UL * SCANNED_SLOTS * sizeof(UInt32));
+                              SCANNED_BYTES(SCANNED_BITS), target > 768);
     uint64_t saved;
-    uint64_t target = remote->shared ? remote->peerSequence : remote->info.max_sequence;
     if (!SD_CALL(job, manifest_open)(&transfer->manifest, spool, remote->info.index_id, target,
         &saved, &transfer->entries, job->manifestLinks))
         return FolderFail(job, "Could not open the SD index.", 0);

@@ -304,6 +304,12 @@ This version can also finish transactions left by earlier versions.
 After an interrupted sync, reopen the folder in the latest version
 before using an older PRC.
 
+Each download checks for a leftover `PSYNC.NEW` before writing a journal
+entry. Consecutive new files in the sync folder can share one check for
+`PSYNC.OLD` after a clean install. Downloads in subdirectories and
+replacements check both names. Closing the folder, aborting a transfer
+or removing the card clears this shortcut.
+
 To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
 **Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
 would send. Cancel the confirmation to inspect the paths under **Details**, or enable
@@ -325,6 +331,12 @@ requires a full digest match before the first block request.
 New folder bindings use a compact catalog with up to 64 bucket files.
 Existing bindings continue to use their original catalog layout. A folder
 bound with the compact layout requires a PalmSyncthing build that supports it.
+On larger folders the Palm can grow the catalog cache from 48 to 192 KiB
+in 48 KiB steps. It can also use up to 32 KiB for scan results and 48 KiB
+for index links. These caches are optional and last for one folder pass.
+When memory is tight the Palm uses smaller tables or reads from the card.
+Replacements and deletions still reload the affected catalog records from
+the card and validate each complete record.
 
 The folder editor also offers **Trash Can** (one previous copy per path), **Simple**
 (three), and **Staggered** (thins older copies and expires them after a year). These
@@ -522,6 +534,13 @@ empty share before saving the fixture. Use `--send-receive` with one of these
   downloads all 64 blocks. Use `--send-limit-kib 256` to limit the desktop
   peer to 256 KiB/s, including on loopback.
 
+For `flat-files` and `many-files`, `--file-count` accepts 512, 1024 or 2048.
+The total stays at 8 MiB. Each `many-files` subdirectory holds 64 files.
+Add `--replace-all` to change every file without changing its size and
+measure a third sync. The runner checks each file against the desktop
+and requires one downloaded block per replacement. For a large trial,
+use `--workload many-files --file-count 2048 --runs 1 --timeout 1200`.
+
 For a smaller workload that exercises index history, use
 `--workload aging --send-receive --revisions 11`. It rewrites sixteen
 4 KiB files on the same card eleven times, then runs an unchanged pass.
@@ -611,6 +630,8 @@ measures the cost of keeping recovery markers in a separate directory.
 The [TX patch verification measurements](docs/benchmarks/tx-patch-verification)
 compare first, middle and last block edits with the new ARM code and
 whole-file hash reuse.
+The [TX folder size comparison](docs/benchmarks/tx-catalog-cache)
+covers 2,048-file scans and replacing 512 files in one directory.
 
 ## License
 
