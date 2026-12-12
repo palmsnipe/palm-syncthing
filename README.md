@@ -267,6 +267,12 @@ reads can also supply blocks for the temporary file. A local edit stops
 replacement before the Palm requests any blocks for that file or archives
 the original.
 
+FAT can open a different capitalization or a short alias. The Palm checks
+the spelling in the parent directory before accepting an existing file.
+For a single-block replacement, it keeps the same exclusive handle from
+that check through verification. It also uses one handle when serving a
+block and when verifying and archiving a file for a remote deletion.
+
 With versioning off, the Palm can update small edits **in place**. Both
 files must have the same length and block boundaries, with verified index
 history, at most 32 MiB and at most 256 blocks. Up to eight changed blocks
@@ -469,6 +475,8 @@ archiving and verifies that recovery can finish the deletion and restore the old
 It checks that a failed SD read leaves the index available for retry, that
 failed restores clean up their temporary files, and that a remote deletion
 cannot remove a file through a differently capitalized parent directory.
+It counts opens of a tracked file and checks that a case-only rename
+blocks replacement, deletion and serving even when the bytes still match.
 For delta downloads it checks that known mismatches cause no speculative
 writes and that missing or unreadable history falls back to checking the SD
 copy. It tests cancellation, short reads during staging and tail verification,
@@ -632,6 +640,8 @@ compare first, middle and last block edits with the new ARM code and
 whole-file hash reuse.
 The [TX folder size comparison](docs/benchmarks/tx-catalog-cache)
 covers 2,048-file scans and replacing 512 files in one directory.
+The [FAT lookup measurements](docs/benchmarks/fat-lookups) isolate the
+cost of reopening originals and repeat the 512-file replacement trial.
 
 ## License
 

@@ -1,0 +1,7 @@
+round,order,baseline_ticks,single_open_ticks,single_open_ascii_ticks
+1,ABC,417,325,324
+2,CBA,421,329,321
+3,BCA,406,325,327
+4,ACB,409,324,326
+5,CAB,398,321,322
+6,BAC,420,332,318

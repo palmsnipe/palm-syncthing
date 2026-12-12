@@ -10,6 +10,8 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count);
 static Err probe_write(FileRef file, UInt32 size, const void *data, UInt32 *count);
 static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset);
 static Err probe_close(FileRef file);
+static Err probe_open(UInt16 volume, const Char *path, UInt16 mode, FileRef *file);
+static Err probe_enumerate(FileRef directory, UInt32 *iterator, FileInfoType *info);
 #define PROBE_DESTINATION "PalmSyncthing"
 #define PROBE_ROOT(name) "/" PROBE_DESTINATION "/" name
 #define PROBE_JOURNAL(name) PROBE_ROOT(JOURNAL_DIR "/" name)
@@ -37,6 +39,11 @@ static Err probe_close(FileRef file);
 #define FAIL_META_CLEAN 21
 #define FAIL_META_RECOVER 22
 #define SHORT_CATALOG_BATCH 23
+#define FAIL_DIRECTORY 24
+#define PROBE_OPENS 3
+#define PROBE_ORIGINAL PROBE_ROOT("Original file.txt")
+#define VFSFileOpen probe_open
+#define VFSDirEntryEnumerate probe_enumerate
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
@@ -51,6 +58,28 @@ static Err probe_close(FileRef file);
 #undef VFSFileWrite
 #undef VFSFileSeek
 #undef VFSFileClose
+#undef VFSDirEntryEnumerate
+#undef VFSFileOpen
+
+static Err probe_open(UInt16 volume, const Char *path, UInt16 mode, FileRef *file)
+{
+    UInt32 count;
+    if (!StrCompare(path, PROBE_ORIGINAL) && !FtrGet(PROBE_CREATOR, PROBE_OPENS, &count)) {
+        if (!(mode & vfsModeExclusive) || FtrSet(PROBE_CREATOR, PROBE_OPENS, count + 1))
+            return vfsErrFileGeneric;
+    }
+    return VFSFileOpen(volume, path, mode, file);
+}
+
+static Err probe_enumerate(FileRef directory, UInt32 *iterator, FileInfoType *info)
+{
+    UInt32 failure;
+    if (!FtrGet(PROBE_CREATOR, PROBE_FAIL, &failure) && failure == FAIL_DIRECTORY) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrFileGeneric;
+    }
+    return VFSDirEntryEnumerate(directory, iterator, info);
+}
 
 static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
 {
@@ -200,6 +229,59 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 #include "sha256_probe.inc"
 #include "manifest_probe.inc"
 #include "metadata_probe.inc"
+
+static UInt16 __attribute__((noinline)) check_original_open(PalmStorage *store)
+{
+    UInt16 error = 0, volume = store->volume;
+    UInt32 opens;
+    UInt8 hash[32];
+    const Char *path = "Original file.txt";
+    CHECK(begin(store, path, "same", 17) == storageOk && storage_file_finish(store) == storageOk, 430);
+    storage_cache_catalog(store, true);
+    CHECK(store->scanCache && !FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_DIRECTORY) &&
+          begin(store, path, "new", 18) == storageIo && !store->previous && !store->stageStarted &&
+          contents(volume, PROBE_ORIGINAL, "same"), 431);
+    /* The tracked spelling can still open and hash correctly after a
+     * case-only rename. A current directory check must reject that alias. */
+    CHECK(!VFSFileRename(volume, PROBE_ORIGINAL, "moved.tmp") &&
+          !VFSFileRename(volume, PROBE_ROOT("moved.tmp"), "ORIGINAL file.txt") &&
+          contents(volume, PROBE_ORIGINAL, "same"), 432);
+    palm_sha256_digest(&store->nativeHash, "same", 4, hash);
+    CHECK(storage_delete_received(store, path) == storageConflict &&
+          !storage_open_verified_block(store, path, 0, 4, hash) &&
+          begin(store, path, "new", 18) == storageConflict &&
+          !store->previous && !store->stageStarted && contents(volume, PROBE_ORIGINAL, "same"), 433);
+    /* A second reader prevents an exclusive open. A spelling conflict
+     * must still be reported, and a shared handle must never be served. */
+    FileRef reader;
+    CHECK(!VFSFileOpen(volume, PROBE_ORIGINAL, vfsModeRead, &reader) &&
+          begin(store, path, "new", 18) == storageConflict && !VFSFileClose(reader), 440);
+    CHECK(!VFSFileRename(volume, PROBE_ROOT("ORIGINAL file.txt"), "moved.tmp") &&
+          !VFSFileRename(volume, PROBE_ROOT("moved.tmp"), path), 434);
+    CHECK(!VFSFileOpen(volume, PROBE_ORIGINAL, vfsModeRead, &reader) &&
+          !storage_open_verified_block(store, path, 0, 4, hash) &&
+          storage_delete_received(store, path) == storageIo &&
+          begin(store, path, "new", 18) == storageIo && !store->previous && !store->stageStarted &&
+          !VFSFileClose(reader), 441);
+    /* Count only opens of the payload. Each operation should issue
+     * one exclusive open and release it before the next operation. */
+    CHECK(!FtrSet(PROBE_CREATOR, PROBE_OPENS, 0), 435);
+    FileRef block = storage_open_verified_block(store, path, 0, 4, hash);
+    CHECK(block && !VFSFileClose(block) && !FtrGet(PROBE_CREATOR, PROBE_OPENS, &opens) && opens == 1, 436);
+    CHECK(begin(store, path, "same", 17) == storageUnchanged &&
+          !FtrGet(PROBE_CREATOR, PROBE_OPENS, &opens) && opens == 2, 437);
+    CHECK(begin(store, path, "new", 18) == storageOk && storage_file_finish(store) == storageOk &&
+          !FtrGet(PROBE_CREATOR, PROBE_OPENS, &opens) && opens == 3 &&
+          !FtrUnregister(PROBE_CREATOR, PROBE_OPENS) && contents(volume, PROBE_ORIGINAL, "new"), 438);
+    CHECK(!FtrSet(PROBE_CREATOR, PROBE_OPENS, 0) && storage_delete_received(store, path) == storageOk &&
+          !FtrGet(PROBE_CREATOR, PROBE_OPENS, &opens) && opens == 1 &&
+          !FtrUnregister(PROBE_CREATOR, PROBE_OPENS) && !ensure_absent(volume, PROBE_ORIGINAL), 439);
+done:
+    FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+    FtrUnregister(PROBE_CREATOR, PROBE_OPENS);
+    storage_cache_catalog(store, false);
+    return error;
+}
 
 static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *binding)
 {
@@ -684,6 +766,8 @@ static UInt16 exercise(void)
     CHECK(storage_version_restore(store, "delete.txt", stamp, "restored.txt") == storageOk, 69);
     CHECK(contents(cards[0], "/" PROBE_DESTINATION "/restored.txt", "archive me"), 70);
 
+    error = check_original_open(store);
+    if (error) goto done;
     CHECK(storage_make_directory(store, "Empty Directory") == storageOk, 8);
     CHECK(begin(store, "empty.txt", "", 10) == storageOk, 30);
     CHECK(storage_file_finish(store) == storageOk, 31);

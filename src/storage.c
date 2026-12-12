@@ -512,24 +512,17 @@ StorageResult storage_list_folders(UInt16 volume, const Char *parent, UInt32 fir
     return from_vfs(finish_handle(directory, error));
 }
 
-/* On FAT an open can resolve case aliases and generated short names. Require
- * the exact long name in the parent if that lookup finds an existing path. */
-static StorageResult exact_existing(PalmStorage *store, UInt16 volume, Char *path, UInt32 *attributes, Boolean *exists)
+/* FAT opens case aliases and generated short names. Check the actual
+ * long name in the parent even when the open succeeded. */
+static StorageResult check_spelling(PalmStorage *store, UInt16 volume, Char *path)
 {
-    FileRef file = vfsInvalidFileRef, directory = vfsInvalidFileRef;
+    FileRef directory;
     UInt32 iterator = vfsIteratorStart;
     Char name[256];
     FileInfoType info;
     const Char *basename = base_name(path);
     UInt16 separator = (UInt16)(basename - path - 1);
-    Err error = VFSFileOpen(volume, path, vfsModeRead, &file);
-    *exists = false;
-    if (missing(error)) return storageOk;
-    if (error != errNone) return from_vfs(error);
-    error = finish_handle(file, VFSFileGetAttributes(file, attributes));
-    if (error != errNone) return from_vfs(error);
-    if (*attributes & vfsFileAttrLink) return storageUnsafePath;
-    *exists = true;
+    Err error;
 
     if (separator == 0) {
         error = VFSFileOpen(volume, "/", vfsModeRead, &directory);
@@ -547,10 +540,54 @@ static StorageResult exact_existing(PalmStorage *store, UInt16 volume, Char *pat
         error = VFSDirEntryEnumerate(directory, &iterator, &info);
         if (error != errNone) break;
         if (store) COUNT_STORAGE(store, directoryProbes);
-        if (StrCompare(name, basename) == 0) return from_vfs(VFSFileClose(directory));
+        /* Validated paths are ASCII. Compare the bytes directly, including
+         * case, without a string manager call for every directory entry. */
+        const Char *a = name, *b = basename;
+        while (*a && *a == *b) { ++a; ++b; }
+        if (*a == *b) return from_vfs(VFSFileClose(directory));
     }
     (void)VFSFileClose(directory);
     return error == errNone || error == expErrEnumerationEmpty ? storageConflict : from_vfs(error);
+}
+
+/* Hand off only an exclusive file with the exact name. An existing reader
+ * can prevent that open. Still check the spelling and let the caller
+ * resolve conflicts before requiring a handle for the actual read. */
+static StorageResult open_existing(PalmStorage *store, UInt16 volume, Char *path,
+                                   UInt32 *attributes, Boolean *exists, FileRef *original)
+{
+    FileRef file;
+    *exists = false;
+    if (original) *original = vfsInvalidFileRef;
+    UInt16 mode = original ? vfsModeRead | vfsModeExclusive : vfsModeRead;
+    Err error = VFSFileOpen(volume, path, mode, &file);
+    if (missing(error)) return storageOk;
+    if (original && (error == vfsErrFilePermissionDenied || error == vfsErrFileStillOpen)) {
+        error = VFSFileOpen(volume, path, vfsModeRead, &file);
+        original = NULL;
+    }
+    if (error) return from_vfs(error);
+    error = VFSFileGetAttributes(file, attributes);
+    if (!original || error) error = finish_handle(file, error);
+    if (error) return from_vfs(error);
+    *exists = true;
+    StorageResult status = (*attributes & vfsFileAttrLink) ? storageUnsafePath :
+        check_spelling(store, volume, path);
+    if (original) {
+        if (status == storageOk && (*attributes & vfsFileAttrDirectory)) status = storageConflict;
+        if (status == storageOk) *original = file;
+        else {
+            error = VFSFileClose(file);
+            if (error) return from_vfs(error);
+        }
+    }
+    return status;
+}
+
+static StorageResult exact_existing(PalmStorage *store, UInt16 volume, Char *path, UInt32 *attributes,
+                                    Boolean *exists)
+{
+    return open_existing(store, volume, path, attributes, exists, NULL);
 }
 
 static StorageResult check_directories(PalmStorage *store, Char *path, Boolean includeLast,
@@ -605,17 +642,21 @@ static StorageResult hash_handle(const PalmStorage *store, FileRef file,
     return storageOk;
 }
 
-static StorageResult read_path_digest(PalmStorage *store, Char *path, PathDigest *result)
+static StorageResult read_path_digest(PalmStorage *store, Char *path, PathDigest *result,
+                                      FileRef *keep)
 {
     FileRef file = vfsInvalidFileRef;
     UInt32 attributes;
     Err error;
-    StorageResult status = exact_existing(store, store->volume, path, &attributes, &result->exists);
+    if (keep) *keep = vfsInvalidFileRef;
+    StorageResult status = open_existing(store, store->volume, path, &attributes, &result->exists, &file);
     if (status != storageOk || !result->exists) return status;
-    if (attributes & vfsFileAttrDirectory) return storageConflict;
-    error = VFSFileOpen(store->volume, path, vfsModeRead | vfsModeExclusive, &file);
-    if (error != errNone) return from_vfs(error);
+    if (!file) return storageIo;
     status = hash_handle(store, file, result->digest);
+    if (status == storageOk && keep) {
+        *keep = file;
+        return storageOk;
+    }
     error = VFSFileClose(file);
     return status == storageOk ? from_vfs(error) : status;
 }
@@ -1021,9 +1062,9 @@ static StorageResult recover(PalmStorage *store, Boolean readyAbsent)
     if (status != storageOk) return storageRecoveryNeeded;
     sibling_path(backup, final, BACKUP_NAME);
     sibling_path(temporary, final, TEMP_NAME);
-    status = read_path_digest(store, final, &current);
+    status = read_path_digest(store, final, &current, NULL);
     if (status != storageOk) return storageRecoveryNeeded;
-    status = read_path_digest(store, backup, &old);
+    status = read_path_digest(store, backup, &old, NULL);
     if (status != storageOk) return storageRecoveryNeeded;
     if (record.stage == JOURNAL_DELETE) {
         if (old.exists || (current.exists && !digest_equal(current.digest, record.previousDigest)))
@@ -1249,12 +1290,10 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
     full_path(store, full, path);
     UInt32 attributes;
     Boolean exists;
-    if (check_directories(store, full, false, false) != storageOk ||
-        exact_existing(store, store->volume, full, &attributes, &exists) != storageOk ||
-        !exists || (attributes & vfsFileAttrDirectory)) return vfsInvalidFileRef;
     FileRef file;
-    if (VFSFileOpen(store->volume, full, vfsModeRead | vfsModeExclusive, &file) != errNone)
-        return vfsInvalidFileRef;
+    if (check_directories(store, full, false, false) != storageOk ||
+        open_existing(store, store->volume, full, &attributes, &exists, &file) != storageOk ||
+        !file) return vfsInvalidFileRef;
     if (VFSFileSeek(file, vfsOriginBeginning, (Int32)offset) == errNone) {
         Sha256 state;
         UInt8 buffer[4096], actual[STORAGE_DIGEST_SIZE];
@@ -1490,14 +1529,18 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
         error = lookup_bucket(store, NULL, path, &record, &tracked));
     if (error) return from_vfs(error);
     PathDigest current;
-    status = read_path_digest(store, final, &current);
+    /* Archive the same exclusive file we just hashed. */
+    FileRef original;
+    status = read_path_digest(store, final, &current, &original);
     if (status != storageOk || !current.exists) return status;
-    if (!tracked || !digest_equal(record.digest, current.digest)) return storageConflict;
+    if (!tracked || !digest_equal(record.digest, current.digest)) {
+        error = VFSFileClose(original);
+        return error ? from_vfs(error) : storageConflict;
+    }
     StrCopy(store->path, path);
     MemMove(store->previousDigest, record.digest, sizeof(record.digest));
-    error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
-    if (error == errNone)
-        error = finish_handle(store->previous, archive_previous(store));
+    store->previous = original;
+    error = finish_handle(original, archive_previous(store));
     store->previous = vfsInvalidFileRef;
     store->path[0] = 0;
     if (error != errNone) return from_vfs(error);
@@ -1577,16 +1620,24 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     full_path(store, final, path);
     status = check_directories(store, final, false, true);
     if (status != storageOk) return status;
-    status = exact_existing(store, store->volume, final, &attributes, &exists);
+    /* A multi-block update might need write access for an in-place
+     * patch. Decide that only after reading its current catalog record. */
+    Boolean canPatch = store->versioning == VERSIONING_OFF && firstBlockSize && firstBlockSize < size;
+    FileRef original = vfsInvalidFileRef;
+    status = open_existing(store, store->volume, final, &attributes, &exists,
+                           canPatch || expectAbsent ? NULL : &original);
     if (status != storageOk) return status;
     if (exists && expectAbsent) return storageConflict;
     /* Reuse validated buckets for new paths. A replacement must still
      * load its current baseline from the card under the normal checks. */
     PROFILE_STORAGE(store, catalogLookupTicks,
         error = lookup_bucket(store, exists ? NULL : store->scanCache, path, &record, &found));
-    if (error != errNone) return error == vfsErrBadData ? storageRecoveryNeeded : from_vfs(error);
-    if ((exists && !found) || (exists && (attributes & vfsFileAttrDirectory))) return storageConflict;
-    if (!exists && found && !store->allowMissing) return storageConflict;
+    if (error || (exists && (!found || (attributes & vfsFileAttrDirectory))) ||
+        (!exists && found && !store->allowMissing)) {
+        if (original) error = finish_handle(original, error);
+        if (error) return error == vfsErrBadData ? storageRecoveryNeeded : from_vfs(error);
+        return storageConflict;
+    }
 
     StrCopy(store->path, path);
     MemMove(store->version, version, sizeof(store->version));
@@ -1597,8 +1648,9 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     store->originalCheck = checkDone;
     if (!exists) return prepare_temporary(store);
 
-    if (store->versioning == VERSIONING_OFF && firstBlockSize && firstBlockSize < size &&
-        !digest_equal(record.version, version) &&
+    if (original) {
+        store->previous = original;
+    } else if (canPatch && !digest_equal(record.version, version) &&
         VFSFileOpen(store->volume, final, vfsModeReadWrite, &store->previous) == errNone) {
         store->writableOriginal = true;
         error = errNone;
