@@ -20,7 +20,7 @@ static void patch_version(PalmStorage *store, const Char *text, UInt8 version[32
     sha256_final(&list, version);
 }
 
-static Boolean patch_cut(PalmStorage *store)
+static Boolean simulate_reset(PalmStorage *store)
 {
     /* Release the emulator's handles, bypassing normal close/abort. */
     if (store->file && VFSFileClose(store->file)) return false;
@@ -79,14 +79,14 @@ static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
            secondReset, afterWrites, shortCatalog, tornCatalog, afterCatalog, afterUnlink,
            badPayload, missingPayload, editOutside, editInside, orderlyClose, normalFinish };
     CHECK(begin(store, PATCH_FILE, old, 1) == storageOk && storage_file_finish(store) == storageOk, 223);
-    CHECK(!write_new(volume, "/" PROBE_DESTINATION "/" JOURNAL_TEMP, "torn", 4) &&
+    CHECK(!write_new(volume, PROBE_JOURNAL(JOURNAL_TEMP), "torn", 4) &&
           storage_open(store, PROBE_DESTINATION, binding) == storageOk, 224);
     for (UInt16 test = beforeCommit; test <= normalFinish; ++test) {
         patch_version(store, next, version);
         CHECK(stage_patch(store, next, version), 225);
         StorageResult result = storageChecking;
         if (test == beforeCommit) {
-            CHECK(!write_new(volume, "/" PROBE_DESTINATION "/" JOURNAL_TEMP, "torn", 4), 226);
+            CHECK(!write_new(volume, PROBE_JOURNAL(JOURNAL_TEMP), "torn", 4), 226);
         } else {
             if (test == shortMarker || test == lostMarkerAck)
                 CHECK(!FtrSet(PROBE_CREATOR, PROBE_FAIL,
@@ -126,7 +126,7 @@ static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
             storage_close(store);
             CHECK(contents(volume, PATCH_PATH, next), 235);
         } else {
-            CHECK(patch_cut(store), 236);
+            CHECK(simulate_reset(store), 236);
         }
         if (test == secondReset) {
             CHECK(!FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE) &&
@@ -152,9 +152,9 @@ static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
         }
         CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk, 239);
         CHECK(!ensure_absent(volume, PACK_PATH) &&
-              !ensure_absent(volume, "/" PROBE_DESTINATION "/" JOURNAL_A) &&
-              !ensure_absent(volume, "/" PROBE_DESTINATION "/" JOURNAL_B) &&
-              !ensure_absent(volume, "/" PROBE_DESTINATION "/" JOURNAL_TEMP), 240);
+              !ensure_absent(volume, PROBE_JOURNAL(JOURNAL_A)) &&
+              !ensure_absent(volume, PROBE_JOURNAL(JOURNAL_B)) &&
+              !ensure_absent(volume, PROBE_JOURNAL(JOURNAL_TEMP)), 240);
         if (test <= shortMarker) {
             CHECK(contents(volume, PATCH_PATH, old), 241);
             continue;

@@ -267,13 +267,14 @@ static StorageResult verify_patch_slice(PalmStorage *store, UInt8 *buffer, UInt1
     /* Delete the commit marker FIRST. If power fails after this point,
      * normal J0 recovery can discard the payload without replaying it. */
     Char final[FULL_PATH_SIZE], path[FULL_PATH_SIZE];
-    full_path(store, path, JOURNAL_B);
+    journal_path(store, path, JOURNAL_B);
     if (!error) error = VFSFileDelete(store->volume, path);
     patch_paths(store, final, path);
     if (!error) error = remove_owned(store->volume, path);
-    full_path(store, path, JOURNAL_A);
+    journal_path(store, path, JOURNAL_A);
     if (!error) error = remove_owned(store->volume, path);
     if (error) return storageRecoveryNeeded;
+    journal_cleared(store);
     release_patch(store);
     store->path[0] = 0;
     return storageOk;

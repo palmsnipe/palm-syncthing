@@ -23,7 +23,8 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
-from benchmark import ROOT, Emulator, check_no_journal, cli_path, configure_syncthing, stop, until
+from benchmark import (JOURNAL_DIR, ROOT, Emulator, check_no_journal, cli_path,
+                       configure_syncthing, journal_leftovers, stop, until)
 
 FOLDERS = {
     "test-a": ("First", {"same.txt": b"first share\n", "nested/empty.txt": b""}),
@@ -200,9 +201,12 @@ def sync_all(emulator, server_log, timeout):
 def verify_files(mount, expected):
     for destination, files in expected.values():
         folder = mount / destination
+        check_no_journal(folder, destination)
         actual = {}
         for path in folder.rglob("*"):
             relative = path.relative_to(folder)
+            if path.is_dir() and ".stversions" not in relative.parts:
+                check_no_journal(path, str(path.relative_to(mount)))
             if (path.is_file() and not path.name.upper().startswith("PSYNC.")
                     and ".stversions" not in relative.parts):
                 actual[relative.as_posix()] = path.read_bytes()
@@ -235,6 +239,24 @@ def block_requests(lines, folder, name):
     # Stock Syncthing's protocol trace logs each incoming BEP block request.
     message = f'handle request for "{name}" in {folder} message'
     return sum(message in line for line in lines)
+
+
+def check_interrupted_patch(folder):
+    # The staged payload stays beside delta.bin in both layouts. A root
+    # guard blocks older PRCs from starting work over a nested journal.
+    journal = folder / JOURNAL_DIR
+    guard = folder / "PSYNC.J1"
+    if guard.is_file() and guard.read_bytes() == b"PSYNCJR1":
+        if (folder / "PSYNC.J0").exists() or (folder / "PSYNC.JT").exists():
+            raise RuntimeError("interrupted update had incorrect root journal markers")
+    else:
+        if journal.is_dir() and any(journal.iterdir()):
+            raise RuntimeError("interrupted update mixed root and nested journals")
+        journal = folder
+    if not (folder / "PSYNC.NEW").is_file() or not all(
+            (journal / item).is_file() for item in ("PSYNC.J0", "PSYNC.J1")):
+        raise RuntimeError("interrupted update was missing its journal or payload")
+    return "root" if journal == folder else "nested"
 
 
 def test_interrupted_patch(args, emulator, work, server_log, shares, expected, gui_port, api_key):
@@ -321,8 +343,12 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
         partial = (folder_path / name).read_bytes()
         if partial in (original, revision) or len(partial) != len(original):
             raise RuntimeError("the interrupted file was not a mix of old and new data")
-        if not all((folder_path / item).exists() for item in ("PSYNC.J0", "PSYNC.J1", "PSYNC.NEW")):
-            raise RuntimeError("interrupted update was missing its journal or payload")
+        layout = check_interrupted_patch(folder_path)
+
+    # The paired session and the interrupted write both used the original
+    # PRC. Upgrade the independent recovery session with the card detached.
+    if args.upgrade_from:
+        emulator.require(f"install {cli_path(args.prc)}", "installation successful")
 
     # Find latest opens the bound folder without starting a sync. Recovery
     # must finish using only the saved card, before the peer is contacted.
@@ -346,10 +372,9 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
             if image.read(512) != revision[changed - 512:changed]:
                 continue
         with mount_card(recovered, mount, readonly=True):
-            if (mount / destination / "PSYNC.J0").exists():
+            if any(journal_leftovers(mount / destination)):
                 continue
             verify_files(mount, expected)
-            check_no_journal(mount / destination, "recovered")
             break
     else:
         raise RuntimeError("offline recovery did not finish")
@@ -363,6 +388,7 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
         raise RuntimeError("the recovered file needed another download")
     stats = {"changed_bytes": changed,
              "partial_bytes_different": sum(a != b for a, b in zip(partial, original)),
+             "journal_layout": layout, "upgraded_before_recovery": bool(args.upgrade_from),
              "recovery_requests": 0}
     (args.output / "power-recovery.json").write_text(json.dumps(stats, indent=2) + "\n")
 
@@ -401,7 +427,6 @@ def test_delta(args, emulator, work, server_log, shares, expected, gui_port, api
         emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
         with mount_card(image, mount, readonly=True):
             verify_files(mount, expected)
-            check_no_journal(mount / destination, label)
             if inplace:
                 if (mount / destination / ".stversions").exists():
                     raise RuntimeError(f"{label}: unexpected archive with versioning off")
@@ -936,7 +961,7 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
             emulator.require(f"save-sd {cli_path(partial)}", "wrote SD image to")
             with mount_card(partial, work / "mount", readonly=True):
                 target = work / "mount" / expected["test-a"][0] / "pending.bin"
-                if not target.is_file():
+                if not target.is_file() or any(journal_leftovers(target.parent)):
                     return False
                 verify_files(work / "mount", expected)
                 return True
@@ -1297,7 +1322,7 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
             elif args.browse:
                 add_folders(emulator, browse=True)
                 screenshot(emulator, output, "offered-folders-configured")
-            if args.upgrade_from:
+            if args.upgrade_from and args.delta_test != "power":
                 sync_all(emulator, server_log, args.timeout)
                 before = work / "before-upgrade.img"
                 emulator.require(f"save-sd {cli_path(before)}", "wrote SD image to")
@@ -1346,7 +1371,7 @@ def main():
     parser.add_argument("--session", type=Path, required=True, help="initialized, unpaired session")
     parser.add_argument("--prc", type=Path, required=True, help="PalmSyncthing PRC")
     parser.add_argument("--upgrade-from", type=Path,
-                        help="sync on an older PRC and upgrade in place before the final sync")
+                        help="start on an older PRC and upgrade before the final sync or offline patch recovery")
     parser.add_argument("--library", type=Path, required=True, help="ARM PalmTLS TLS 1.3 PRC")
     parser.add_argument("--stylus", action="store_true",
                         help="collect stylus input using ordinary app and TLS builds")
@@ -1409,7 +1434,8 @@ def main():
         parser.error("run --serve-test separately from --versioning and --send-receive")
     if scenarios > 1:
         parser.error("run the selected scenarios separately")
-    if args.delta_test and (args.presence or args.versioning or args.send_receive or args.upgrade_from):
+    if args.delta_test and (args.presence or args.versioning or args.send_receive or
+                            (args.upgrade_from and args.delta_test != "power")):
         parser.error("run a delta test separately from other sync scenarios")
     if args.delta_test == "power" and args.device != "e2":
         parser.error("--inplace-power-test requires an E2 session")

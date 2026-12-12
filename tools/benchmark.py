@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORD = "PSYNC.BEN"
+JOURNAL_DIR = "PSYNC.JRN"
 DELTA_FILE = "delta.bin"
 DELTA_BLOCK = 128 * 1024
 DELTA_BLOCKS = 64
@@ -249,11 +250,23 @@ def read_record(dest, previous):
     return row
 
 
-def check_no_journal(directory, label):
+def journal_leftovers(directory):
     for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1", "PSYNC.JT",
                      "PSYNC.MET", "PSYNC.MBA"):
-        if (directory / internal).exists():
-            raise RuntimeError(f"{label}: left {internal} on the card")
+        path = directory / internal
+        if path.exists():
+            yield path
+    journal = directory / JOURNAL_DIR
+    if journal.is_dir():
+        yield from journal.iterdir()
+    elif journal.exists():
+        yield journal
+
+
+def check_no_journal(directory, label):
+    leftover = next(journal_leftovers(directory), None)
+    if leftover:
+        raise RuntimeError(f"{label}: left {leftover.relative_to(directory)} on the card")
 
 
 def index_sizes(dest):
@@ -263,13 +276,15 @@ def index_sizes(dest):
             "catalog_bytes": sum(p.stat().st_size for p in dest.glob("PSYNC.C[0-9A-F][0-9A-F]"))}
 
 
-def read_card(image, mount, share, sizes, previous=None, aging=False):
+def read_card(image, mount, share, sizes, previous=None, aging=False, require_journal_dir=False):
     attach = subprocess.check_output(["hdiutil", "attach", "-readonly", "-nobrowse",
                                       "-mountpoint", mount, image], text=True, timeout=30)
     disk = attach.split()[0]
     try:
         dest = mount / "PalmSyncthing"
         row = read_record(dest, previous)
+        if require_journal_dir and not (dest / JOURNAL_DIR).is_dir():
+            raise RuntimeError(f"expected a dedicated {JOURNAL_DIR} directory on the card")
         directories = {dest}
         for name in sizes:
             path = dest / name
@@ -303,7 +318,7 @@ def measure(args, emulator, phase, work, share, sizes, server_log, previous=None
     image = work / f"{phase}.img"
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
     aging = args.workload == "aging"
-    row = read_card(image, work / "mount", share, sizes, previous, aging)
+    row = read_card(image, work / "mount", share, sizes, previous, aging, args.require_journal_dir)
     cold = phase == "fresh"
     downloading = phase in ("fresh", "changed")
     total_bytes = sum(sizes.values())
@@ -383,6 +398,7 @@ def run(args):
                          "compression": args.compression, "workload": args.workload,
                          "send_limit_kib": args.send_limit_kib,
                          "send_receive": args.send_receive,
+                         "require_journal_dir": args.require_journal_dir,
                          "runs": args.runs, "host": platform.platform(), "files": sizes,
                          "fixture_sha256": {name: digest(share / name) for name in sizes},
                          "revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
@@ -497,6 +513,8 @@ def main():
                         help="limit the desktop peer's send rate in KiB/s, including LAN (default unlimited)")
     parser.add_argument("--workload", default="standard",
                         choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta", "aging"))
+    parser.add_argument("--require-journal-dir", action="store_true",
+                        help=f"require an empty {JOURNAL_DIR} directory after each sync")
     parser.add_argument("--revisions", type=int,
                         help="number of 16-file rewrites on the same card for --workload aging (default 10)")
     parser.add_argument("--delta-baseline", action="store_true",

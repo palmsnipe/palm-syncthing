@@ -1,0 +1,16 @@
+[
+  {
+    "changed_bytes": 1048576,
+    "partial_bytes_different": 174930,
+    "journal_layout": "root",
+    "upgraded_before_recovery": true,
+    "recovery_requests": 0
+  },
+  {
+    "changed_bytes": 1048576,
+    "partial_bytes_different": 24463,
+    "journal_layout": "nested",
+    "upgraded_before_recovery": false,
+    "recovery_requests": 0
+  }
+]

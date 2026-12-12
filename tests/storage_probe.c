@@ -11,9 +11,12 @@ static Err probe_write(FileRef file, UInt32 size, const void *data, UInt32 *coun
 static Err probe_seek(FileRef file, FileOrigin origin, Int32 offset);
 static Err probe_close(FileRef file);
 #define PROBE_DESTINATION "PalmSyncthing"
+#define PROBE_ROOT(name) "/" PROBE_DESTINATION "/" name
+#define PROBE_JOURNAL(name) PROBE_ROOT(JOURNAL_DIR "/" name)
 #define PROBE_CREATOR 'PsPb'
 #define PROBE_FAIL 1
 #define PROBE_CLOSE_FILE 2
+#define FAIL_PAYLOAD_INSTALL 1
 #define FAIL_CHECKPOINT_READ 4
 #define FAIL_ENTRY_READ 5
 #define FAIL_ARCHIVE_CLOSE 6
@@ -113,8 +116,10 @@ static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
 {
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
-    if (failPublish >= FAIL_JOURNAL_ACK && failPublish <= FAIL_JOURNAL_WRONG &&
-        !StrCompare(base_name(path), JOURNAL_TEMP)) {
+    /* The root downgrade guard has its own JT -> J1 rename. Inject
+     * transaction failures only after that guard has been installed. */
+    Boolean marker = !StrCompare(path, PROBE_JOURNAL(JOURNAL_TEMP));
+    if (marker && failPublish >= FAIL_JOURNAL_ACK && failPublish <= FAIL_JOURNAL_WRONG) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         if (failPublish == FAIL_JOURNAL_BEFORE) return vfsErrFileGeneric;
         Err error = VFSFileRename(volume, path, name);
@@ -124,7 +129,7 @@ static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
         if (failPublish == FAIL_JOURNAL_READ)
             FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_CHECKPOINT_READ);
         if (failPublish == FAIL_JOURNAL_WRONG) {
-            const Char *dest = "/" PROBE_DESTINATION "/" JOURNAL_B;
+            const Char *dest = PROBE_JOURNAL(JOURNAL_B);
             FileRef file;
             if (!VFSFileOpen(volume, dest, vfsModeWrite, &file))
                 (void)finish_handle(file, write_exact(file, "X", 1));
@@ -136,13 +141,13 @@ static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrFileGeneric;
     }
-    if (failPublish == FAIL_PATCH_MARKER && !StrCompare(name, JOURNAL_B)) {
+    if (failPublish == FAIL_PATCH_MARKER && marker && !StrCompare(name, JOURNAL_B)) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         /* The rename made it to the card but its acknowledgement did not. */
         (void)VFSFileRename(volume, path, name);
         return vfsErrVolumeBadRef;
     }
-    if (failPublish == 1 && StrCompare(base_name(path), TEMP_NAME) == 0) {
+    if (failPublish == FAIL_PAYLOAD_INSTALL && StrCompare(base_name(path), TEMP_NAME) == 0) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrVolumeBadRef;
     }
@@ -155,7 +160,7 @@ static Err probe_delete(UInt16 volume, const Char *path)
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
     if ((failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) ||
         (failPublish == FAIL_META_CLEAN && !StrCompare(base_name(path), META_OLD)) ||
-        (failPublish == FAIL_PATCH_DELETE && !StrCompare(base_name(path), JOURNAL_B)) ||
+        (failPublish == FAIL_PATCH_DELETE && !StrCompare(path, PROBE_JOURNAL(JOURNAL_B))) ||
         (failPublish == FAIL_PATCH_CLEANUP && !StrCompare(base_name(path), TEMP_NAME)) ||
         (failPublish == 3 && StrCompare(base_name(path), "delete.txt") == 0)) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
@@ -222,7 +227,7 @@ static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *bindin
             storage_file_abort(store);
             CHECK(contents(store->volume, full, old) &&
                   ensure_absent(store->volume, "/" PROBE_DESTINATION "/" TEMP_NAME) == errNone &&
-                  ensure_absent(store->volume, "/" PROBE_DESTINATION "/" JOURNAL_A) == errNone, 166);
+                  ensure_absent(store->volume, PROBE_JOURNAL(JOURNAL_A)) == errNone, 166);
             continue;
         }
         CHECK(storage_file_reuse_step(store, &copy, 0, 5, hash, buffer, 3) == storageOk, 167);
@@ -255,7 +260,7 @@ static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *bindin
         CHECK(storage_file_reuse_step(store, &copy, 15, 1, hash, buffer, 3) == storageMissing &&
               storage_file_write(store, next + 15, 1, NULL) == storageOk, 175);
         if (trial == failedPublish) {
-            CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, 1) == errNone &&
+            CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_PAYLOAD_INSTALL) == errNone &&
                   storage_file_finish(store) == storageRecoveryNeeded, 176);
             storage_close(store);
             CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
@@ -579,7 +584,8 @@ static UInt16 exercise(void)
     UInt16 error = 0;
 
     if (!storage_path_valid(file) || storage_path_valid("a/../b") ||
-        storage_path_valid("/absolute") || storage_path_valid("PSYNC.J0") ||
+        storage_path_valid("/absolute") || storage_path_valid(JOURNAL_A) ||
+        storage_path_valid(JOURNAL_DIR "/file") ||
         storage_path_valid("d/Foo~1.TXT") || storage_path_valid("d/CON.txt") ||
         storage_path_valid("trailing.")) return 1;
 
@@ -593,6 +599,22 @@ static UInt16 exercise(void)
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, false, &binding) == storageOk, 4);
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk &&
           store->catalogMask == CATALOG_COMPACT_MASK, 5);
+    /* Opening a folder should not allocate a directory. An unexpected
+     * file with the reserved name must survive the failed open. */
+    CHECK(!write_new(cards[0], PROBE_ROOT(JOURNAL_DIR), "reserved", 8) &&
+          storage_open(store, PROBE_DESTINATION, &binding) == storageRecoveryNeeded &&
+          contents(cards[0], PROBE_ROOT(JOURNAL_DIR), "reserved") &&
+          !VFSFileDelete(cards[0], PROBE_ROOT(JOURNAL_DIR)) &&
+          storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 340);
+    /* A short guard write cannot authorize staging or leave an active
+     * marker in either layout. The next open can retry the transaction. */
+    CHECK(!FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_REUSE_WRITE) &&
+          begin(store, "guard.txt", "unwritten", 1) == storageFull &&
+          !ensure_absent(cards[0], PROBE_ROOT(JOURNAL_TEMP)) &&
+          !ensure_absent(cards[0], PROBE_ROOT(JOURNAL_B)) &&
+          !ensure_absent(cards[0], PROBE_JOURNAL(JOURNAL_A)) &&
+          !ensure_absent(cards[0], PROBE_ROOT(TEMP_NAME)) &&
+          storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 341);
     error = check_sha256(&store->nativeHash);
     if (error) goto done;
     error = check_index_cache(store);
@@ -658,7 +680,7 @@ static UInt16 exercise(void)
     CHECK(storage_delete_received(store, "absent/old.txt") == storageOk, 138);
 
     CHECK(begin(store, file, "interrupted", 12) == storageOk, 14);
-    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, true) == errNone, 29);
+    CHECK(FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_PAYLOAD_INSTALL) == errNone, 29);
     CHECK(storage_file_finish(store) == storageRecoveryNeeded, 15);
     storage_close(store);
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk, 16);

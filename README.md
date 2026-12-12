@@ -287,6 +287,16 @@ If the card filled, free space outside the sync folder and try again.
 If recovery detects damaged saved data or an unexpected local change,
 it stops and preserves the recovery files.
 
+On the first write, PalmSyncthing creates a reserved `PSYNC.JRN`
+directory in the sync folder. It keeps the per-file journal there so
+frequent marker renames stay in a small directory. Temporary downloads
+and backups stay next to their destination files. A short `PSYNC.J1`
+in the sync folder blocks older versions from writing during recovery.
+It disappears after a clean close. The empty directory can remain.
+This version can also finish transactions left by earlier versions.
+After an interrupted sync, reopen the folder in the latest version
+before using an older PRC.
+
 To try two-way sync, configure the desktop share as **Send & Receive**, then turn on
 **Send & Receive** in the Palm folder editor. Tap **Sync Folder** to see what the Palm
 would send. Cancel the confirmation to inspect the paths under **Details**, or enable
@@ -415,7 +425,9 @@ It also exercises dense replacement and conflict handling with versioning
 off. Run `--inplace-power-test` separately on a Tungsten E2. It captures
 the SD image during a partial overwrite, kills the writer, then opens that
 image in an independent session. The test checks offline recovery, journal
-cleanup and zero repeat requests on the next sync.
+cleanup and zero repeat requests on the next sync. Combine it with
+`--upgrade-from /path/to/previous.prc` to interrupt the previous build
+and install the current one before opening the interrupted card.
 `--device-name` checks that the Palm sends its saved name after relaunch.
 
 To exercise LAN discovery, run `tools/emulator_test.py` with `--stylus --discovery`
@@ -506,8 +518,9 @@ For a smaller workload that exercises index history, use
 4 KiB files on the same card eleven times, then runs an unchanged pass.
 The CSV reports the peer index, local index and catalog sizes after each sync.
 
-The runner verifies
-that the unchanged pass scans all expected files and downloads no blocks.
+The runner verifies that the unchanged pass scans all expected files and
+downloads no blocks. It checks both journal layouts for leftover files.
+Add `--require-journal-dir` when testing a build that uses `PSYNC.JRN`.
 The benchmark build isolates local work by suppressing outbound file
 announcements and block serving, so it does not measure upload performance.
 
@@ -580,6 +593,8 @@ See the [TX small-file and aging measurements](docs/benchmarks/tx-small-files),
 [E2 upload timings](docs/benchmarks/e2-serving) and
 [ARM SHA-256 instruction counts](docs/benchmarks/arm-sha256-optimization)
 for the subsequent optimizations.
+The [TX journal directory comparison](docs/benchmarks/tx-journal-directory)
+measures the cost of keeping recovery markers in a separate directory.
 
 ## License
 

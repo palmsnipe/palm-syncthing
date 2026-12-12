@@ -70,6 +70,9 @@ typedef struct {
     struct StoragePatch *patch;
     Boolean allowMissing;
     UInt8 catalogMask;
+    /* Root is also used while recovering an older card. The directory
+     * is created lazily and one guard covers the entire writing pass. */
+    enum { journalRoot, journalCreate, journalReady, journalActive, journalClean } journal;
     VersioningMode versioning;
     Sha256 digest;
     PalmSha256 nativeHash;

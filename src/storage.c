@@ -16,6 +16,9 @@
 #define MARKER "PSYNC.ID"
 #define SPOOL "PSYNC.IDX"
 #define CATALOG "PSYNC.C00"
+#define JOURNAL_DIR "PSYNC.JRN"
+#define JOURNAL_GUARD "PSYNCJR1"
+#define JOURNAL_PATH_SIZE (STORAGE_ROOT_MAX + sizeof("/" JOURNAL_DIR "/PSYNC.J0"))
 #define JOURNAL_A "PSYNC.J0"
 #define JOURNAL_B "PSYNC.J1"
 #define JOURNAL_TEMP "PSYNC.JT"
@@ -804,13 +807,22 @@ static Err catalog_append(PalmStorage *store, const CatalogRecord *record)
     return error;
 }
 
+static void journal_path(const PalmStorage *store, Char *path, const Char *name)
+{
+    if (store->journal < journalActive) full_path(store, path, name);
+    else {
+        full_path(store, path, JOURNAL_DIR "/");
+        StrCat(path, name);
+    }
+}
+
 /* Checksum the journal independently of the FAT directory entry so recovery
  * cannot interpret short/corrupt data as a path to delete. */
 static Err read_journal(const PalmStorage *store, const Char *name, JournalRecord *record)
 {
     UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE], digest[STORAGE_DIGEST_SIZE];
-    Char path[INTERNAL_PATH_SIZE];
-    full_path(store, path, name);
+    Char path[JOURNAL_PATH_SIZE];
+    journal_path(store, path, name);
     Err error = read_fixed(store->volume, path, buffer, sizeof(buffer));
     if (error != errNone) return error;
     palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), digest);
@@ -830,23 +842,22 @@ static Err ensure_absent(UInt16 volume, const Char *path)
     return error == errNone ? finish_handle(file, vfsErrFileAlreadyExists) : error;
 }
 
-static Err write_journal(PalmStorage *store, const Char *name, const JournalRecord *record)
+/* A root guard and the per-file records use the same publication protocol.
+ * A closed, checked JT is renamed only within its own directory. */
+static Err publish_marker(PalmStorage *store, const Char *name, const UInt8 *buffer, UInt16 length)
 {
-    UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE];
-    UInt8 checked[sizeof(buffer)];
-    Char path[INTERNAL_PATH_SIZE];
-    MemMove(buffer, record, sizeof(*record));
-    palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), buffer + sizeof(*record));
-    full_path(store, path, JOURNAL_TEMP);
+    UInt8 checked[sizeof(JournalRecord) + STORAGE_DIGEST_SIZE];
+    Char path[JOURNAL_PATH_SIZE];
+    journal_path(store, path, JOURNAL_TEMP);
     Err error;
     PROFILE_STORAGE(store, journalWriteTicks,
-        error = write_new(store->volume, path, buffer, sizeof(buffer)));
+        error = write_new(store->volume, path, buffer, length));
     if (error) return error;
     /* Compare the entire closed file, including the checksum, with the
      * original serialized bytes before publishing the marker. */
     PROFILE_STORAGE(store, journalCheckTicks,
-        error = read_fixed(store->volume, path, checked, sizeof(checked)));
-    if (!error && !bytes_equal(checked, buffer, sizeof(buffer))) error = vfsErrBadData;
+        error = read_fixed(store->volume, path, checked, length));
+    if (!error && !bytes_equal(checked, buffer, length)) error = vfsErrBadData;
     if (!error) {
         PROFILE_STORAGE(store, journalRenameTicks,
             error = VFSFileRename(store->volume, path, name));
@@ -854,9 +865,9 @@ static Err write_journal(PalmStorage *store, const Char *name, const JournalReco
          * when VFS reports a generic error. Require both postconditions.
          * Leave other errors (including removal) for offline recovery. */
         if (error == vfsErrFileGeneric && !ensure_absent(store->volume, path)) {
-            full_path(store, path, name);
-            if (!read_fixed(store->volume, path, checked, sizeof(checked)) &&
-                bytes_equal(checked, buffer, sizeof(buffer))) {
+            journal_path(store, path, name);
+            if (!read_fixed(store->volume, path, checked, length) &&
+                bytes_equal(checked, buffer, length)) {
                 COUNT_STORAGE(store, verifiedRenames);
                 return errNone;
             }
@@ -867,33 +878,62 @@ static Err write_journal(PalmStorage *store, const Char *name, const JournalReco
     return error;
 }
 
+static Err write_journal(PalmStorage *store, const Char *name, const JournalRecord *record)
+{
+    if (store->journal == journalCreate) {
+        Char directory[INTERNAL_PATH_SIZE];
+        full_path(store, directory, JOURNAL_DIR);
+        Err error = VFSDirCreate(store->volume, directory);
+        if (error) return error;
+        store->journal = journalReady;
+    }
+    if (store->journal == journalReady) {
+        /* Older builds reject this short J1 and cannot mistake an interrupted
+         * nested transaction for a clean folder. Publish once per pass. */
+        Err error = publish_marker(store, JOURNAL_B, (const UInt8 *)JOURNAL_GUARD,
+                                   sizeof(JOURNAL_GUARD) - 1);
+        if (error) return error;
+    }
+    if (store->journal != journalRoot) store->journal = journalActive;
+    UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE];
+    MemMove(buffer, record, sizeof(*record));
+    palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), buffer + sizeof(*record));
+    return publish_marker(store, name, buffer, sizeof(buffer));
+}
+
+static void journal_cleared(PalmStorage *store)
+{
+    if (store->journal == journalActive) store->journal = journalClean;
+}
+
 static Err clear_journal(PalmStorage *store)
 {
-    Char path[INTERNAL_PATH_SIZE];
+    Char path[JOURNAL_PATH_SIZE];
     Err error;
     PROFILE_STORAGE(store, journalCleanupTicks, {
-        full_path(store, path, JOURNAL_A);
+        journal_path(store, path, JOURNAL_A);
         error = remove_owned(store->volume, path);
         if (error == errNone) {
-            full_path(store, path, JOURNAL_B);
+            journal_path(store, path, JOURNAL_B);
             error = remove_owned(store->volume, path);
         }
     });
+    if (!error) journal_cleared(store);
     return error;
 }
 
 #include "storage_patch.inc"
 #include "storage_compact.inc"
 
-static StorageResult recover(PalmStorage *store)
+static StorageResult recover(PalmStorage *store, Boolean readyAbsent)
 {
     Char final[FULL_PATH_SIZE], backup[FULL_PATH_SIZE], temporary[FULL_PATH_SIZE];
     PathDigest current, old;
     JournalRecord record;
     StorageResult status;
-    full_path(store, temporary, JOURNAL_TEMP);
+    journal_path(store, temporary, JOURNAL_TEMP);
     if (remove_owned(store->volume, temporary) != errNone) return storageRecoveryNeeded;
-    Err error = read_journal(store, JOURNAL_B, &record);
+    Err error = readyAbsent ? vfsErrFileNotFound : read_journal(store, JOURNAL_B, &record);
 
     if (!missing(error) && error != errNone) return storageRecoveryNeeded;
     if (!error && record.stage == JOURNAL_COMPACT) return recover_compaction(store, &record);
@@ -956,6 +996,54 @@ static StorageResult recover(PalmStorage *store)
     return error == errNone ? storageOk : storageRecoveryNeeded;
 }
 
+/* Decide which layout owns recovery before removing anything. A live
+ * transaction in both locations, a missing guard or an unreadable marker
+ * requires inspection. Never mix a legacy J0 with a nested J1. */
+static StorageResult recover_folder(PalmStorage *store)
+{
+    Char path[JOURNAL_PATH_SIZE];
+    UInt32 attributes;
+    Boolean exists, readyAbsent = false;
+    full_path(store, path, JOURNAL_DIR);
+    if (exact_existing(store, store->volume, path, &attributes, &exists) != storageOk ||
+        (exists && !(attributes & vfsFileAttrDirectory))) return storageRecoveryNeeded;
+    if (exists) {
+        UInt8 guard[sizeof(JOURNAL_GUARD) - 1];
+        full_path(store, path, JOURNAL_B);
+        Err error = read_fixed(store->volume, path, guard, sizeof(guard));
+        if (!error) {
+            if (!bytes_equal(guard, JOURNAL_GUARD, sizeof(guard))) return storageRecoveryNeeded;
+            full_path(store, path, JOURNAL_A);
+            if (ensure_absent(store->volume, path)) return storageRecoveryNeeded;
+            /* A failed guard rename may have left both names. Only an
+             * exact duplicate is disposable alongside the published guard. */
+            full_path(store, path, JOURNAL_TEMP);
+            error = read_fixed(store->volume, path, guard, sizeof(guard));
+            if (!missing(error) && (error || !bytes_equal(guard, JOURNAL_GUARD, sizeof(guard)) ||
+                                    remove_owned(store->volume, path))) return storageRecoveryNeeded;
+            store->journal = journalActive;
+            if (recover(store, false) != storageOk) return storageRecoveryNeeded;
+            full_path(store, path, JOURNAL_B);
+            if (remove_owned(store->volume, path)) return storageRecoveryNeeded;
+            store->journal = journalReady;
+            return storageOk;
+        }
+        /* A normal legacy J1 is longer than the guard. recover() verifies
+         * the full record, including its checksum, before acting on it. */
+        readyAbsent = missing(error);
+        if (!readyAbsent && error != vfsErrBadData) return storageRecoveryNeeded;
+        full_path(store, path, JOURNAL_DIR "/" JOURNAL_A);
+        if (ensure_absent(store->volume, path)) return storageRecoveryNeeded;
+        full_path(store, path, JOURNAL_DIR "/" JOURNAL_B);
+        if (ensure_absent(store->volume, path)) return storageRecoveryNeeded;
+        full_path(store, path, JOURNAL_DIR "/" JOURNAL_TEMP);
+        if (remove_owned(store->volume, path)) return storageRecoveryNeeded;
+    }
+    StorageResult result = recover(store, readyAbsent);
+    if (result == storageOk) store->journal = exists ? journalReady : journalCreate;
+    return result;
+}
+
 void storage_init(PalmStorage *store)
 {
     MemSet(store, sizeof(*store), 0);
@@ -985,7 +1073,7 @@ StorageResult storage_open(PalmStorage *store, const Char *destination,
     if (match == vfsInvalidVolRef) return storageNoCard;
     store->volume = match;
     palm_sha256_open(&store->nativeHash);
-    status = recover(store);
+    status = recover_folder(store);
     if (status != storageOk) storage_close(store);
     return status;
 }
@@ -1772,6 +1860,13 @@ void storage_close(PalmStorage *store)
     if (store->patch) drain_patch(store);
     storage_cache_catalog(store, false);
     storage_file_abort(store);
+    /* Never drop the downgrade guard on ambiguous writes or card removal.
+     * A failed cleanup is safe to retry at the next open. */
+    if (store->volume && store->journal == journalClean) {
+        Char guard[INTERNAL_PATH_SIZE];
+        full_path(store, guard, JOURNAL_B);
+        (void)remove_owned(store->volume, guard);
+    }
     storage_spool_close(store);
     palm_sha256_close(&store->nativeHash);
     storage_init(store);
