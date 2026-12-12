@@ -165,7 +165,7 @@ static Err check_payload_slice(PalmStorage *store, UInt8 *buffer, UInt16 capacit
     patch->remaining -= count;
     if (!patch->remaining) {
         UInt8 digest[32];
-        sha256_final(&store->digest, digest);
+        palm_sha256_final(&store->nativeHash, &store->digest, digest);
         if (!digest_equal(digest, patch->payloadDigest)) return vfsErrBadData;
     }
     return errNone;
@@ -239,22 +239,28 @@ static StorageResult verify_patch_slice(PalmStorage *store, UInt8 *buffer, UInt1
     }
     UInt16 count = patch->remaining < capacity ? (UInt16)patch->remaining : capacity;
     if (patch_read(store, store->previous, buffer, count)) return storageRecoveryNeeded;
-    palm_sha256_update_pair(&store->nativeHash, &store->digest, &patch->block, buffer, count);
+    /* The first block and the whole file have the same SHA-256 prefix. */
+    if (patch->position < patch->plan.blockSize) {
+        palm_sha256_update(&store->nativeHash, &store->digest, buffer, count);
+        if (count == patch->remaining) patch->block = store->digest;
+    } else {
+        palm_sha256_update_pair(&store->nativeHash, &store->digest, &patch->block, buffer, count);
+    }
     patch->position += count;
     patch->remaining -= count;
     if (patch->remaining) return storageChecking;
     UInt8 hash[32];
-    sha256_final(&patch->block, hash);
-    sha256_update(&patch->list, hash, sizeof(hash));
+    palm_sha256_final(&store->nativeHash, &patch->block, hash);
+    palm_sha256_update(&store->nativeHash, &patch->list, hash, sizeof(hash));
     if (patch->position < patch->plan.size) return storageChecking;
-    sha256_final(&patch->list, hash);
+    palm_sha256_final(&store->nativeHash, &patch->list, hash);
     if (!digest_equal(hash, store->version)) return storageRecoveryNeeded;
 
     CatalogRecord record;
     MemSet(&record, sizeof(record), 0);
     StrCopy(record.path, store->path);
     MemMove(record.baseline.version, store->version, sizeof(store->version));
-    sha256_final(&store->digest, record.baseline.digest);
+    palm_sha256_final(&store->nativeHash, &store->digest, record.baseline.digest);
     Err error = VFSFileClose(store->previous);
     store->previous = vfsInvalidFileRef;
     if (!error) error = patch_catalog(store, &record);
@@ -278,18 +284,26 @@ StorageResult storage_patch_finish_step(PalmStorage *store, UInt8 *buffer, UInt1
     StoragePatch *patch = store->patch;
     if (!patch || !capacity || !store->volume) return storageIo;
     if (patch->phase == patchInterrupted) return storageRecoveryNeeded;
-    if (patch->phase == patchApplying) return apply_slice(store, buffer, capacity);
-    if (patch->phase == patchVerifying) return verify_patch_slice(store, buffer, capacity);
+    StorageResult result;
+    if (patch->phase == patchApplying) {
+        PROFILE_STORAGE(store, patchApplyTicks, result = apply_slice(store, buffer, capacity));
+        return result;
+    }
+    if (patch->phase == patchVerifying) {
+        PROFILE_STORAGE(store, patchVerifyTicks, result = verify_patch_slice(store, buffer, capacity));
+        return result;
+    }
     if (patch->phase == patchPacking) {
         if (store->originalCheck != checkDone || store->written != store->size ||
             patch->remaining || patch->range != patch->plan.count) return storageIo;
-        sha256_final(&store->digest, patch->payloadDigest);
+        palm_sha256_final(&store->nativeHash, &store->digest, patch->payloadDigest);
         Err error = VFSFileClose(store->file);
         store->file = vfsInvalidFileRef;
         if (!error) error = patch_open_payload(store, false);
         if (error) return from_vfs(error);
     }
-    Err error = check_payload_slice(store, buffer, capacity);
+    Err error;
+    PROFILE_STORAGE(store, patchCheckTicks, error = check_payload_slice(store, buffer, capacity));
     if (error) return from_vfs(error);
     if (patch->remaining) return storageChecking;
 
@@ -339,7 +353,7 @@ static Boolean patch_matches_original(PalmStorage *store, Boolean *complete)
         palm_sha256_update(&store->nativeHash, &store->digest, changed ? old : actual, count);
         at += count;
     }
-    sha256_final(&store->digest, digest);
+    palm_sha256_final(&store->nativeHash, &store->digest, digest);
     return digest_equal(digest, store->previousDigest);
 }
 
@@ -356,7 +370,7 @@ static StorageResult recover_patch(PalmStorage *store, const JournalRecord *reco
         !digest_equal(start.previousDigest, record->previousDigest)) return storageRecoveryNeeded;
     full_path(store, final, record->installed.path);
     if (check_directories(store, final, false, false) != storageOk ||
-        exact_existing(store->volume, final, &attributes, &exists) != storageOk ||
+        exact_existing(store, store->volume, final, &attributes, &exists) != storageOk ||
         !exists || (attributes & vfsFileAttrDirectory)) return storageRecoveryNeeded;
 
     /* storage_open closes all handles and frees scratch on every failure.

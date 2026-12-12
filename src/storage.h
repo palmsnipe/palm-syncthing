@@ -78,6 +78,10 @@ typedef struct {
     UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
     UInt32 writeTicks, writeHashTicks, stagedBytes;
     UInt32 undoBytes, inplaceBytes, patchReadBytes;
+    UInt32 journalWriteTicks, journalCheckTicks, journalRenameTicks, journalCleanupTicks;
+    UInt32 catalogLookupTicks, catalogAppendTicks;
+    UInt32 patchCheckTicks, patchApplyTicks, patchVerifyTicks;
+    UInt32 catalogHits, catalogOpens, catalogReads, verifiedRenames, directoryProbes;
 #endif
 } PalmStorage;
 
@@ -108,6 +112,12 @@ void storage_spool_close(PalmStorage *store);
 StorageResult storage_local_index(PalmStorage *store, FileRef *file);
 StorageResult storage_open_directory(PalmStorage *store, const Char *relative, FileRef *file);
 StorageResult storage_open_local(PalmStorage *store, const Char *relative, FileRef *file);
+/* Use only at a quiescent folder boundary. Pass NULL as the digest to
+ * discard incomplete output. Both finish paths close the temporary file. */
+FileRef storage_compact_begin(PalmStorage *store);
+StorageResult storage_compact_index(PalmStorage *store, FileRef file, Boolean local,
+                                    const UInt8 *expected);
+StorageResult storage_compact_catalog(PalmStorage *store);
 /* Optional cache for the local scan. A miss or allocation failure reads the card. */
 void storage_cache_catalog(PalmStorage *store, Boolean enable);
 StorageResult storage_local_baseline(PalmStorage *store, const Char *path, UInt8 version[32],

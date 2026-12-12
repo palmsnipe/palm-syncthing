@@ -1,5 +1,17 @@
 #include "storage.h"
 
+#ifdef PALMSYNCTHING_BENCHMARK
+#define COUNT_STORAGE(store, field) (++(store)->field)
+#define PROFILE_STORAGE(store, field, operation) do { \
+    UInt32 startTicks = TimGetTicks(); \
+    operation; \
+    (store)->field += TimGetTicks() - startTicks; \
+} while (0)
+#else
+#define COUNT_STORAGE(store, field) ((void)0)
+#define PROFILE_STORAGE(store, field, operation) do { operation; } while (0)
+#endif
+
 #define INTERNAL_PREFIX "PSYNC."
 #define MARKER "PSYNC.ID"
 #define SPOOL "PSYNC.IDX"
@@ -19,6 +31,7 @@
 #define JOURNAL_READY 2
 #define JOURNAL_DELETE 3
 #define JOURNAL_PATCH 4
+#define JOURNAL_COMPACT 5
 #define VERSIONS ".stversions"
 #define ARCHIVE_DIR_SIZE (STORAGE_ROOT_MAX + sizeof("/" VERSIONS "/") + 64)
 #define ARCHIVE_FILE_SIZE (ARCHIVE_DIR_SIZE + sizeof("/4294967295"))
@@ -56,7 +69,8 @@ typedef struct {
 } CachedCatalogRecord;
 
 typedef struct StorageScanCache {
-    UInt16 used, heads[256];
+    UInt16 used, heads[256], next;
+    UInt8 compact[32];
     CatalogRow batch[8];
     UInt8 records[];
 } StorageScanCache;
@@ -288,7 +302,7 @@ static Err write_new(UInt16 volume, const Char *path, const void *data, UInt32 l
     return error;
 }
 
-static StorageResult exact_existing(UInt16 volume, Char *path, UInt32 *attributes,
+static StorageResult exact_existing(PalmStorage *store, UInt16 volume, Char *path, UInt32 *attributes,
                                     Boolean *exists);
 
 static Err read_marker(UInt16 volume, const Char *root, CardMarker *marker)
@@ -323,7 +337,7 @@ static StorageResult check_destination(UInt16 volume, Char *root, Boolean protec
         *end = 0;
         UInt32 attributes;
         Boolean exists;
-        StorageResult status = exact_existing(volume, root, &attributes, &exists);
+        StorageResult status = exact_existing(NULL, volume, root, &attributes, &exists);
         if (status == storageOk) {
             if (!exists) status = last ? storageMissing : storageParentMissing;
             else if (!(attributes & vfsFileAttrDirectory)) status = storageConflict;
@@ -492,7 +506,7 @@ StorageResult storage_list_folders(UInt16 volume, const Char *parent, UInt32 fir
 
 /* On FAT an open can resolve case aliases and generated short names. Require
  * the exact long name in the parent if that lookup finds an existing path. */
-static StorageResult exact_existing(UInt16 volume, Char *path, UInt32 *attributes, Boolean *exists)
+static StorageResult exact_existing(PalmStorage *store, UInt16 volume, Char *path, UInt32 *attributes, Boolean *exists)
 {
     FileRef file = vfsInvalidFileRef, directory = vfsInvalidFileRef;
     UInt32 iterator = vfsIteratorStart;
@@ -524,6 +538,7 @@ static StorageResult exact_existing(UInt16 volume, Char *path, UInt32 *attribute
     while (iterator != vfsIteratorStop) {
         error = VFSDirEntryEnumerate(directory, &iterator, &info);
         if (error != errNone) break;
+        if (store) COUNT_STORAGE(store, directoryProbes);
         if (StrCompare(name, basename) == 0) return from_vfs(VFSFileClose(directory));
     }
     (void)VFSFileClose(directory);
@@ -543,7 +558,7 @@ static StorageResult check_directories(PalmStorage *store, Char *path, Boolean i
 
         if (*part != '/' && !(last && includeLast)) continue;
         if (!last) *part = 0;
-        status = exact_existing(store->volume, path, &attributes, &exists);
+        status = exact_existing(store, store->volume, path, &attributes, &exists);
         if (status == storageOk) {
             if (exists && !(attributes & vfsFileAttrDirectory)) status = storageConflict;
             if (!exists) {
@@ -578,16 +593,16 @@ static StorageResult hash_handle(const PalmStorage *store, FileRef file,
         palm_sha256_update(&store->nativeHash, &hash, buffer, count);
         remaining -= count;
     }
-    sha256_final(&hash, digest);
+    palm_sha256_final(&store->nativeHash, &hash, digest);
     return storageOk;
 }
 
-static StorageResult read_path_digest(const PalmStorage *store, Char *path, PathDigest *result)
+static StorageResult read_path_digest(PalmStorage *store, Char *path, PathDigest *result)
 {
     FileRef file = vfsInvalidFileRef;
     UInt32 attributes;
     Err error;
-    StorageResult status = exact_existing(store->volume, path, &attributes, &result->exists);
+    StorageResult status = exact_existing(store, store->volume, path, &attributes, &result->exists);
     if (status != storageOk || !result->exists) return status;
     if (attributes & vfsFileAttrDirectory) return storageConflict;
     error = VFSFileOpen(store->volume, path, vfsModeRead | vfsModeExclusive, &file);
@@ -650,7 +665,8 @@ static UInt16 catalog_cache_record(StorageScanCache *cache, UInt16 head, const C
 
 /* Bucketed append logs keep per-file lookups short with bounded memory. Each
  * record has a checksum. Readers ignore an incomplete append at the tail. */
-static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBaseline *baseline, Boolean *found)
+static Err lookup_bucket(PalmStorage *store, StorageScanCache *cache, const Char *path,
+                         CatalogBaseline *baseline, Boolean *found)
 {
     Char bucket[INTERNAL_PATH_SIZE];
     UInt8 computedHash[STORAGE_DIGEST_SIZE];
@@ -658,10 +674,10 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     CatalogRow single;
     Err error;
     const UInt8 number = catalog_bucket(store, path);
-    StorageScanCache *cache = store->scanCache;
     UInt16 head = cache ? cache->heads[number] : 0;
     *found = false;
     if (head) {
+        COUNT_STORAGE(store, catalogHits);
         const CachedCatalogRecord *item = catalog_cached(cache, head, path);
         if (item) {
             MemMove(baseline, &item->baseline, sizeof(*baseline));
@@ -674,6 +690,7 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     UInt16 start = cache ? cache->used : 0;
     head = cache ? 1 : 0;
     catalog_path(store, bucket, number);
+    COUNT_STORAGE(store, catalogOpens);
     error = VFSFileOpen(store->volume, bucket, vfsModeRead, &file);
     if (missing(error)) {
         if (cache) cache->heads[number] = 1;
@@ -681,7 +698,8 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
     }
     if (error != errNone) return error;
     CatalogRow *row = NULL;
-    UInt16 pending = 0;
+    UInt16 pending = 0, unique = 0;
+    UInt32 rows = 0;
     Boolean eof = false;
     const UInt16 capacity = cache ? sizeof(cache->batch) : sizeof(single);
     while (error == errNone) {
@@ -691,6 +709,7 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
             UInt32 received = 0;
             do {
                 UInt32 count = 0;
+                COUNT_STORAGE(store, catalogReads);
                 error = VFSFileRead(file, capacity - received, (UInt8 *)row + received, &count);
                 if (error == errNone && !count) {
                     error = VFSFileEOF(file);
@@ -714,19 +733,36 @@ static Err catalog_read(const PalmStorage *store, const Char *path, CatalogBasel
             MemMove(baseline, &row->item.baseline, sizeof(*baseline));
             *found = true;
         }
-        if (head) head = catalog_cache_record(cache, head, &row->item);
+        if (head) {
+            UInt16 before = cache->used;
+            head = catalog_cache_record(cache, head, &row->item);
+            if (cache->used != before) ++unique;
+            ++rows;
+        }
         ++row;
         --pending;
     }
     error = finish_handle(file, error);
     if (cache) {
         if (!head || error != errNone) cache->used = start;
-        else cache->heads[number] = head;
+        else {
+            cache->heads[number] = head;
+            if (rows >= 12 && unique <= 64 && rows >= 3UL * unique)
+                cache->compact[number / 8] |= 1U << (number % 8);
+        }
     }
     return error;
 }
 
-static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
+static Err catalog_read(PalmStorage *store, const Char *path, CatalogBaseline *baseline, Boolean *found)
+{
+    Err error;
+    PROFILE_STORAGE(store, catalogLookupTicks,
+        error = lookup_bucket(store, store->scanCache, path, baseline, found));
+    return error;
+}
+
+static Err append_row(const PalmStorage *store, const CatalogRecord *record)
 {
     Char bucket[INTERNAL_PATH_SIZE];
     CatalogRow row;
@@ -761,6 +797,13 @@ static Err catalog_append(const PalmStorage *store, const CatalogRecord *record)
     return error;
 }
 
+static Err catalog_append(PalmStorage *store, const CatalogRecord *record)
+{
+    Err error;
+    PROFILE_STORAGE(store, catalogAppendTicks, error = append_row(store, record));
+    return error;
+}
+
 /* Checksum the journal independently of the FAT directory entry so recovery
  * cannot interpret short/corrupt data as a path to delete. */
 static Err read_journal(const PalmStorage *store, const Char *name, JournalRecord *record)
@@ -779,38 +822,68 @@ static Err read_journal(const PalmStorage *store, const Char *name, JournalRecor
     return errNone;
 }
 
-static Err write_journal(const PalmStorage *store, const Char *name, const JournalRecord *record)
+static Err ensure_absent(UInt16 volume, const Char *path)
+{
+    FileRef file = vfsInvalidFileRef;
+    Err error = VFSFileOpen(volume, path, vfsModeRead, &file);
+    if (missing(error)) return errNone;
+    return error == errNone ? finish_handle(file, vfsErrFileAlreadyExists) : error;
+}
+
+static Err write_journal(PalmStorage *store, const Char *name, const JournalRecord *record)
 {
     UInt8 buffer[sizeof(*record) + STORAGE_DIGEST_SIZE];
+    UInt8 checked[sizeof(buffer)];
+    Char path[INTERNAL_PATH_SIZE];
     MemMove(buffer, record, sizeof(*record));
     palm_sha256_digest(&store->nativeHash, buffer, sizeof(*record), buffer + sizeof(*record));
-    Char path[INTERNAL_PATH_SIZE];
-    /* A reset during a marker write must never publish a partial record.
-     * Only the closed, checked marker authorizes the next operation. */
     full_path(store, path, JOURNAL_TEMP);
-    Err error = write_new(store->volume, path, buffer, sizeof(buffer));
-    if (error != errNone) return error;
-    JournalRecord checked;
-    error = read_journal(store, JOURNAL_TEMP, &checked);
-    if (!error && !bytes_equal(&checked, record, sizeof(checked))) error = vfsErrBadData;
-    if (!error) error = VFSFileRename(store->volume, path, name);
-    if (error) (void)remove_owned(store->volume, path);
+    Err error;
+    PROFILE_STORAGE(store, journalWriteTicks,
+        error = write_new(store->volume, path, buffer, sizeof(buffer)));
+    if (error) return error;
+    /* Compare the entire closed file, including the checksum, with the
+     * original serialized bytes before publishing the marker. */
+    PROFILE_STORAGE(store, journalCheckTicks,
+        error = read_fixed(store->volume, path, checked, sizeof(checked)));
+    if (!error && !bytes_equal(checked, buffer, sizeof(buffer))) error = vfsErrBadData;
+    if (!error) {
+        PROFILE_STORAGE(store, journalRenameTicks,
+            error = VFSFileRename(store->volume, path, name));
+        /* On Garnet the last slot of a FAT directory can be renamed even
+         * when VFS reports a generic error. Require both postconditions.
+         * Leave other errors (including removal) for offline recovery. */
+        if (error == vfsErrFileGeneric && !ensure_absent(store->volume, path)) {
+            full_path(store, path, name);
+            if (!read_fixed(store->volume, path, checked, sizeof(checked)) &&
+                bytes_equal(checked, buffer, sizeof(buffer))) {
+                COUNT_STORAGE(store, verifiedRenames);
+                return errNone;
+            }
+        }
+        return error;
+    }
+    (void)remove_owned(store->volume, path);
     return error;
 }
 
-static Err clear_journal(const PalmStorage *store)
+static Err clear_journal(PalmStorage *store)
 {
     Char path[INTERNAL_PATH_SIZE];
-    full_path(store, path, JOURNAL_A);
-    Err error = remove_owned(store->volume, path);
-    if (error == errNone) {
-        full_path(store, path, JOURNAL_B);
+    Err error;
+    PROFILE_STORAGE(store, journalCleanupTicks, {
+        full_path(store, path, JOURNAL_A);
         error = remove_owned(store->volume, path);
-    }
+        if (error == errNone) {
+            full_path(store, path, JOURNAL_B);
+            error = remove_owned(store->volume, path);
+        }
+    });
     return error;
 }
 
 #include "storage_patch.inc"
+#include "storage_compact.inc"
 
 static StorageResult recover(PalmStorage *store)
 {
@@ -823,6 +896,13 @@ static StorageResult recover(PalmStorage *store)
     Err error = read_journal(store, JOURNAL_B, &record);
 
     if (!missing(error) && error != errNone) return storageRecoveryNeeded;
+    if (!error && record.stage == JOURNAL_COMPACT) return recover_compaction(store, &record);
+    /* An orphan backup might be the only copy of a local index. Never
+     * recreate that index without a marker identifying the destination. */
+    full_path(store, backup, META_OLD);
+    if (ensure_absent(store->volume, backup)) return storageRecoveryNeeded;
+    full_path(store, temporary, META_NEW);
+    if (remove_owned(store->volume, temporary)) return storageRecoveryNeeded;
     if (missing(error)) {
         error = read_journal(store, JOURNAL_A, &record);
         if (missing(error)) return storageOk;
@@ -1025,7 +1105,7 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
     UInt32 attributes;
     Boolean exists;
     if (check_directories(store, full, false, false) != storageOk ||
-        exact_existing(store->volume, full, &attributes, &exists) != storageOk ||
+        exact_existing(store, store->volume, full, &attributes, &exists) != storageOk ||
         !exists || (attributes & vfsFileAttrDirectory)) return vfsInvalidFileRef;
     FileRef file;
     if (VFSFileOpen(store->volume, full, vfsModeRead | vfsModeExclusive, &file) != errNone)
@@ -1041,7 +1121,7 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
             palm_sha256_update(&store->nativeHash, &state, buffer, length);
             left -= length;
         }
-        sha256_final(&state, actual);
+        palm_sha256_final(&store->nativeHash, &state, actual);
         /* Keep the same exclusive read handle between verification and sending. */
         if (!left && digest_equal(actual, hash) &&
             VFSFileSeek(file, vfsOriginBeginning, (Int32)offset) == errNone)
@@ -1049,14 +1129,6 @@ FileRef storage_open_verified_block(PalmStorage *store, const Char *path, UInt32
     }
     VFSFileClose(file);
     return vfsInvalidFileRef;
-}
-
-static Err ensure_absent(UInt16 volume, const Char *path)
-{
-    FileRef file = vfsInvalidFileRef;
-    Err error = VFSFileOpen(volume, path, vfsModeRead, &file);
-    if (missing(error)) return errNone;
-    return error == errNone ? finish_handle(file, vfsErrFileAlreadyExists) : error;
 }
 
 static void archive_directory(const PalmStorage *store, const Char *relative, Char *path)
@@ -1069,7 +1141,7 @@ static void archive_directory(const PalmStorage *store, const Char *relative, Ch
         UInt8 folded = upper_ascii((UInt8)*relative);
         sha256_update(&hash, &folded, 1);
     }
-    sha256_final(&hash, digest);
+    palm_sha256_final(&store->nativeHash, &hash, digest);
     full_path(store, path, VERSIONS "/");
     Char *name = path + StrLen(path);
     for (UInt16 i = 0; i < sizeof(digest); ++i) {
@@ -1154,7 +1226,7 @@ static Err copy_verified(PalmStorage *store, FileRef source, const Char *tempora
             remaining -= count;
         }
         if (error == errNone && expected) {
-            sha256_final(&hash, digest);
+            palm_sha256_final(&store->nativeHash, &hash, digest);
             if (!digest_equal(expected, digest)) error = vfsErrBadData;
         }
         error = finish_handle(output, error);
@@ -1208,7 +1280,7 @@ static Err archive_previous(PalmStorage *store)
     rooted_path(dest, directory, final);
     Boolean exists;
     UInt32 attributes;
-    if (exact_existing(store->volume, dest, &attributes, &exists) != storageOk || exists)
+    if (exact_existing(store, store->volume, dest, &attributes, &exists) != storageOk || exists)
         error = vfsErrFileAlreadyExists;
     else error = VFSFileRename(store->volume, temporary, final);
     if (error != errNone) (void)remove_owned(store->volume, temporary);
@@ -1256,7 +1328,7 @@ StorageResult storage_version_restore(PalmStorage *store, const Char *relative,
 
 StorageResult storage_delete_received(PalmStorage *store, const Char *path)
 {
-    UInt8 version[32], digest[32];
+    CatalogBaseline record;
     Boolean tracked;
     if (!store->volume) return storageNoCard;
     if (!storage_path_valid(path)) return storageUnsafePath;
@@ -1266,15 +1338,19 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
     StorageResult status = check_directories(store, final, false, false);
     if (status == storageMissing) return storageOk;
     if (status != storageOk) return status;
-    status = storage_local_baseline(store, path, version, digest, &tracked);
-    if (status != storageOk) return status;
+    /* Re-read the baseline before a destructive operation, even if the
+     * preceding scan has already validated and cached this bucket. */
+    Err error;
+    PROFILE_STORAGE(store, catalogLookupTicks,
+        error = lookup_bucket(store, NULL, path, &record, &tracked));
+    if (error) return from_vfs(error);
     PathDigest current;
     status = read_path_digest(store, final, &current);
     if (status != storageOk || !current.exists) return status;
-    if (!tracked || !digest_equal(digest, current.digest)) return storageConflict;
+    if (!tracked || !digest_equal(record.digest, current.digest)) return storageConflict;
     StrCopy(store->path, path);
-    MemMove(store->previousDigest, digest, sizeof(digest));
-    Err error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
+    MemMove(store->previousDigest, record.digest, sizeof(record.digest));
+    error = VFSFileOpen(store->volume, final, vfsModeRead | vfsModeExclusive, &store->previous);
     if (error == errNone)
         error = finish_handle(store->previous, archive_previous(store));
     store->previous = vfsInvalidFileRef;
@@ -1283,7 +1359,7 @@ StorageResult storage_delete_received(PalmStorage *store, const Char *path)
     JournalRecord journal;
     MemSet(&journal, sizeof(journal), 0);
     StrCopy(journal.installed.path, path);
-    MemMove(journal.previousDigest, digest, sizeof(digest));
+    MemMove(journal.previousDigest, record.digest, sizeof(record.digest));
     journal.stage = JOURNAL_DELETE;
     error = write_journal(store, JOURNAL_B, &journal);
     if (error != errNone) return from_vfs(error);
@@ -1348,10 +1424,13 @@ StorageResult storage_file_begin(PalmStorage *store, const Char *path, UInt32 si
     full_path(store, final, path);
     status = check_directories(store, final, false, true);
     if (status != storageOk) return status;
-    status = exact_existing(store->volume, final, &attributes, &exists);
+    status = exact_existing(store, store->volume, final, &attributes, &exists);
     if (status != storageOk) return status;
     if (exists && expectAbsent) return storageConflict;
-    error = catalog_read(store, path, &record, &found);
+    /* Reuse validated buckets for new paths. A replacement must still
+     * load its current baseline from the card under the normal checks. */
+    PROFILE_STORAGE(store, catalogLookupTicks,
+        error = lookup_bucket(store, exists ? NULL : store->scanCache, path, &record, &found));
     if (error != errNone) return error == vfsErrBadData ? storageRecoveryNeeded : from_vfs(error);
     if ((exists && !found) || (exists && (attributes & vfsFileAttrDirectory))) return storageConflict;
     if (!exists && found && !store->allowMissing) return storageConflict;
@@ -1447,7 +1526,7 @@ static StorageResult verify_original_step(PalmStorage *store, Sha256 *original,
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 finalStarted = TimGetTicks();
 #endif
-    sha256_final(original, current);
+    palm_sha256_final(&store->nativeHash, original, current);
 #ifdef PALMSYNCTHING_BENCHMARK
     store->hashTicks += TimGetTicks() - finalStarted;
 #endif
@@ -1518,7 +1597,7 @@ StorageResult storage_file_write(PalmStorage *store, const void *data, UInt32 le
 void storage_file_prefix_digest(const PalmStorage *store, UInt8 digest[STORAGE_DIGEST_SIZE])
 {
     Sha256 snapshot = store->digest;
-    sha256_final(&snapshot, digest);
+    palm_sha256_final(&store->nativeHash, &snapshot, digest);
 }
 
 /* Through the first miss, every staged byte came from the original. Save
@@ -1592,7 +1671,7 @@ StorageResult storage_file_reuse_step(PalmStorage *store, StorageBlockCopy *copy
     if (count < remaining) return storageChecking;
 
     UInt8 digest[STORAGE_DIGEST_SIZE];
-    if (offset) sha256_final(&copy->hash, digest);
+    if (offset) palm_sha256_final(&store->nativeHash, &copy->hash, digest);
     else storage_file_prefix_digest(store, digest);
     if (digest_equal(digest, expected)) {
         if (prefix && (store->written == store->size || store->written == store->previousSize)) {
@@ -1632,20 +1711,20 @@ StorageResult storage_file_finish(PalmStorage *store)
     MemSet(&journal, sizeof(journal), 0);
     StrCopy(journal.installed.path, store->path);
     MemMove(journal.installed.baseline.version, store->version, sizeof(store->version));
-    sha256_final(&store->digest, journal.installed.baseline.digest);
+    palm_sha256_final(&store->nativeHash, &store->digest, journal.installed.baseline.digest);
     MemMove(journal.previousDigest, store->previousDigest, sizeof(store->previousDigest));
     journal.replacing = store->replacing;
     journal.stage = JOURNAL_READY;
+    /* After an uncertain marker rename, only recovery may decide whether
+     * the temporary file or a ready record can be discarded. */
+    store->stageStarted = store->ownsTemporary = false;
     error = write_journal(store, JOURNAL_B, &journal);
-    if (error != errNone) return from_vfs(error);
+    if (error != errNone) return storageRecoveryNeeded;
 
     full_path(store, final, store->path);
     sibling_path(backup, final, BACKUP_NAME);
     sibling_path(temporary, final, TEMP_NAME);
-    /* After committing the ready journal only recovery may remove the temp. */
     store->path[0] = 0;
-    store->stageStarted = false;
-    store->ownsTemporary = false;
     if (store->previous) {
         error = VFSFileClose(store->previous);
         store->previous = vfsInvalidFileRef;

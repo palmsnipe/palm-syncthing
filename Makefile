@@ -33,9 +33,9 @@ PRC := $(BUILD_DIR)/$(APP_ID).prc
 APP_RESOURCE := resources/app.rcp
 ICON_DIR := $(BUILD_DIR)/icons
 ICON_STAMP := $(ICON_DIR)/stamp
-OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o)
-BEP_OBJECTS := $(addprefix $(BUILD_DIR)/,bep.o discovery.o peer_address.o device_id.o dashboard.o sync_activity.o)
-STORAGE_OBJECTS := $(addprefix $(BUILD_DIR)/,storage.o retention.o sha256.o sha256_palm.o manifest.o sd_picker.o)
+OBJECTS := $(addprefix $(BUILD_DIR)/,main.o startup.o job.o manifest_compact.o)
+BEP_OBJECTS := $(addprefix $(BUILD_DIR)/,bep.o discovery.o peer_address.o device_id.o dashboard.o sync_activity.o sd_picker.o)
+STORAGE_OBJECTS := $(addprefix $(BUILD_DIR)/,storage.o retention.o sha256.o sha256_palm.o manifest.o)
 SEGMENTS := $(addprefix $(BUILD_DIR)/,bep-segment.bin storage-segment.bin)
 DEPS := $(OBJECTS:.o=.d) $(BEP_OBJECTS:.o=.d) $(STORAGE_OBJECTS:.o=.d)
 
@@ -228,7 +228,10 @@ storage-probe:
 		APP_ID=StorageProbe APP_CREATOR=PsPb APP_RESOURCE=tests/storage_probe.rcp SEGMENTS= \
 		OBJECTS="$(addprefix $(ROOT)/build/storage-probe/,storage_probe.o startup.o retention.o sha256.o sha256_palm.o)"
 
-$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c tests/patch_probe.inc src/storage.c src/storage_patch.inc src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)
+$(BUILD_DIR)/storage_probe.o: tests/storage_probe.c tests/patch_probe.inc tests/sha256_probe.inc \
+		tests/manifest_probe.inc tests/metadata_probe.inc src/manifest_compact.c src/manifest_compact.h \
+		src/manifest_format.h src/storage.c src/storage_compact.inc src/storage_patch.inc \
+		src/storage.h src/manifest.c src/manifest.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

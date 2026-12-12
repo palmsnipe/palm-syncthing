@@ -14,11 +14,11 @@ static void picker_notice(const Char *text)
 
 void sd_picker_cards(App *app)
 {
-    app->cardCount = storage_list_cards(app->cardRefs, MAX_CARDS);
+    app->cardCount = SD_CALL(app, storage_list_cards)(app->cardRefs, MAX_CARDS);
     Int16 selected = noListSelection;
     for (UInt16 i = 0; i < app->cardCount; ++i) {
         app->cardChoices[i] = app->cardLabels[i];
-        if (storage_card_label(app->cardRefs[i], app->cardLabels[i], sizeof(app->cardLabels[i])) != storageOk)
+        if (SD_CALL(app, storage_card_label)(app->cardRefs[i], app->cardLabels[i], sizeof(app->cardLabels[i])) != storageOk)
             StrCopy(app->cardLabels[i], "SD card");
         if (app->cardRefs[i] == app->chosenCard) selected = i;
     }
@@ -43,7 +43,7 @@ static void parent_path(Char *path)
     *parent = 0;
 }
 
-static Boolean child_path(const Char *parent, const Char *name, Char *path)
+static Boolean child_path(const App *app, const Char *parent, const Char *name, Char *path)
 {
     if (!name || StrChr(name, '/')) return false;
     UInt16 length = StrLen(parent);
@@ -51,7 +51,7 @@ static Boolean child_path(const Char *parent, const Char *name, Char *path)
     StrCopy(path, parent);
     if (length) path[length++] = '/';
     StrCopy(path + length, name);
-    return storage_destination_valid(path);
+    return SD_CALL(app, storage_destination_valid)(path);
 }
 
 void sd_picker_open(App *app, const Char *destination)
@@ -63,7 +63,7 @@ void sd_picker_open(App *app, const Char *destination)
             &app->prefs.folders[app->editingFolder].saved : NULL;
         if (saved && saved->bound) {
             for (UInt16 i = 0; i < app->cardCount; ++i) {
-                if (!storage_binding_matches(app->cardRefs[i], saved->destination, &saved->binding)) continue;
+                if (!SD_CALL(app, storage_binding_matches)(app->cardRefs[i], saved->destination, &saved->binding)) continue;
                 if (picker->volume != vfsInvalidVolRef) { picker->volume = vfsInvalidVolRef; break; }
                 picker->volume = app->cardRefs[i];
             }
@@ -75,7 +75,7 @@ void sd_picker_open(App *app, const Char *destination)
     }
     if (destination && *destination == '/') ++destination;
     picker->path[0] = 0;
-    if (storage_destination_valid(destination)) StrCopy(picker->path, destination);
+    if (SD_CALL(app, storage_destination_valid)(destination)) StrCopy(picker->path, destination);
     picker->first = 0;
     FrmPopupForm(SdPickerForm);
 }
@@ -95,11 +95,12 @@ static void draw_path(const Char *path)
     FntSetFont(previous);
 }
 
-static void show_picker(SdFolderPicker *picker, Boolean opening)
+static void show_picker(App *app, Boolean opening)
 {
+    SdFolderPicker *picker = &app->sdPicker;
     StorageResult result;
     do {
-        result = storage_list_folders(picker->volume, picker->path, picker->first,
+        result = SD_CALL(app, storage_list_folders)(picker->volume, picker->path, picker->first,
                                      picker->names, &picker->count, &picker->more);
         if (!opening || result == storageOk || result == storageNoCard || !picker->path[0]) break;
         parent_path(picker->path);
@@ -126,34 +127,34 @@ static void show_picker(SdFolderPicker *picker, Boolean opening)
     FrmDrawForm(form);
     draw_path(picker->path);
     if (!picker->count) {
-        const Char *text = ready ? "No subfolders" : storage_error_text(result);
+        const Char *text = ready ? "No subfolders" : SD_CALL(app, storage_error_text)(result);
         FontID previous = FntSetFont(stdFont);
         WinDrawTruncChars(text, StrLen(text), 5, 43, 150);
         FntSetFont(previous);
     }
 }
 
-static void change_path(SdFolderPicker *picker)
+static void change_path(App *app)
 {
-    picker->first = 0;
+    app->sdPicker.first = 0;
     FieldType *name = picker_object(SdPickerNameField);
     FldDelete(name, 0, FldGetTextLength(name));
-    show_picker(picker, false);
+    show_picker(app, false);
 }
 
 Boolean sd_picker_event(App *app, EventPtr event, void (*apply)(App *, const Char *))
 {
     SdFolderPicker *picker = &app->sdPicker;
     if (event->eType == frmOpenEvent || event->eType == frmUpdateEvent) {
-        show_picker(picker, event->eType == frmOpenEvent);
+        show_picker(app, event->eType == frmOpenEvent);
         return true;
     }
     Char next[STORAGE_DEST_MAX + 1];
     if (event->eType == lstSelectEvent && event->data.lstSelect.listID == SdPickerList) {
         Int16 row = event->data.lstSelect.selection;
-        if (row >= 0 && row < (Int16)picker->count && child_path(picker->path, picker->names[row], next)) {
+        if (row >= 0 && row < (Int16)picker->count && child_path(app, picker->path, picker->names[row], next)) {
             StrCopy(picker->path, next);
-            change_path(picker);
+            change_path(app);
         }
         return true;
     }
@@ -161,27 +162,27 @@ Boolean sd_picker_event(App *app, EventPtr event, void (*apply)(App *, const Cha
     switch (event->data.ctlSelect.controlID) {
     case SdPickerUpButton:
         parent_path(picker->path);
-        change_path(picker);
+        change_path(app);
         return true;
     case SdPickerPrevButton:
         if (picker->first) picker->first -= STORAGE_FOLDER_PAGE;
-        show_picker(picker, false);
+        show_picker(app, false);
         return true;
     case SdPickerNextButton:
         if (picker->more) picker->first += STORAGE_FOLDER_PAGE;
-        show_picker(picker, false);
+        show_picker(app, false);
         return true;
     case SdPickerCreateButton: {
         const Char *name = FldGetTextPtr(picker_object(SdPickerNameField));
-        if (!child_path(picker->path, name, next)) {
+        if (!child_path(app, picker->path, name, next)) {
             picker_notice("Enter one folder name. The destination can be up to 63 characters.");
             return true;
         }
-        StorageResult result = storage_create_destination(picker->volume, next);
-        if (result != storageOk) picker_notice(storage_error_text(result));
+        StorageResult result = SD_CALL(app, storage_create_destination)(picker->volume, next);
+        if (result != storageOk) picker_notice(SD_CALL(app, storage_error_text)(result));
         else {
             StrCopy(picker->path, next);
-            change_path(picker);
+            change_path(app);
         }
         return true;
     }

@@ -31,6 +31,17 @@ int main(void)
     sha256_update(&hash, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56);
     check_digest(&hash, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 
+    /* The extra byte forces a second padding block after one full block. */
+    uint8_t pattern[120];
+    for (size_t i = 0; i < sizeof(pattern); ++i) pattern[i] = (uint8_t)(17 * i + 5);
+    sha256_init(&hash);
+    sha256_update(&hash, pattern, 13);
+    sha256_update(&hash, pattern + 13, 106);
+    Sha256 longer = hash;
+    check_digest(&hash, "8a44517acea82bad7e3a9ea18662cdadc70be06baae5cbeab0ecdf006c745e8d");
+    sha256_update(&longer, pattern + 119, 1);
+    check_digest(&longer, "84f8fc7c98037227c4d546459092764aa08c6fcc5e3282d2762809ae1fe01861");
+
     memset(input, 'a', sizeof(input));
     sha256_init(&hash);
     for (int i = 0; i < 10000; ++i) sha256_update(&hash, input, sizeof(input));

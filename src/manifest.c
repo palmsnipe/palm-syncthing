@@ -1,37 +1,4 @@
-#include "manifest.h"
-#include <stdint.h>
-#include <stddef.h>
-
-/* Offsets stay within the signed VFS seek range. A checkpoint excludes
- * bytes appended by an interrupted run. */
-#define START_OFFSET ((UInt32)(2 * sizeof(ManifestCheckpoint)))
-#define MAX_OFFSET 0x7fffffffUL
-
-typedef struct {
-    UInt32 format, end;
-    uint64_t indexId, sequence;
-    UInt32 checksum;
-} ManifestCheckpoint;
-
-_Static_assert((sizeof(ManifestCheckpoint) | sizeof(ManifestEntry) | sizeof(BepBlock)) % 2 == 0,
-               "Manifest offsets must be word-aligned");
-
-static Boolean SeekAt(FileRef file, UInt32 offset)
-{
-    if (offset > MAX_OFFSET) return false;
-    Err result = VFSFileSeek(file, vfsOriginBeginning, (Int32)offset);
-    if (result == errNone) return true;
-    UInt32 actual;
-    return result == vfsErrFileEOF && VFSFileTell(file, &actual) == errNone && actual == offset;
-}
-
-static Boolean ReadAt(FileRef file, UInt32 offset, void *data, UInt32 length)
-{
-    UInt32 actual = 0;
-    if (!SeekAt(file, offset)) return false;
-    Err error = VFSFileRead(file, length, data, &actual);
-    return (error == errNone || error == vfsErrFileEOF) && actual == length;
-}
+#include "manifest_format.h"
 
 static Boolean WriteAt(Manifest *manifest, UInt32 offset, const void *data, UInt32 length)
 {
@@ -47,21 +14,6 @@ static Boolean WriteAt(Manifest *manifest, UInt32 offset, const void *data, UInt
     return manifest->error == errNone;
 }
 
-static UInt8 Fold(UInt8 value)
-{
-    return value >= 'A' && value <= 'Z' ? value + 'a' - 'A' : value;
-}
-
-static UInt32 PathHash(const Char *name)
-{
-    UInt32 hash = 2166136261UL;
-    while (*name) {
-        hash ^= Fold((UInt8)*name++);
-        hash *= 16777619UL;
-    }
-    return hash;
-}
-
 static Boolean SamePath(const Char *a, const Char *b)
 {
     while (*a && Fold((UInt8)*a) == Fold((UInt8)*b)) {
@@ -71,37 +23,33 @@ static Boolean SamePath(const Char *a, const Char *b)
     return *a == *b;
 }
 
-static Boolean ValidEntry(const ManifestEntry *entry)
-{
-    return entry->checksum == Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0) &&
-        !entry->file.name[BEP_PATH_MAX];
-}
-
-static Boolean ReadEntry(FileRef file, UInt32 offset, ManifestEntry *entry)
-{
-    return ReadAt(file, offset, entry, sizeof(*entry)) && ValidEntry(entry);
-}
-
 static ManifestLink *LinkSlot(Manifest *manifest, UInt32 offset)
 {
     ManifestLink *links = manifest->links;
     if (!links) return NULL;
-    UInt16 slot = (offset * 2654435761UL) >> (32 - MANIFEST_CACHE_BITS);
+    /* Spread both the 422-byte local and 468-byte one-block strides. */
+    UInt16 slot = (offset * UINT32_C(0x7feb352d)) >> (32 - MANIFEST_CACHE_BITS);
     for (UInt16 i = 1; i < 4 && links[slot].offset && links[slot].offset != offset; ++i)
         slot = (slot + 1) & (MANIFEST_CACHE_SLOTS - 1);
     return &links[slot];
 }
 
+/* On-card offsets are even. Use the low bit only in the RAM cache for
+ * records proven to have a newer entry with the same exact spelling. */
+#define LINK_SUPERSEDED 1UL
+
 /* The append-only manifest keeps earlier links stable. Remember validated
  * links so unrelated names in the same bucket don't require a VFS read.
- * Matching hashes still require the complete entry and exact name checks. */
+ * Historical queries must also see superseded entries, since a peer can
+ * request an earlier advertised file or update an installed revision. */
 static Boolean ReadLink(Manifest *manifest, UInt32 offset, UInt32 pathHash,
-                        ManifestEntry *entry, UInt32 *older, Boolean *possible)
+                        ManifestEntry *entry, UInt32 *older, Boolean *possible, Boolean history)
 {
     if (offset >= manifest->end || manifest->end - offset < sizeof(*entry)) return false;
     ManifestLink *cached = LinkSlot(manifest, offset);
-    if (cached && cached->offset == offset && cached->pathHash != pathHash) {
-        *older = cached->older;
+    if (cached && cached->offset == offset &&
+        (cached->pathHash != pathHash || (!history && (cached->older & LINK_SUPERSEDED)))) {
+        *older = cached->older & ~LINK_SUPERSEDED;
         *possible = false;
         return true;
     }
@@ -111,13 +59,8 @@ static Boolean ReadLink(Manifest *manifest, UInt32 offset, UInt32 pathHash,
     *older = entry->older;
     UInt32 hash = PathHash(entry->file.name);
     *possible = hash == pathHash;
-    if (cached) *cached = (ManifestLink){offset, *older, hash};
+    if (cached && cached->offset != offset) *cached = (ManifestLink){offset, *older, hash};
     return true;
-}
-
-static UInt32 HeaderChecksum(const ManifestCheckpoint *checkpoint)
-{
-    return Crc16CalcBlock(checkpoint, sizeof(*checkpoint) - sizeof(checkpoint->checksum), 0);
 }
 
 static Boolean ValidCheckpoint(const ManifestCheckpoint *checkpoint, UInt32 size,
@@ -152,29 +95,63 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
             (first && checkpoint[0].sequence >= checkpoint[1].sequence) ? &checkpoint[0] : &checkpoint[1];
         manifest->checkpointSlot = saved == &checkpoint[0] ? 1 : 0;
         if (!first && !second) goto reset;
-        ManifestEntry entry;
+        /* Read adjacent headers together. Large block lists are skipped on
+         * refill. Allocation is temporary and optional, including on upload. */
+        enum { batchSize = 8192 };
+        ManifestEntry single;
+        UInt8 *batch = saved->end - START_OFFSET >= 4 * sizeof(single) ?
+            MemPtrNew(batchSize) : NULL;
+        /* Estimate third and later revisions across batches. Collisions
+         * can only request an unnecessary exact pass, never drop a record. */
+        UInt8 seen[1024];
+        MemSet(seen, sizeof(seen), 0);
+        UInt32 base = 0, limit = 0;
         UInt32 offset = START_OFFSET;
         uint64_t previous = 0;
         while (offset < saved->end) {
-            if (saved->end - offset < sizeof(entry)) break;
-            if (!ReadAt(file, offset, &entry, sizeof(entry))) return false;
-            if (!ValidEntry(&entry) || entry.file.sequence <= previous ||
-                entry.file.sequence > saved->sequence ||
-                entry.blocks > (saved->end - offset - sizeof(entry)) / sizeof(BepBlock))
+            if (saved->end - offset < sizeof(single)) break;
+            if (offset + sizeof(single) > limit) {
+                base = offset;
+                UInt32 length = batch ? batchSize : sizeof(single);
+                if (length > saved->end - base) length = saved->end - base;
+                if (!ReadAt(file, base, batch ? (void *)batch : (void *)&single, length)) {
+                    if (batch) MemPtrFree(batch);
+                    return false;
+                }
+                limit = base + length;
+            }
+            ManifestEntry *entry = batch ? (void *)(batch + (offset - base)) : &single;
+            if (!ValidEntry(entry) || entry->file.sequence <= previous ||
+                entry->file.sequence > saved->sequence ||
+                entry->blocks > (saved->end - offset - sizeof(*entry)) / sizeof(BepBlock))
                 break;
-            if (entry.file.name_valid) {
-                UInt32 hash = PathHash(entry.file.name);
+            if (entry->file.name_valid) {
+                UInt32 hash = PathHash(entry->file.name);
                 UInt16 bucket = hash & (MANIFEST_BUCKETS - 1);
-                if (entry.older != manifest->buckets[bucket]) break;
+                if (entry->older != manifest->buckets[bucket]) break;
+                UInt8 *cell = &seen[hash >> 22];
+                UInt8 bit = 1U << (((hash >> 20) & 3) * 2);
+                if (*cell & (bit << 1)) ++manifest->superseded;
+                else *cell += bit;
+                /* Within a batch, the bucket head has already passed its CRC,
+                 * name and link checks. Never hide a mere hash or case match. */
+                if (batch && manifest->links && entry->older >= base) {
+                    ManifestEntry *prior = (void *)(batch + (entry->older - base));
+                    if (!StrCompare(prior->file.name, entry->file.name)) {
+                        ManifestLink *link = LinkSlot(manifest, entry->older);
+                        if (link->offset == entry->older) link->older |= LINK_SUPERSEDED;
+                    }
+                }
                 manifest->buckets[bucket] = offset;
                 ManifestLink *cached = LinkSlot(manifest, offset);
-                if (cached) *cached = (ManifestLink){offset, entry.older, hash};
+                if (cached) *cached = (ManifestLink){offset, entry->older, hash};
             }
-            if (!entry.file.invalid) manifest->replayable = true;
-            previous = entry.file.sequence;
-            offset += sizeof(entry) + entry.blocks * sizeof(BepBlock);
+            if (!entry->file.invalid) manifest->replayable = true;
+            previous = entry->file.sequence;
+            offset += sizeof(*entry) + entry->blocks * sizeof(BepBlock);
             ++*entries;
         }
+        if (batch) MemPtrFree(batch);
         if (offset == saved->end && previous == saved->sequence) {
             manifest->end = offset;
             *sequence = saved->sequence;
@@ -184,6 +161,7 @@ Boolean manifest_open(Manifest *manifest, FileRef file, uint64_t indexId, uint64
         *entries = 0;
     }
 reset:
+    manifest->superseded = 0;
     manifest->replayable = false;
     if (links) MemSet(links, MANIFEST_CACHE_SLOTS * sizeof(*links), 0);
     if (VFSFileResize(file, 0) != errNone) return false;
@@ -219,68 +197,81 @@ void manifest_begin_file(Manifest *manifest)
     manifest->blocks = 0;
     manifest->blocksValid = true;
     manifest->blockEnd = 0;
-    manifest->firstSize = 0;
+    manifest->first.size = 0;
     manifest->finalSize = 0;
     sha256_init(&manifest->version);
 }
 
 Boolean manifest_add_block(Manifest *manifest, const BepBlock *block)
 {
-    if (manifest->blocks && manifest->finalSize != manifest->firstSize)
+    if (manifest->blocks && manifest->finalSize != manifest->first.size)
         manifest->blocksValid = false;
     if (!block->hash_valid || block->offset != manifest->blockEnd ||
         block->size > BEP_BLOCK_MAX || (manifest->blocks && block->size == 0))
         manifest->blocksValid = false;
-    if (manifest->blocks == 0) manifest->firstSize = block->size;
     manifest->finalSize = block->size;
     manifest->blockEnd += block->size;
     sha256_update(&manifest->version, block->hash, sizeof(block->hash));
 
     if (!manifest->blocks) {
-        /* A blockless entry needs no placeholder. Otherwise write the
-         * reserved header and the first block in one operation. */
+        /* The common single-block entry can be published in one write. */
+        manifest->first = *block;
+    } else if (manifest->blocks == 1) {
+        /* Longer lists stream to the card after reserving the header. */
         struct {
             ManifestEntry header;
-            BepBlock first;
+            BepBlock blocks[2];
         } staged;
-        _Static_assert(sizeof(staged) == sizeof(staged.header) + sizeof(staged.first),
+        _Static_assert(sizeof(staged) == sizeof(staged.header) + sizeof(staged.blocks),
                        "Staged manifest records must be contiguous");
         MemSet(&staged.header, sizeof(staged.header), 0);
-        staged.first = *block;
+        staged.blocks[0] = manifest->first;
+        staged.blocks[1] = *block;
         if (!WriteAt(manifest, manifest->end, &staged, sizeof(staged))) return false;
-        manifest->end += sizeof(staged.header);
-    } else if (!WriteAt(manifest, manifest->end, block, sizeof(*block))) return false;
+        manifest->end += sizeof(staged);
+    } else {
+        if (!WriteAt(manifest, manifest->end, block, sizeof(*block))) return false;
+        manifest->end += sizeof(*block);
+    }
     ++manifest->blocks;
-    manifest->end += sizeof(*block);
     return true;
 }
 
 Boolean manifest_end_file(Manifest *manifest, const BepFile *file)
 {
-    ManifestEntry entry;
-    MemSet(&entry, sizeof(entry), 0);
-    entry.file = *file;
-    entry.blocks = manifest->blocks;
-    entry.usable = file->name_valid && storage_path_valid(file->name);
+    struct {
+        ManifestEntry header;
+        BepBlock first;
+    } staged;
+    ManifestEntry *entry = &staged.header;
+    MemSet(entry, sizeof(*entry), 0);
+    entry->file = *file;
+    entry->blocks = manifest->blocks;
+    entry->usable = file->name_valid && storage_path_valid(file->name);
     if (!file->deleted && !file->invalid && file->type == BEP_REGULAR &&
         (file->size > MAX_OFFSET || file->size != manifest->blockEnd ||
          !manifest->blocks || !manifest->blocksValid ||
-         (file->size > 0 && (manifest->firstSize > file->block_size ||
-                           manifest->finalSize > manifest->firstSize)) ||
-         (manifest->blocks > 1 && manifest->firstSize != file->block_size)))
-        entry.usable = false;
+         (file->size > 0 && (manifest->first.size > file->block_size ||
+                           manifest->finalSize > manifest->first.size)) ||
+         (manifest->blocks > 1 && manifest->first.size != file->block_size)))
+        entry->usable = false;
 
-    sha256_final(&manifest->version, entry.version);
+    sha256_final(&manifest->version, entry->version);
     UInt32 hash = file->name_valid ? PathHash(file->name) : 0;
     UInt16 bucket = hash & (MANIFEST_BUCKETS - 1);
-    if (file->name_valid) entry.older = manifest->buckets[bucket];
-    entry.checksum = Crc16CalcBlock(&entry, offsetof(ManifestEntry, checksum), 0);
-    if (!WriteAt(manifest, manifest->begin, &entry, sizeof(entry))) return false;
-    if (!manifest->blocks) manifest->end += sizeof(entry);
+    if (file->name_valid) entry->older = manifest->buckets[bucket];
+    entry->checksum = Crc16CalcBlock(entry, offsetof(ManifestEntry, checksum), 0);
+    UInt16 length = sizeof(*entry);
+    if (manifest->blocks == 1) {
+        staged.first = manifest->first;
+        length += sizeof(staged.first);
+    }
+    if (!WriteAt(manifest, manifest->begin, &staged, length)) return false;
+    if (manifest->blocks <= 1) manifest->end += length;
     if (file->name_valid) {
         manifest->buckets[bucket] = manifest->begin;
         ManifestLink *cached = LinkSlot(manifest, manifest->begin);
-        if (cached) *cached = (ManifestLink){manifest->begin, entry.older, hash};
+        if (cached) *cached = (ManifestLink){manifest->begin, entry->older, hash};
     }
     if (!file->invalid) manifest->replayable = true;
     return true;
@@ -296,7 +287,7 @@ static ManifestResult AliasStatus(Manifest *manifest, UInt32 hash, UInt32 offset
     StrCopy(name, alias->file.name);
     while (link > offset) {
         Boolean possible;
-        if (!ReadLink(manifest, link, hash, alias, &link, &possible)) return manifestIo;
+        if (!ReadLink(manifest, link, hash, alias, &link, &possible, false)) return manifestIo;
         if (possible && !StrCompare(alias->file.name, name)) return manifestSkip;
     }
     return manifestCollision;
@@ -314,6 +305,9 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
 
     manifest->next += sizeof(*entry) + entry->blocks * sizeof(BepBlock);
     if (!entry->file.name_valid) return manifestFile;
+    ManifestLink *cached = LinkSlot(manifest, manifest->current);
+    if (cached && cached->offset == manifest->current && (cached->older & LINK_SUPERSEDED))
+        return manifestSkip;
 
     ManifestEntry probe;
     UInt32 pathHash = PathHash(entry->file.name);
@@ -326,7 +320,7 @@ ManifestResult manifest_next(Manifest *manifest, ManifestEntry *entry)
             link = entry->older;
             continue;
         }
-        if (!ReadLink(manifest, link, pathHash, &probe, &older, &possible))
+        if (!ReadLink(manifest, link, pathHash, &probe, &older, &possible, false))
             return manifestIo;
         if (possible && SamePath(entry->file.name, probe.file.name)) {
             if (StrCompare(entry->file.name, probe.file.name) == 0) {
@@ -366,7 +360,7 @@ void manifest_previous_blocks(Manifest *manifest, const ManifestEntry *entry,
         ManifestEntry prior;
         UInt32 older;
         Boolean possible;
-        if (!ReadLink(manifest, offset, hash, &prior, &older, &possible)) return;
+        if (!ReadLink(manifest, offset, hash, &prior, &older, &possible, true)) return;
         if (possible && prior.usable && prior.file.type == BEP_REGULAR &&
             !prior.file.deleted && !prior.file.invalid && !prior.file.encrypted &&
             prior.file.size == store->previousSize &&
@@ -402,18 +396,30 @@ StorageResult manifest_plan_patch(const Manifest *manifest, const ManifestEntry 
     Sha256 oldList, newList;
     sha256_init(&oldList);
     sha256_init(&newList);
+    /* Alternate between ordered chunks, avoiding two seeks per block. */
+    enum { batchSize = 8 };
+    BepBlock prior[batchSize], incoming[batchSize];
     UInt32 at = 0;
     for (UInt32 i = 0; i < entry->blocks; ++i) {
-        BepBlock old, next;
+        UInt16 slot = i % batchSize;
+        if (!slot) {
+            UInt32 count = entry->blocks - i;
+            if (count > batchSize) count = batchSize;
+            UInt32 offset = i * sizeof(BepBlock);
+            UInt32 length = count * sizeof(BepBlock);
+            if (!ReadAt(manifest->file, previous->start + offset, prior, length) ||
+                !ReadAt(manifest->file, manifest->current + sizeof(*entry) + offset, incoming, length))
+                return storageOk;
+        }
+        BepBlock *old = &prior[slot], *next = &incoming[slot];
         UInt32 size = plan.size - at;
         if (size > plan.blockSize) size = plan.blockSize;
-        if (!size || !ReadAt(manifest->file, previous->start + i * sizeof(old), &old, sizeof(old)) ||
-            !manifest_block(manifest, i, &next) || !old.hash_valid || !next.hash_valid ||
-            old.offset != at || next.offset != at || old.size != size || next.size != size)
+        if (!size || !old->hash_valid || !next->hash_valid ||
+            old->offset != at || next->offset != at || old->size != size || next->size != size)
             return storageOk;
-        sha256_update(&oldList, old.hash, sizeof(old.hash));
-        sha256_update(&newList, next.hash, sizeof(next.hash));
-        if (MemCmp(old.hash, next.hash, sizeof(old.hash))) {
+        palm_sha256_update(&store->nativeHash, &oldList, old->hash, sizeof(old->hash));
+        palm_sha256_update(&store->nativeHash, &newList, next->hash, sizeof(next->hash));
+        if (MemCmp(old->hash, next->hash, sizeof(old->hash))) {
             plan.bytes += size;
             if (plan.count == STORAGE_PATCH_BLOCKS || plan.bytes > (plan.size - 1) / 3)
                 return storageOk;
@@ -422,9 +428,9 @@ StorageResult manifest_plan_patch(const Manifest *manifest, const ManifestEntry 
         at += size;
     }
     UInt8 digest[32];
-    sha256_final(&oldList, digest);
+    palm_sha256_final(&store->nativeHash, &oldList, digest);
     if (!plan.count || at != plan.size || MemCmp(digest, store->previousVersion, 32)) return storageOk;
-    sha256_final(&newList, digest);
+    palm_sha256_final(&store->nativeHash, &newList, digest);
     if (MemCmp(digest, store->version, 32)) return storageOk;
     return storage_patch_begin(store, &plan);
 }
@@ -439,7 +445,7 @@ static Boolean FindEntry(Manifest *manifest, const Char *path, ManifestEntry *en
         ManifestEntry candidate;
         UInt32 older;
         Boolean possible;
-        if (!ReadLink(manifest, offset, pathHash, &candidate, &older, &possible))
+        if (!ReadLink(manifest, offset, pathHash, &candidate, &older, &possible, advertised != 0))
             return false;
         if (possible && SamePath(candidate.file.name, path)) {
             if (StrCompare(candidate.file.name, path) == 0) {

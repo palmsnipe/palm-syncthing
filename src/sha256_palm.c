@@ -92,6 +92,20 @@ void palm_sha256_update_pair(const PalmSha256 *native, Sha256 *first, Sha256 *se
     palm_sha256_update(native, second, data, length);
 }
 
+void palm_sha256_final(const PalmSha256 *native, Sha256 *hash, UInt8 digest[32])
+{
+    /* Both the encoded bit length and the digest use 68K byte order. Send
+     * the final one or two blocks through the usual accelerated update,
+     * including its portable fallback if the native call fails. */
+    UInt32 bits[2] = {(hash->byteCountHigh << 3) | (hash->byteCountLow >> 29),
+                      hash->byteCountLow << 3};
+    UInt8 padding[72] = {0x80};
+    UInt16 count = (hash->buffered < 56 ? 64 : 128) - hash->buffered;
+    MemMove(padding + count - sizeof(bits), bits, sizeof(bits));
+    palm_sha256_update(native, hash, padding, count);
+    MemMove(digest, hash->state, sizeof(hash->state));
+}
+
 void palm_sha256_digest(const PalmSha256 *native, const void *data, UInt16 length,
                         UInt8 digest[32])
 {
@@ -140,7 +154,7 @@ void palm_sha256_open(PalmSha256 *native)
     sha256_init(&hash);
     palm_sha256_update(native, &hash, input, 13);
     palm_sha256_update(native, &hash, input + 13, length - 13);
-    sha256_final(&hash, actual);
+    palm_sha256_final(native, &hash, actual);
     if (MemCmp(actual, expected, sizeof(actual)) != 0)
         palm_sha256_close(native);
 }

@@ -24,8 +24,15 @@ static uint32_t rotate_right(uint32_t word, unsigned bits)
     return (word >> bits) | (word << (32 - bits));
 }
 
-static uint32_t get_u32(const uint8_t bytes[4])
+static uint32_t get_u32(const uint8_t input[4])
 {
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+    /* Otherwise GCC for ARMv4T assembles a little-endian word byte by
+     * byte and then swaps it again. Keep these byte loads explicit. */
+    const volatile uint8_t *bytes = input;
+#else
+    const uint8_t *bytes = input;
+#endif
     return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
            (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
 }
@@ -54,79 +61,17 @@ static void load_words(uint32_t words[16], const uint8_t input[64])
 #endif
 
 #if defined(PALMSYNCTHING_SHA256_ARMLET) || defined(PALMSYNCTHING_SHA256_TEST_UNROLLED)
-/* Each caller supplies a constant slot, so the ring offsets fold away. */
-static inline __attribute__((always_inline)) uint32_t next_word(uint32_t words[16],
-                                                                 unsigned slot)
-{
-    uint32_t x = words[(slot + 1) & 15];
-    uint32_t y = words[(slot + 14) & 15];
-    uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
-    uint32_t smallY = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
-    return words[slot] += smallX + words[(slot + 9) & 15] + smallY;
-}
-
-/* Rotate the argument names through eight rounds, so ARM can keep the
- * working state in registers instead of shuffling it after every round. */
-#define ROUND(a, b, c, d, e, f, g, h, w, k) do { \
-    uint32_t choose = (g) ^ ((e) & ((f) ^ (g))); \
-    uint32_t majority = ((a) & (b)) | ((c) & ((a) | (b))); \
-    uint32_t sumA = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22); \
-    uint32_t sumE = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25); \
-    uint32_t t = (h) + sumE + choose + (k) + (w); \
-    (d) += t; \
-    (h) = t + sumA + majority; \
-} while (0)
-
-#define ROUND8(word, start) do { \
-    ROUND(a, b, c, d, e, f, g, h, word((start) + 0), k[0]); \
-    ROUND(h, a, b, c, d, e, f, g, word((start) + 1), k[1]); \
-    ROUND(g, h, a, b, c, d, e, f, word((start) + 2), k[2]); \
-    ROUND(f, g, h, a, b, c, d, e, word((start) + 3), k[3]); \
-    ROUND(e, f, g, h, a, b, c, d, word((start) + 4), k[4]); \
-    ROUND(d, e, f, g, h, a, b, c, word((start) + 5), k[5]); \
-    ROUND(c, d, e, f, g, h, a, b, word((start) + 6), k[6]); \
-    ROUND(b, c, d, e, f, g, h, a, word((start) + 7), k[7]); \
-    k += 8; \
-} while (0)
-
-static void transform(uint32_t state[8], const uint8_t input[64])
-{
-    uint32_t words[16];
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    const uint32_t *k = roundConstants;
-
-#ifdef PALMSYNCTHING_SHA256_ARMLET
-    load_words(words, input);
-#else
-    for (unsigned i = 0; i < 16; ++i) words[i] = get_u32(input + i * 4);
-#endif
-#define LOAD_WORD(i) words[i]
-#define EXPAND_WORD(i) next_word(words, i)
-    ROUND8(LOAD_WORD, 0);
-    ROUND8(LOAD_WORD, 8);
-    do {
-        ROUND8(EXPAND_WORD, 0);
-        ROUND8(EXPAND_WORD, 8);
-    } while (k < roundConstants + 64);
-#undef EXPAND_WORD
-#undef LOAD_WORD
-
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
-    state[5] += f;
-    state[6] += g;
-    state[7] += h;
-}
-#ifdef PALMSYNCTHING_SHA256_ARMLET
-/* The schedule and round constants depend only on the input block. Build
- * their sums once, then apply the same rounds to each independent state. */
+/* The schedule and round constants depend only on the input block.
+ * Both single and paired hashing use the same expansion and rounds. */
 static void prepare_rounds(uint32_t rounds[64], const uint8_t input[64])
 {
+#ifdef PALMSYNCTHING_SHA256_ARMLET
     load_words(rounds, input);
+    /* Keep recent schedule words in registers for the next expansion. */
+#pragma GCC unroll 8
+#else
+    for (unsigned i = 0; i < 16; ++i) rounds[i] = get_u32(input + i * 4);
+#endif
     for (unsigned i = 16; i < 64; ++i) {
         uint32_t x = rounds[i - 15], y = rounds[i - 2];
         uint32_t smallX = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
@@ -140,20 +85,45 @@ static void prepare_rounds(uint32_t rounds[64], const uint8_t input[64])
     for (unsigned i = 48; i < 64; ++i) rounds[i] += roundConstants[i];
 }
 
+/* Start each large sigma with one shifted XOR. Pin just this instruction
+ * so GCC cannot reassociate the expression and emit an extra rotation. */
+static inline __attribute__((always_inline)) uint32_t xor_rotated(uint32_t word, unsigned bits)
+{
+#ifdef PALMSYNCTHING_SHA256_ARMLET
+    uint32_t result;
+    __asm__("eor %0, %1, %1, ror %2" : "=r"(result) : "r"(word), "I"(bits));
+    return result;
+#else
+    return word ^ rotate_right(word, bits);
+#endif
+}
+
+/* Factor the common rotation out of each sigma so ARM can fold it into
+ * an addition. The next round reuses a ^ b as its b ^ c. */
+#define ROUND(a, b, c, d, e, f, g, h, w) do { \
+    uint32_t choose = (g) ^ ((e) & ((f) ^ (g))); \
+    uint32_t majority = (b) ^ (((a) ^ (b)) & ((b) ^ (c))); \
+    uint32_t sumA = rotate_right(xor_rotated(a, 11) ^ rotate_right(a, 20), 2); \
+    uint32_t sumE = rotate_right(xor_rotated(e, 5) ^ rotate_right(e, 19), 6); \
+    uint32_t t = (h) + sumE + choose + (w); \
+    (d) += t; \
+    (h) = t + sumA + majority; \
+} while (0)
+
 static __attribute__((noinline)) void apply_rounds(uint32_t state[8],
                                                     const uint32_t rounds[64])
 {
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
     for (const uint32_t *w = rounds; w < rounds + 64; w += 8) {
-        ROUND(a, b, c, d, e, f, g, h, w[0], 0);
-        ROUND(h, a, b, c, d, e, f, g, w[1], 0);
-        ROUND(g, h, a, b, c, d, e, f, w[2], 0);
-        ROUND(f, g, h, a, b, c, d, e, w[3], 0);
-        ROUND(e, f, g, h, a, b, c, d, w[4], 0);
-        ROUND(d, e, f, g, h, a, b, c, w[5], 0);
-        ROUND(c, d, e, f, g, h, a, b, w[6], 0);
-        ROUND(b, c, d, e, f, g, h, a, w[7], 0);
+        ROUND(a, b, c, d, e, f, g, h, w[0]);
+        ROUND(h, a, b, c, d, e, f, g, w[1]);
+        ROUND(g, h, a, b, c, d, e, f, w[2]);
+        ROUND(f, g, h, a, b, c, d, e, w[3]);
+        ROUND(e, f, g, h, a, b, c, d, w[4]);
+        ROUND(d, e, f, g, h, a, b, c, w[5]);
+        ROUND(c, d, e, f, g, h, a, b, w[6]);
+        ROUND(b, c, d, e, f, g, h, a, w[7]);
     }
     state[0] += a;
     state[1] += b;
@@ -164,9 +134,14 @@ static __attribute__((noinline)) void apply_rounds(uint32_t state[8],
     state[6] += g;
     state[7] += h;
 }
-#endif
-#undef ROUND8
 #undef ROUND
+
+static void transform(uint32_t state[8], const uint8_t input[64])
+{
+    uint32_t rounds[64];
+    prepare_rounds(rounds, input);
+    apply_rounds(state, rounds);
+}
 #else
 static void transform(uint32_t state[8], const uint8_t input[64])
 {

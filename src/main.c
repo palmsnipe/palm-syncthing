@@ -1732,7 +1732,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, folder->saved.id);
             SetField(DestinationField, folder->saved.destination);
         }
-        SD_CALL(app, sd_picker_cards)(app);
+        BEP_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1741,7 +1741,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
             SetField(FolderField, app->offeredFolder.id);
             app->applyOffer = false;
         }
-        SD_CALL(app, sd_picker_cards)(app);
+        BEP_CALL(app, sd_picker_cards)(app);
         ShowFolderPeers(app);
         FrmDrawForm(FrmGetActiveForm());
         return true;
@@ -1763,7 +1763,7 @@ static Boolean FolderEvent(App *app, EventPtr event)
     }
     case ctlSelectEvent:
         if (event->data.ctlSelect.controlID == PickDestinationButton) {
-            SD_CALL(app, sd_picker_open)(app, FldGetTextPtr(Object(DestinationField)));
+            BEP_CALL(app, sd_picker_open)(app, FldGetTextPtr(Object(DestinationField)));
             return true;
         }
         if (event->data.ctlSelect.controlID == BrowseOffersButton) {
@@ -1924,7 +1924,7 @@ static Boolean FormEvent(EventPtr event)
     case DiscoveryForm: return DiscoveryEvent(app, event);
     case IdentityQrForm: return IdentityQrEvent(app, event);
     case FolderForm: return FolderEvent(app, event);
-    case SdPickerForm: return SD_CALL(app, sd_picker_event)(app, event, ApplyDestination);
+    case SdPickerForm: return BEP_CALL(app, sd_picker_event)(app, event, ApplyDestination);
     case OffersForm: return OffersEvent(app, event);
     case ReportForm: return ReportEvent(app, event);
     default: return MainEvent(app, event);
@@ -2017,8 +2017,11 @@ static void EventLoop(App *app)
                 NotePeerConnection(app, app->activePeer, app->job);
             }
             sync_status(app->job, status);
+            /* File transitions can toggle the status several times per file.
+             * Use the progress timer for intermediate paints. Completion,
+             * errors and user controls still force an immediate redraw. */
             if (app->nextFolder < app->groupEnd && StrCompare(status, app->status) != 0)
-                SetStatus(app, status);
+                Copy(app->status, status, sizeof(app->status));
             if (app->nextFolder < app->groupEnd && (!running || sync_folder_finished(app->job))) {
                 SyncProgress progress;
                 sync_progress(app->job, &progress);

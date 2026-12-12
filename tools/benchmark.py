@@ -46,6 +46,12 @@ SCHEMAS[11] = SCHEMAS[10] + ("combined_bytes",)
 SCHEMAS[12] = SCHEMAS[11] + ("staged_bytes",)
 SCHEMAS[13] = SCHEMAS[12] + ("known_changed_bytes",)
 SCHEMAS[14] = SCHEMAS[13] + ("undo_bytes", "inplace_bytes", "patch_read_bytes")
+SCHEMAS[15] = SCHEMAS[14] + ("journal_write_ticks", "journal_check_ticks",
+                            "journal_rename_ticks", "journal_cleanup_ticks", "catalog_lookup_ticks",
+                            "catalog_append_ticks", "patch_check_ticks", "patch_apply_ticks",
+                            "patch_verify_ticks", "finished_ticks")
+SCHEMAS[16] = SCHEMAS[15] + ("catalog_hits", "catalog_opens", "catalog_reads",
+                            "verified_renames", "directory_probes")
 
 
 def digest(path):
@@ -133,15 +139,24 @@ def make_share(share, workload="standard"):
         sizes = {f"item-{i:02d}.bin": 256 * 1024 for i in range(32)}
     elif workload == "delta":
         sizes = {DELTA_FILE: DELTA_BLOCKS * DELTA_BLOCK}
+    elif workload == "aging":
+        sizes = {f"note{i:02d}.txt": 4096 for i in range(16)}
     else:
         sizes = {f"item-{i:02d}.bin": 1024 * 1024 for i in range(8)}
+    write_share(share, sizes, 0 if workload in ("delta", "aging") else None)
+    return sizes
+
+
+def write_share(share, sizes, revision):
+    # Fixed, distinct mtimes make same-size revisions visible to Syncthing.
+    seed = (revision or 0) * len(sizes)
     for i, (name, size) in enumerate(sizes.items()):
         path = share / name
         path.parent.mkdir(exist_ok=True)
-        path.write_bytes(random.Random(i).randbytes(size))
-        if workload == "delta":
-            os.utime(path, (DELTA_MTIME, DELTA_MTIME))
-    return sizes
+        path.write_bytes(random.Random(seed + i).randbytes(size))
+        if revision is not None:
+            timestamp = DELTA_MTIME + revision * 60
+            os.utime(path, (timestamp, timestamp))
 
 
 def change_blocks(share, block, count):
@@ -215,27 +230,63 @@ def start_server(args, home, server_log):
         raise
 
 
-def read_card(image, mount, share, sizes):
+def read_record(dest, previous):
+    path = dest / RECORD
+    if not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"Missing or empty {RECORD}. A peer close does not guarantee folder "
+                         "success. Check the Palm status for SD errors, skips or conflicts.")
+    record = path.read_text().strip()
+    values = [int(value) for value in record.split(",")]
+    fields = next((fields for fields in SCHEMAS.values() if len(fields) == len(values)), None)
+    if fields is None:
+        raise ValueError(f"unexpected benchmark record: {record!r}")
+    row = dict(zip(fields, values))
+    if previous:
+        if ("finished_ticks" in row) != ("finished_ticks" in previous):
+            raise ValueError(f"Inconsistent {RECORD} format within a run. Check for a short write.")
+        if "finished_ticks" in row and row["finished_ticks"] == previous["finished_ticks"]:
+            raise ValueError(f"Stale {RECORD} from the previous sync. Check the Palm folder status.")
+    return row
+
+
+def check_no_journal(directory, label):
+    for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1", "PSYNC.JT",
+                     "PSYNC.MET", "PSYNC.MBA"):
+        if (directory / internal).exists():
+            raise RuntimeError(f"{label}: left {internal} on the card")
+
+
+def index_sizes(dest):
+    local = dest / "PSYNC.LOC"
+    return {"peer_index_bytes": (dest / "PSYNC.IDX").stat().st_size,
+            "local_index_bytes": local.stat().st_size if local.exists() else 0,
+            "catalog_bytes": sum(p.stat().st_size for p in dest.glob("PSYNC.C[0-9A-F][0-9A-F]"))}
+
+
+def read_card(image, mount, share, sizes, previous=None, aging=False):
     attach = subprocess.check_output(["hdiutil", "attach", "-readonly", "-nobrowse",
                                       "-mountpoint", mount, image], text=True, timeout=30)
     disk = attach.split()[0]
     try:
         dest = mount / "PalmSyncthing"
-        record = (dest / RECORD).read_text().strip()
-        values = [int(value) for value in record.split(",")]
-        fields = next((fields for fields in SCHEMAS.values() if len(fields) == len(values)), None)
-        if fields is None:
-            raise ValueError(f"unexpected benchmark record: {record!r}")
+        row = read_record(dest, previous)
+        directories = {dest}
         for name in sizes:
-            if digest(dest / name) != digest(share / name):
+            path = dest / name
+            if digest(path) != digest(share / name):
                 raise ValueError(f"download differs from source: {name}")
-        return dict(zip(fields, values))
+            directories.add(path.parent)
+        for directory in directories:
+            check_no_journal(directory, directory.name)
+        if aging:
+            row.update(index_sizes(dest))
+        return row
     finally:
         subprocess.run(["hdiutil", "detach", disk], check=True,
                        stdout=subprocess.DEVNULL, timeout=30)
 
 
-def measure(args, emulator, phase, work, share, sizes, server_log):
+def measure(args, emulator, phase, work, share, sizes, server_log, previous=None):
     before = server_log.stat().st_size
     start = time.monotonic()
     emulator.require("tap 61 297", "tap queued")
@@ -245,22 +296,20 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
             log.seek(before)
             return "closed by remote: Sync complete" in log.read()
 
-    try:
-        until(completed, args.timeout, f"{phase} sync did not complete")
-    except TimeoutError:
-        failed = args.output / f"{phase}-failed.png"
-        emulator.send(f"screenshot {cli_path(failed)}", "screenshot saved", timeout=5)
-        raise
+    until(completed, args.timeout, f"{phase} sync did not complete")
     wall = time.monotonic() - start
     # The server sees BEP Close just before the Palm finishes the event and writes the row.
     time.sleep(1)
     image = work / f"{phase}.img"
     emulator.require(f"save-sd {cli_path(image)}", "wrote SD image to")
-    row = read_card(image, work / "mount", share, sizes)
+    aging = args.workload == "aging"
+    row = read_card(image, work / "mount", share, sizes, previous, aging)
     cold = phase == "fresh"
-    downloading = phase != "unchanged"
+    downloading = phase in ("fresh", "changed")
     total_bytes = sum(sizes.values())
     expected_bytes = total_bytes if downloading else 0
+    if aging and row["blocks"] != (len(sizes) if downloading else 0):
+        raise ValueError(f"expected one block per changed file for {phase}: {row}")
     if args.workload == "delta":
         if phase == "changed" and not args.delta_baseline:
             expected_bytes = DELTA_BLOCK * args.delta_count
@@ -272,14 +321,15 @@ def measure(args, emulator, phase, work, share, sizes, server_log):
     if ((row["blocks"] > 0) != downloading or row["ticks_per_second"] <= 0 or
             row["total_ticks"] != sum(row[field] for field in FIELDS[1:5])):
         raise ValueError(f"inconsistent timings or block count: {row}")
-    deferred = total_bytes if phase == "changed" and args.send_receive and "deferred_bytes" in row else 0
+    delta_edit = args.workload == "delta" and phase == "changed"
+    deferred = total_bytes if delta_edit and args.send_receive and "deferred_bytes" in row else 0
     if args.send_receive and (row.get("scanned_files"), row.get("scan_bytes"),
                               row.get("deferred_bytes", 0), row.get("uploads")) != (
             0 if cold else len(sizes), 0 if cold else total_bytes - deferred, deferred, 0):
         raise ValueError(f"expected a Send & Receive scan without local changes: {row}")
     # The paired fixture has versioning off, an intact peer index, and fixed
     # block boundaries. Require eligible edits to exercise the in-place path.
-    patch = ("inplace_bytes" in row and phase == "changed" and
+    patch = ("inplace_bytes" in row and delta_edit and
              args.delta_count <= 8 and 3 * expected_bytes < total_bytes)
     if "inplace_bytes" in row:
         payload = expected_bytes if patch else 0
@@ -316,7 +366,10 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     server_log = args.output / "syncthing.log"
     delta = args.workload == "delta"
+    aging = args.workload == "aging"
     phases = ("fresh", "unchanged", "changed") if delta else ("fresh", "unchanged")
+    if aging:
+        phases += ("changed",) * args.revisions + ("aged",)
     with tempfile.TemporaryDirectory(prefix="palmsyncthing-bench-") as temporary:
         work = Path(temporary)
         (work / "mount").mkdir()
@@ -339,6 +392,8 @@ def run(args):
         if delta:
             metadata.update(delta_baseline=args.delta_baseline, changed_block=args.delta_block,
                             changed_blocks=args.delta_count, block_bytes=DELTA_BLOCK)
+        if aging:
+            metadata["revisions"] = args.revisions
         (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
         for key in ("prc", "library"):
             shutil.copyfile(getattr(args, key), work / f"{key}.prc")
@@ -346,7 +401,7 @@ def run(args):
         server = start_server(args, home, server_log)
         try:
             for run_number in range(1, args.runs + 1):
-                if delta and run_number > 1:
+                if (delta or aging) and run_number > 1:
                     # Never carry an edited file or an old peer index into the next trial.
                     stop(server)
                     share, home = work / f"share-{run_number}", work / f"syncthing-{run_number}"
@@ -373,20 +428,37 @@ def run(args):
                                              "installation successful")
                         emulator.require('launch "PalmSyncthing"', "launch successful")
                         time.sleep(1)
+                        revision = 0
                         for phase in phases:
                             if phase == "changed":
                                 # Retain the index within a trial. A new initial scan of the
                                 # edited share completes before we start measuring the Palm.
                                 stop(server)
-                                change_blocks(share, args.delta_block, args.delta_count)
+                                revision += 1
+                                if aging:
+                                    write_share(share, sizes, revision)
+                                else:
+                                    change_blocks(share, args.delta_block, args.delta_count)
                                 server = start_server(args, home, server_log)
-                            row = measure(args, emulator, phase, work, share, sizes, server_log)
+                            try:
+                                previous = rows[-1] if phase != "fresh" else None
+                                row = measure(args, emulator, phase, work, share, sizes, server_log, previous)
+                            except Exception as error:
+                                failed = args.output / f"{phase}-failed.png"
+                                try:
+                                    emulator.require(f"screenshot {cli_path(failed)}", "screenshot saved", 5)
+                                    error.add_note(f"Palm status for run {run_number}, {phase}: {failed}")
+                                except Exception as screenshot_error:
+                                    error.add_note(f"Could not capture the Palm status: {screenshot_error}")
+                                raise
                             if not rows:
-                                metadata["schema"] = next(schema for schema, fields in SCHEMAS.items()
-                                                          if len(fields) + 2 == len(row))
+                                metadata["schema"] = max(schema for schema, fields in SCHEMAS.items()
+                                                         if row.keys() >= set(fields))
                                 (args.output / "metadata.json").write_text(
                                     json.dumps(metadata, indent=2) + "\n")
                             row = {"run": run_number, **row}
+                            if aging:
+                                row["revision"] = revision
                             with (args.output / "results.csv").open(
                                     "a", newline="") as csv_file:
                                 writer = csv.DictWriter(csv_file, fieldnames=row)
@@ -395,13 +467,14 @@ def run(args):
                                 writer.writerow(row)
                             rows.append(row)
                             elapsed = row["total_ticks"] / row["ticks_per_second"]
-                            print(f"Run {run_number}/{args.runs} {phase}: {elapsed:.2f} s",
+                            label = f"{phase} (revision {revision})" if aging else phase
+                            print(f"Run {run_number}/{args.runs} {label}: {elapsed:.2f} s",
                                   flush=True)
                     finally:
                         emulator.close()
         finally:
             stop(server)
-    for phase in phases:
+    for phase in dict.fromkeys(phases):
         samples = [r for r in rows if r["case"] == phase]
         total = statistics.median(r["total_ticks"] / r["ticks_per_second"] for r in samples)
         file_time = statistics.median(r["files_ticks"] / r["ticks_per_second"] for r in samples)
@@ -423,7 +496,9 @@ def main():
     parser.add_argument("--send-limit-kib", type=int, default=0,
                         help="limit the desktop peer's send rate in KiB/s, including LAN (default unlimited)")
     parser.add_argument("--workload", default="standard",
-                        choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta"))
+                        choices=("standard", "many-files", "flat-files", "two-block", "large-files", "delta", "aging"))
+    parser.add_argument("--revisions", type=int,
+                        help="number of 16-file rewrites on the same card for --workload aging (default 10)")
     parser.add_argument("--delta-baseline", action="store_true",
                         help="expect the pre-optimization PRC to download all 64 blocks on the changed pass")
     parser.add_argument("--delta-block", type=int,
@@ -435,6 +510,10 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=180, help="seconds per sync")
     args = parser.parse_args()
+    if args.revisions is not None and (args.workload != "aging" or args.revisions < 1):
+        parser.error("--revisions requires --workload aging and a positive count")
+    if args.revisions is None:
+        args.revisions = 10
     if args.delta_baseline and args.workload != "delta":
         parser.error("--delta-baseline requires --workload delta")
     if args.workload != "delta" and (args.delta_block is not None or args.delta_count is not None):

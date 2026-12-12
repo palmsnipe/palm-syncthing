@@ -25,6 +25,14 @@ static Err probe_close(FileRef file);
 #define FAIL_PATCH_DELETE 12
 #define FAIL_PATCH_CLEANUP 13
 #define FAIL_PATCH_TORN_ROW 14
+#define FAIL_JOURNAL_ACK 15
+#define FAIL_JOURNAL_BEFORE 16
+#define FAIL_JOURNAL_READ 17
+#define FAIL_JOURNAL_BOTH 18
+#define FAIL_JOURNAL_WRONG 19
+#define FAIL_META_INSTALL 20
+#define FAIL_META_CLEAN 21
+#define FAIL_META_RECOVER 22
 #define VFSFileRename probe_rename
 #define VFSFileDelete probe_delete
 #define VFSFileRead probe_read
@@ -49,7 +57,7 @@ static Err probe_read(FileRef file, UInt32 size, void *data, UInt32 *count)
         *count = 0;
         return vfsErrFileEOF;
     }
-    if (failure == FAIL_CHECKPOINT_READ || (failure == FAIL_ENTRY_READ && size == sizeof(ManifestEntry))) {
+    if (failure == FAIL_CHECKPOINT_READ || (failure == FAIL_ENTRY_READ && size >= sizeof(ManifestEntry))) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         return vfsErrFileGeneric;
     }
@@ -105,6 +113,29 @@ static Err probe_rename(UInt16 volume, const Char *path, const Char *name)
 {
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
+    if (failPublish >= FAIL_JOURNAL_ACK && failPublish <= FAIL_JOURNAL_WRONG &&
+        !StrCompare(base_name(path), JOURNAL_TEMP)) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        if (failPublish == FAIL_JOURNAL_BEFORE) return vfsErrFileGeneric;
+        Err error = VFSFileRename(volume, path, name);
+        if (error && error != vfsErrFileGeneric) return error;
+        if (failPublish == FAIL_JOURNAL_BOTH)
+            (void)write_new(volume, path, "torn", 4);
+        if (failPublish == FAIL_JOURNAL_READ)
+            FtrSet(PROBE_CREATOR, PROBE_FAIL, FAIL_CHECKPOINT_READ);
+        if (failPublish == FAIL_JOURNAL_WRONG) {
+            const Char *dest = "/" PROBE_DESTINATION "/" JOURNAL_B;
+            FileRef file;
+            if (!VFSFileOpen(volume, dest, vfsModeWrite, &file))
+                (void)finish_handle(file, write_exact(file, "X", 1));
+        }
+        return vfsErrFileGeneric;
+    }
+    if ((failPublish == FAIL_META_INSTALL && !StrCompare(base_name(path), META_NEW)) ||
+        (failPublish == FAIL_META_RECOVER && !StrCompare(base_name(path), META_OLD))) {
+        FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
+        return vfsErrFileGeneric;
+    }
     if (failPublish == FAIL_PATCH_MARKER && !StrCompare(name, JOURNAL_B)) {
         FtrUnregister(PROBE_CREATOR, PROBE_FAIL);
         /* The rename made it to the card but its acknowledgement did not. */
@@ -123,6 +154,7 @@ static Err probe_delete(UInt16 volume, const Char *path)
     UInt32 failPublish = 0;
     (void)FtrGet(PROBE_CREATOR, PROBE_FAIL, &failPublish);
     if ((failPublish == 2 && StrCompare(base_name(path), BACKUP_NAME) == 0) ||
+        (failPublish == FAIL_META_CLEAN && !StrCompare(base_name(path), META_OLD)) ||
         (failPublish == FAIL_PATCH_DELETE && !StrCompare(base_name(path), JOURNAL_B)) ||
         (failPublish == FAIL_PATCH_CLEANUP && !StrCompare(base_name(path), TEMP_NAME)) ||
         (failPublish == 3 && StrCompare(base_name(path), "delete.txt") == 0)) {
@@ -155,6 +187,9 @@ static Boolean contents(UInt16 volume, const Char *path, const Char *expected)
 #define CHECK(condition, code) do { if (!(condition)) { error = (code); goto done; } } while (0)
 
 #include "patch_probe.inc"
+#include "sha256_probe.inc"
+#include "manifest_probe.inc"
+#include "metadata_probe.inc"
 
 static UInt16 check_block_reuse(PalmStorage *store, const StorageBinding *binding)
 {
@@ -558,9 +593,15 @@ static UInt16 exercise(void)
     CHECK(storage_bind(cards[0], PROBE_DESTINATION, scope, false, &binding) == storageOk, 4);
     CHECK(storage_open(store, PROBE_DESTINATION, &binding) == storageOk &&
           store->catalogMask == CATALOG_COMPACT_MASK, 5);
+    error = check_sha256(&store->nativeHash);
+    if (error) goto done;
     error = check_index_cache(store);
     if (error) goto done;
     error = check_previous_blocks(store);
+    if (error) goto done;
+    error = check_manifest_history(store);
+    if (error) goto done;
+    error = check_metadata(store, &binding);
     if (error) goto done;
     error = check_patch_recovery(store, &binding);
     if (error) goto done;

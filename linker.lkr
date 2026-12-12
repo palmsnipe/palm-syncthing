@@ -16,12 +16,14 @@ SECTIONS
         . = ALIGN(4);
         *startup.o(.text .text.*)
         *main.o(.rodata .rodata.* .text .text.*)
-        /* Center shared helpers and strings between the standalone probe's
-         * test cases and VFS routines. All use signed PC-relative calls. */
-        *storage_probe.o(.text.manifest_* .text.*At .text.*Link* .text.*Entry*)
-        *storage_probe.o(.text.storage_version_* .text.storage_delete* .text.storage_open_*)
-        *storage_probe.o(.text.PilotMain .text.exercise)
-        *storage_probe.o(.text.storage_*)
+        /* The standalone probe uses signed 16-bit PC-relative calls. Put
+         * exercise between the manifest tests and the storage tests, with
+         * shared helpers and constants near the center of the resource. */
+        *storage_probe.o(.text.[A-Z]* .text.manifest_* .text.check_manifest* .text.check_sha*)
+        *storage_probe.o(.text.exercise)
+        *storage_probe.o(.text.probe_* .text.archive* .text.prune* .text.catalog*)
+        *storage_probe.o(.text.hash* .text.digest* .text.*_exact)
+        *storage_probe.o(.text.contents .text.write_new .text.begin .text.ensure_absent)
         /* Keep arithmetic helpers within signed 16-bit reach of early UI code
          * even as the public sync entry points grow. */
         *libgcc.a:*(.text .text.*)
@@ -31,6 +33,7 @@ SECTIONS
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
         *sha256.o(.text .text.*)
         *sha256_palm.o(.text .text.*)
+        *storage_probe.o(.text.storage_* .text.check_*)
         *(.text .text.*)
     } > main
     .trash : { *(.init) *(.init.*) *(.fini) *(.fini.*) *(*.macsbug) } > trash

@@ -2,6 +2,7 @@
 """Exercise peer setup and multi-folder sync on an emulated Palm OS 5 device."""
 
 import argparse
+import csv
 from contextlib import contextmanager, suppress
 import json
 import mmap
@@ -22,7 +23,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
-from benchmark import ROOT, Emulator, cli_path, configure_syncthing, stop, until
+from benchmark import ROOT, Emulator, check_no_journal, cli_path, configure_syncthing, stop, until
 
 FOLDERS = {
     "test-a": ("First", {"same.txt": b"first share\n", "nested/empty.txt": b""}),
@@ -234,12 +235,6 @@ def block_requests(lines, folder, name):
     # Stock Syncthing's protocol trace logs each incoming BEP block request.
     message = f'handle request for "{name}" in {folder} message'
     return sum(message in line for line in lines)
-
-
-def check_no_journal(directory, label):
-    for internal in ("PSYNC.NEW", "PSYNC.OLD", "PSYNC.J0", "PSYNC.J1", "PSYNC.JT"):
-        if (directory / internal).exists():
-            raise RuntimeError(f"{label}: left {internal} on the card")
 
 
 def test_interrupted_patch(args, emulator, work, server_log, shares, expected, gui_port, api_key):
@@ -954,27 +949,40 @@ def test_presence(args, emulator, work, palm_id, gui_port, api_key, shares, expe
         # deleted. Revert must fetch it from the Palm, its only connected peer.
         api("config/folders/test-b", "PATCH", b'{"type":"receiveonly"}')
         target = shares["test-b"] / "nested/data.bin"
-        target.unlink()
-        api_post("db/scan?folder=test-b&sub=nested/data.bin")
-        changed = json.loads(api("db/localchanged?folder=test-b"))["files"]
-        if not any(file["name"] == "nested/data.bin" and file["deleted"] for file in changed):
-            raise RuntimeError("Desktop did not record the local deletion")
-        log_start = server_log.stat().st_size
-        api_post("db/revert?folder=test-b")
         data = expected["test-b"][1]["nested/data.bin"]
-        until(lambda: target.is_file() and target.read_bytes() == data, timeout,
-              "Syncthing could not restore the deleted desktop file from the Palm")
+        blocks = (len(data) + 131071) // 131072
+
         def downloaded_from_peer():
             with server_log.open() as log:
                 log.seek(log_start)
                 return re.search(r"Synced file .*file.name=nested/data.bin .*blocks.local=0 blocks.download=([0-9]+)",
                                  log.read())
-        transfer = until(downloaded_from_peer, 5, "Syncthing did not log a download from the Palm")
-        if int(transfer[1]) <= 28:
-            raise RuntimeError("The restored file did not exercise a long BEP block list")
-        now = check_state(True, "stock Syncthing restored the file from verified Palm SD blocks")
-        if now["address"] != initial["address"]:
-            raise RuntimeError("The request was not served over the retained connection")
+
+        with (output / "serve-results.csv").open("w", newline="") as report:
+            writer = csv.writer(report)
+            writer.writerow(("run", "device", "index_files", "blocks", "bytes", "host_seconds", "kib_per_second"))
+            for run in range(1, args.serve_runs + 1):
+                target.unlink()
+                api_post("db/scan?folder=test-b&sub=nested/data.bin")
+                changed = json.loads(api("db/localchanged?folder=test-b"))["files"]
+                if not any(file["name"] == "nested/data.bin" and file["deleted"] for file in changed):
+                    raise RuntimeError("Desktop did not record the local deletion")
+                log_start = server_log.stat().st_size
+                started = time.monotonic()
+                api_post("db/revert?folder=test-b")
+                until(lambda: target.is_file() and target.read_bytes() == data, timeout,
+                      "Syncthing could not restore the deleted desktop file from the Palm")
+                elapsed = time.monotonic() - started
+                transfer = until(downloaded_from_peer, 5, "Syncthing did not log a download from the Palm")
+                if int(transfer[1]) != blocks:
+                    raise RuntimeError(f"Expected {blocks} blocks from the Palm, got {transfer[1]}")
+                label = f"restored the desktop file from verified SD blocks, run {run}"
+                same_session(check_state(True, label), initial, label)
+                rate = len(data) / (1024 * elapsed)
+                writer.writerow((run, args.device, len(expected["test-b"][1]), blocks, len(data),
+                                 round(elapsed, 3), round(rate, 2)))
+                report.flush()
+                print(f"Palm upload {run}/{args.serve_runs}: {elapsed:.2f} s, {rate:.2f} KiB/s", flush=True)
         return
     if args.power_test:
         emulator.require("press-power", "power button queued")
@@ -1211,6 +1219,11 @@ def run(args, work, emulator, port, startup_card, desktop_identity):
         data = random.Random(0).randbytes(48 * 131072 + 257)
         expected["test-b"][1]["nested/data.bin"] = data
         (shares["test-b"] / "nested/data.bin").write_bytes(data)
+        for i in range(args.serve_index_files):
+            name = f"file{i:04d}.txt"
+            content = f"Index fixture {i}\n".encode()
+            expected["test-b"][1][name] = content
+            (shares["test-b"] / name).write_bytes(content)
     configure_syncthing(args.syncthing, home, palm_id, port, shares, desktop_identity)
     if args.compression == "metadata":
         config_path = home / "config.xml"
@@ -1349,6 +1362,10 @@ def main():
                         help="exercise emulator power-off/wake with --presence")
     parser.add_argument("--serve-test", action="store_true",
                         help="restore a deleted desktop file from the Palm with --presence")
+    parser.add_argument("--serve-runs", type=int, default=1,
+                        help="repeat --serve-test transfers on the same connection")
+    parser.add_argument("--serve-index-files", type=int, default=0,
+                        help="extra small files to index in the --serve-test folder")
     parser.add_argument("--conflict-test", action="store_true",
                         help="exercise a named SD conflict and a skipped symlink with --presence")
     parser.add_argument("--controls-test", action="store_true",
@@ -1384,6 +1401,12 @@ def main():
                      args.live_scan_test))
     if scenarios and not args.presence:
         parser.error("the selected scenarios require --presence")
+    if args.serve_runs < 1 or args.serve_index_files < 0:
+        parser.error("--serve-runs must be positive and --serve-index-files must be nonnegative")
+    if (args.serve_runs != 1 or args.serve_index_files) and not args.serve_test:
+        parser.error("--serve-runs and --serve-index-files require --serve-test")
+    if args.serve_test and (args.versioning or args.send_receive):
+        parser.error("run --serve-test separately from --versioning and --send-receive")
     if scenarios > 1:
         parser.error("run the selected scenarios separately")
     if args.delta_test and (args.presence or args.versioning or args.send_receive or args.upgrade_from):

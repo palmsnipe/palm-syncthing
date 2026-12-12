@@ -32,14 +32,14 @@ typedef struct {
     ManifestLink *links; /* Optional zeroed cache owned by the folder pass. */
     Err error;
     UInt32 buckets[MANIFEST_BUCKETS];
+    UInt32 superseded; /* Estimated revisions older than the newest two. */
     UInt32 end;
     UInt32 begin;
     UInt32 blocks;
     UInt32 next;
     UInt32 current;
-    uint64_t covered;
     uint64_t blockEnd;
-    UInt32 firstSize;
+    BepBlock first; /* Delay the first block until we know the final header. */
     UInt32 finalSize;
     Boolean blocksValid, replayable;
     UInt8 checkpointSlot;

@@ -55,10 +55,11 @@ See [releasing](docs/releases/README.md) for the public release layout.
 
 ### 68K code resources
 
-The main resource (`code:1`) contains startup, forms and the sync job. Its
+The main resource (`code:1`) contains startup, forms, the sync job and
+manifest compaction. Its
 65,000-byte limit leaves room for HotSync. Two position-independent resources
-hold the remaining 68K code. `ps68:1` contains the protocol, discovery, dashboard
-and sync activity. `ps68:2` contains SD storage, the folder picker, manifests,
+hold the remaining 68K code. `ps68:1` contains the protocol, discovery, dashboard,
+folder picker and sync activity. `ps68:2` contains SD storage, manifests,
 retention and SHA-256. Each must stay below 32 KiB so its branch table can
 reach every entry.
 
@@ -230,13 +231,24 @@ completion also depends on what the Palm can serve, so it may still show
 **Syncing** for skipped files and conflicts. The Palm streams long block lists
 from the SD index in bounded chunks. It verifies a requested block through an
 exclusive SD handle and sends it over that same handle in chunks of up to
-4 KiB. The Palm finishes serving the current block before starting another
-folder pass.
+16 KiB, using smaller buffers when memory is tight or other requests are
+waiting in the input buffer. Requests for the same idle folder can reuse
+its open indexes until the next index update, folder change or idle timeout.
+The Palm finishes serving the current block before starting another folder pass.
 The remote index checkpoint stays on the bound card, and
 the Palm requests updates as long as the peer still has the same index. In receive-only
 folders, a remote rename downloads the new path and leaves the old path on the card.
 The client skips symlinks,
 names incompatible with its FAT path rules, and files at or above 2 GiB.
+
+When enough old revisions accumulate, the Palm can shrink the SD indexes
+on the first folder pass of a connection. It retains the newest two records
+for each exact spelling, including deletions. If an older block list is
+no longer available, the Palm checks the SD bytes directly. During a two-way
+scan it can also shorten catalog files to the latest baseline per path.
+These rewrites use temporary space and a recovery record. The Palm verifies
+the temporary copy before replacing the old one. Low memory, insufficient
+staging space or a large index can leave compaction for a later sync.
 
 When the peer updates a file at the same path, the Palm looks for the
 installed revision in its saved peer index. If two blocks at the same
@@ -371,6 +383,8 @@ Add `--browse` to select both offered folders on the Palm and confirm that
 removing a folder or forgetting its peer leaves the SD files in place.
 Add `--serve-test` to have stock Syncthing restore a deleted file from the
 Palm and compare the restored bytes on the same retained TLS connection.
+Add `--serve-index-files 64 --serve-runs 3` to populate the folder with
+64 extra files and time three restores in `serve-results.csv`.
 Use `--upgrade-from /path/to/PalmSyncthing.prc` to verify that replacing a build
 using the current settings format preserves the saved identity and both folders.
 Use `--controls-test` with `--presence` to exercise **Stop**,
@@ -433,6 +447,9 @@ the discarded tail of the original has yet to be verified.
 The in-place cases interrupt the commit marker, block writes, catalog
 append, cleanup and recovery itself. They also cover a damaged payload,
 edits inside and outside a patched range, and an orderly close mid-write.
+The probe also checks native hashing against the portable implementation,
+misreported journal renames, damaged markers, manifest compaction and a
+second interruption during metadata recovery.
 
 ## Sync benchmark
 
@@ -484,6 +501,11 @@ empty share before saving the fixture. Use `--send-receive` with one of these
   downloads all 64 blocks. Use `--send-limit-kib 256` to limit the desktop
   peer to 256 KiB/s, including on loopback.
 
+For a smaller workload that exercises index history, use
+`--workload aging --send-receive --revisions 11`. It rewrites sixteen
+4 KiB files on the same card eleven times, then runs an unchanged pass.
+The CSV reports the peer index, local index and catalog sizes after each sync.
+
 The runner verifies
 that the unchanged pass scans all expected files and downloads no blocks.
 The benchmark build isolates local work by suppressing outbound file
@@ -513,7 +535,14 @@ Schema 14 adds `undo_bytes` for the original bytes saved before a patch,
 for payload checks, application and installed-file verification. For total
 file-data writes, add `staged_bytes + undo_bytes + inplace_bytes`. Add
 `patch_read_bytes` to the schema 11 read formula for total file-data reads.
-These counts exclude metadata and any writes inside the SD controller.
+These byte counts exclude metadata and any writes inside the SD controller.
+Schema 15 times journal writes, checks, renames and cleanup, catalog
+lookups and appends, and patch verification before and after installation.
+`finished_ticks` lets the runner reject a stale result after a folder error.
+Schema 16 counts catalog cache hits, bucket open attempts and reads during
+lookups. It also counts journal renames confirmed after a generic VFS error
+and directory entries examined when checking exact path spelling. The
+storage timings overlap their parent phases. Avoid adding them to the total.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -547,6 +576,10 @@ The [multi-block replacement benchmark](docs/benchmarks/tx-multiblock)
 measures temporary writes when replacing 1, 8, 32, or all 64 blocks.
 The [in-place benchmark](docs/benchmarks/tx-inplace) compares total reads,
 writes and sync time and records the power-loss recovery tests.
+See the [TX small-file and aging measurements](docs/benchmarks/tx-small-files),
+[E2 upload timings](docs/benchmarks/e2-serving) and
+[ARM SHA-256 instruction counts](docs/benchmarks/arm-sha256-optimization)
+for the subsequent optimizations.
 
 ## License
 
