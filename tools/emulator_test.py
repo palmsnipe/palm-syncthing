@@ -277,8 +277,13 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
     block = 128 * 1024
     rng = random.Random(183)
     original = rng.randbytes(25 * block)
-    changed = 8 * block
-    revision = rng.randbytes(changed) + original[changed:]
+    # Leave an unchanged prefix and suffix. The new process must finish
+    # without the writer's in-memory SHA state for the first 12 blocks.
+    begin, changed = 12 * block, 8 * block
+    stop = begin + changed
+    revision = original[:begin] + rng.randbytes(changed) + original[stop:]
+    first_sector = slice(begin, begin + 512)
+    last_sector = slice(stop - 512, stop)
     publish(original)
     if block_requests(sync_all(emulator, server_log, args.timeout), folder, name) != 25:
         raise RuntimeError("expected a complete initial download")
@@ -292,8 +297,8 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
     # Locate two sectors by their random contents, so a fragmented file
     # also works. Detect an actual partial overwrite before killing the VM.
     with baseline.open("rb") as image, mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as card:
-        first = card.find(original[:512])
-        last = card.find(original[changed - 512:changed])
+        first = card.find(original[first_sector])
+        last = card.find(original[last_sector])
     if min(first, last) < 0:
         raise RuntimeError("could not locate changed sectors on the SD image")
 
@@ -327,10 +332,10 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
                     start = image.read(512)
                     image.seek(last)
                     end = image.read(512)
-                if start == revision[:512] and end == original[changed - 512:changed]:
+                if start == revision[first_sector] and end == original[last_sector]:
                     writer.process.kill()
                     break
-                if end == revision[changed - 512:changed]:
+                if end == revision[last_sector]:
                     raise RuntimeError("missed the partial-write window")
                 time.sleep(0.15)
             else:
@@ -343,6 +348,8 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
         partial = (folder_path / name).read_bytes()
         if partial in (original, revision) or len(partial) != len(original):
             raise RuntimeError("the interrupted file was not a mix of old and new data")
+        if partial[:begin] != original[:begin] or partial[stop:] != original[stop:]:
+            raise RuntimeError("in-place update modified a block outside the patch")
         layout = check_interrupted_patch(folder_path)
 
     # The paired session and the interrupted write both used the original
@@ -369,7 +376,7 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
         emulator.require(f"save-sd {cli_path(recovered)}", "wrote SD image to")
         with recovered.open("rb") as image:
             image.seek(last)
-            if image.read(512) != revision[changed - 512:changed]:
+            if image.read(512) != revision[last_sector]:
                 continue
         with mount_card(recovered, mount, readonly=True):
             if any(journal_leftovers(mount / destination)):
@@ -386,7 +393,7 @@ def test_interrupted_patch(args, emulator, work, server_log, shares, expected, g
     lines = sync_all(emulator, server_log, args.timeout)
     if block_requests(lines, folder, name):
         raise RuntimeError("the recovered file needed another download")
-    stats = {"changed_bytes": changed,
+    stats = {"first_changed_block": begin // block, "changed_bytes": changed,
              "partial_bytes_different": sum(a != b for a, b in zip(partial, original)),
              "journal_layout": layout, "upgraded_before_recovery": bool(args.upgrade_from),
              "recovery_requests": 0}

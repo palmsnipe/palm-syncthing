@@ -31,6 +31,7 @@ SECTIONS
         *job.o(.text.sync_*)
         *libc.a:*(.text .text.*)
         *(.rodata .rodata.* .data.rel.ro .data.rel.ro.*)
+        *retention.o(.text .text.*)
         *sha256.o(.text .text.*)
         *sha256_palm.o(.text .text.*)
         *storage_probe.o(.text.storage_* .text.check_*)

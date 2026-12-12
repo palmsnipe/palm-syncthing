@@ -28,6 +28,7 @@ for (const [key, binary, limit] of [
   ['code:1', 'code0001.bin', 65000],
   ['ps68:1', 'bep-segment.bin', 32767],
   ['ps68:2', 'storage-segment.bin', 32767],
+  ['psha:2', 'sha256-armlet.bin', 65000],
 ]) {
   const bytes = resources.get(key);
   if (!bytes) throw new Error(`Missing resource ${key}`);

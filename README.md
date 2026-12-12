@@ -67,8 +67,11 @@ Add cross-resource functions to [bep_vectors.inc](src/bep_vectors.inc) or
 [storage_vectors.inc](src/storage_vectors.inc). The assembler and the C callers
 use the same lists. A normal launch locks both resources until the last job
 and form close. Alarm, reset and time-change launches need only `ps68:1`.
-`make test` compares the three packaged resources with their linked binaries
-and reports the space left in each.
+`make test` compares these three resources and the native SHA-256 code
+(`psha:2`) with their linked binaries and reports the space left in each.
+To exercise the ARM code directly, run `make test-arm-sha256` with
+[Unicorn installed](docs/benchmarks/arm-sha256-optimization#reproduce).
+Use `PYTHON=/path/to/python` to select the interpreter.
 
 ## Pairing
 
@@ -277,6 +280,10 @@ still require a full download.
 Before writing in place, the Palm closes and checks the saved data and
 publishes a recovery record. After writing, it reopens the file and checks
 every block against the expected version before updating the catalog.
+When two or more blocks before the first edit are unchanged, the Palm
+resumes the whole-file SHA-256 calculation from that point using the
+state saved during the original check. The saved state lives only in
+memory. After a reset the Palm recomputes the digest from the beginning.
 **Stop** cancels an uncommitted edit or finishes a committed edit locally.
 If power is lost, the file may contain a partial update until PalmSyncthing
 opens the folder again. Reinsert the same card and open the folder in
@@ -423,7 +430,7 @@ temporary files or journal, and lets a sibling file sync.
 including a short tail and a card with too little space for a full copy.
 It also exercises dense replacement and conflict handling with versioning
 off. Run `--inplace-power-test` separately on a Tungsten E2. It captures
-the SD image during a partial overwrite, kills the writer, then opens that
+the SD image partway through writing blocks 12–19, kills the writer, then opens that
 image in an independent session. The test checks offline recovery, journal
 cleanup and zero repeat requests on the next sync. Combine it with
 `--upgrade-from /path/to/previous.prc` to interrupt the previous build
@@ -459,6 +466,8 @@ the discarded tail of the original has yet to be verified.
 The in-place cases interrupt the commit marker, block writes, catalog
 append, cleanup and recovery itself. They also cover a damaged payload,
 edits inside and outside a patched range, and an orderly close mid-write.
+The probe compares the full catalog digest after late edits and rejects
+damage to the unchanged prefix between writing and verification.
 The probe also checks native hashing against the portable implementation,
 misreported journal renames, damaged markers, manifest compaction and a
 second interruption during metadata recovery.
@@ -554,8 +563,12 @@ lookups and appends, and patch verification before and after installation.
 `finished_ticks` lets the runner reject a stale result after a folder error.
 Schema 16 counts catalog cache hits, bucket open attempts and reads during
 lookups. It also counts journal renames confirmed after a generic VFS error
-and directory entries examined when checking exact path spelling. The
-storage timings overlap their parent phases. Avoid adding them to the total.
+and directory entries examined when checking exact path spelling.
+Schema 17 adds `patch_prefix_bytes` for the length of the unchanged prefix
+whose whole-file SHA-256 state was reused during readback. The first block
+already shared its hash with the file, so a nonzero value saves one block
+less than that many bytes of hashing. File-data reads stay the same.
+The storage timings overlap their parent phases. Avoid adding them to the total.
 After the index arrives, the CSV distinguishes event waits after a TLS stall
 from waits when sync can still make progress. The `hs_*` columns record
 PalmTLS's exclusive handshake timings. The `post_tls_*` columns include
@@ -595,6 +608,9 @@ See the [TX small-file and aging measurements](docs/benchmarks/tx-small-files),
 for the subsequent optimizations.
 The [TX journal directory comparison](docs/benchmarks/tx-journal-directory)
 measures the cost of keeping recovery markers in a separate directory.
+The [TX patch verification measurements](docs/benchmarks/tx-patch-verification)
+compare first, middle and last block edits with the new ARM code and
+whole-file hash reuse.
 
 ## License
 

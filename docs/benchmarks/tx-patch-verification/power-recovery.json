@@ -1,0 +1,8 @@
+{
+  "first_changed_block": 12,
+  "changed_bytes": 1048576,
+  "partial_bytes_different": 244776,
+  "journal_layout": "nested",
+  "upgraded_before_recovery": false,
+  "recovery_requests": 0
+}

@@ -2477,8 +2477,8 @@ static void SaveBenchmark(const SyncJob *job)
         sd->journalWriteTicks, sd->journalCheckTicks, sd->journalRenameTicks,
         sd->journalCleanupTicks, sd->catalogLookupTicks, sd->catalogAppendTicks,
         sd->patchCheckTicks, sd->patchApplyTicks, sd->patchVerifyTicks, finished);
-    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu\n", sd->catalogHits, sd->catalogOpens,
-        sd->catalogReads, sd->verifiedRenames, sd->directoryProbes);
+    StrPrintF(record + at, ",%lu,%lu,%lu,%lu,%lu,%lu\n", sd->catalogHits, sd->catalogOpens,
+        sd->catalogReads, sd->verifiedRenames, sd->directoryProbes, sd->patchPrefixBytes);
     Char path[STORAGE_ROOT_MAX + sizeof("/PSYNC.BEN")];
     StrPrintF(path, "%s/PSYNC.BEN", transfer->storage.root);
     FileRef file;

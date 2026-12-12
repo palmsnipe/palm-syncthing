@@ -53,6 +53,7 @@ SCHEMAS[15] = SCHEMAS[14] + ("journal_write_ticks", "journal_check_ticks",
                             "patch_verify_ticks", "finished_ticks")
 SCHEMAS[16] = SCHEMAS[15] + ("catalog_hits", "catalog_opens", "catalog_reads",
                             "verified_renames", "directory_probes")
+SCHEMAS[17] = SCHEMAS[16] + ("patch_prefix_bytes",)
 
 
 def digest(path):
@@ -243,7 +244,8 @@ def read_record(dest, previous):
         raise ValueError(f"unexpected benchmark record: {record!r}")
     row = dict(zip(fields, values))
     if previous:
-        if ("finished_ticks" in row) != ("finished_ticks" in previous):
+        # The previous row also includes host-side timing and trial labels.
+        if row.keys() != (previous.keys() & SCHEMAS[max(SCHEMAS)]):
             raise ValueError(f"Inconsistent {RECORD} format within a run. Check for a short write.")
         if "finished_ticks" in row and row["finished_ticks"] == previous["finished_ticks"]:
             raise ValueError(f"Stale {RECORD} from the previous sync. Check the Palm folder status.")
@@ -355,6 +357,12 @@ def measure(args, emulator, phase, work, share, sizes, server_log, previous=None
         patch_reads = total_bytes + 3 * payload if patch else 0
         if row["patch_read_bytes"] != patch_reads:
             raise ValueError(f"unexpected in-place read count for {phase}: {row}")
+        # The first block already shares the whole-file hash. Only longer
+        # unchanged prefixes reuse saved SHA state during full readback.
+        if "patch_prefix_bytes" in row:
+            prefix = args.delta_block * DELTA_BLOCK if patch and args.delta_block > 1 else 0
+            if row["patch_prefix_bytes"] != prefix:
+                raise ValueError(f"unexpected reused SHA prefix length for {phase}: {row}")
     if args.workload == "delta" and "check_bytes" in row:
         checked = total_bytes if phase == "changed" or (not cold and not args.send_receive) else 0
         # The fixture retains the peer index and every block has the same

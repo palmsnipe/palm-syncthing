@@ -1605,6 +1605,15 @@ static StorageResult verify_original_step(PalmStorage *store, Sha256 *original,
         UInt32 readDone = TimGetTicks();
 #endif
         palm_sha256_update(&store->nativeHash, original, buffer, count);
+        /* patch_slice stops exactly at the first changed block. Save the
+         * running file hash in the unused list context until readback.
+         * A single block already shares its hash with the file. */
+        StoragePatch *patch = store->patch;
+        if (patch && store->previousOffset == patch->plan.offsets[0] &&
+            store->previousOffset > patch->plan.blockSize) {
+            patch->list = *original;
+            patch->prefixBytes = store->previousOffset;
+        }
 #ifdef PALMSYNCTHING_BENCHMARK
         store->hashTicks += TimGetTicks() - readDone;
 #endif

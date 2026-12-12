@@ -38,24 +38,33 @@ static Boolean change_byte(UInt16 volume, const Char *path, UInt32 offset, Char 
     return finish_handle(file, error) == errNone;
 }
 
-static Boolean stage_patch(PalmStorage *store, const Char *next, const UInt8 version[32])
+/* Each trial changes the selected block and the short final block. */
+static Boolean stage_patch(PalmStorage *store, const Char *next, const UInt8 version[32],
+                           UInt16 first)
 {
-    StoragePatchPlan plan = {.size = 26, .blockSize = 4, .bytes = 6, .count = 2, .offsets = {0, 24}};
-    if (storage_file_begin(store, PATCH_FILE, 26, version, false, 4) != storageOk ||
+    UInt16 size = StrLen(next), last = (size - 1) & ~3U;
+    StoragePatchPlan plan = {.size = size, .blockSize = 4, .bytes = size - last,
+                             .count = 1, .offsets = {first}};
+    if (first != last) {
+        plan.offsets[plan.count++] = last;
+        plan.bytes += 4;
+    }
+    if (storage_file_begin(store, PATCH_FILE, size, version, false, 4) != storageOk ||
         storage_patch_begin(store, &plan) != storageChecking) return false;
     UInt8 scratch[3];
     StorageResult result;
     do {
         result = storage_file_prepare_step(store, scratch, sizeof(scratch));
     } while (result == storageChecking);
-    if (result != storageOk || store->previousOffset != 26) return false;
-    for (UInt16 offset = 0; offset < 26; offset += 4) {
+    if (result != storageOk || store->previousOffset != size ||
+        store->patch->prefixBytes != (first > 4 ? first : 0)) return false;
+    for (UInt16 offset = 0; offset < size; offset += 4) {
         StorageBlockCopy copy;
-        UInt16 count = offset == 24 ? 2 : 4;
+        UInt16 count = offset == last ? size - last : 4;
         UInt8 expected[32];
         palm_sha256_digest(&store->nativeHash, next + offset, count, expected);
         result = storage_file_reuse_step(store, &copy, offset, count, expected, scratch, sizeof(scratch));
-        if (offset == 0 || offset == 24) {
+        if (offset == first || offset == last) {
             if (result != storageMissing) return false;
             sha256_init(&copy.hash);
             if (storage_file_write(store, next + offset, count, &copy.hash) != storageOk) return false;
@@ -65,6 +74,67 @@ static Boolean stage_patch(PalmStorage *store, const Char *next, const UInt8 ver
         } else if (result != storageOk) return false;
     }
     return true;
+}
+
+static UInt16 __attribute__((noinline)) check_patch_prefix(PalmStorage *store,
+                                                          const StorageBinding *binding)
+{
+    /* Cross a SHA compression boundary both exactly and with a buffered
+     * tail. The first block alone already shares the whole-file digest. */
+    enum { secondBlock, lateBlock, shortTail, resetLate, corruptPrefix };
+    static const UInt16 offsets[] = {4, 68, 96, 64, 68};
+    UInt16 error = 0, volume = store->volume;
+    Char text[99], actual[98];
+    UInt8 version[32], digest[32], scratch[16];
+    CatalogBaseline baseline;
+    Boolean found;
+    MemSet(text, sizeof(actual), 'a');
+    text[sizeof(actual)] = 0;
+    CHECK(begin(store, PATCH_FILE, text, 3) == storageOk &&
+          storage_file_finish(store) == storageOk, 360);
+    for (UInt16 trial = secondBlock; trial <= corruptPrefix; ++trial) {
+        text[offsets[trial]] ^= 32;
+        text[97] ^= 32;
+        patch_version(store, text, version);
+        CHECK(stage_patch(store, text, version, offsets[trial]), 361 + trial);
+        CHECK(storage_patch_finish_step(store, scratch, sizeof(scratch)) == storageChecking &&
+              store->patch->phase == patchApplying, 366);
+        if (trial == resetLate) {
+            /* Recovery has no in-memory prefix, even on a late change. */
+            CHECK(storage_patch_finish_step(store, scratch, 1) == storageChecking &&
+                  simulate_reset(store), 367);
+        } else {
+            while (store->patch->phase == patchApplying)
+                CHECK(storage_patch_finish_step(store, scratch, 2) == storageChecking, 368);
+            if (trial == corruptPrefix) {
+                /* Damage an unchanged block just before the first readback
+                 * slice. A cached prefix must never authorize those bytes. */
+                CHECK(!VFSFileClose(store->previous), 369);
+                store->previous = vfsInvalidFileRef;
+                CHECK(change_byte(volume, PATCH_PATH, 65, '!') &&
+                      storage_open_local(store, PATCH_FILE, &store->previous) == storageOk, 370);
+            }
+            StorageResult result;
+            do {
+                result = storage_patch_finish_step(store, scratch, 3);
+            } while (result == storageChecking);
+            if (trial == corruptPrefix) {
+                CHECK(result == storageRecoveryNeeded &&
+                      !catalog_read(store, PATCH_FILE, &baseline, &found) && found &&
+                      !digest_equal(version, baseline.version) && simulate_reset(store) &&
+                      storage_open(store, PROBE_DESTINATION, binding) == storageRecoveryNeeded &&
+                      change_byte(volume, PATCH_PATH, 65, text[65]), 371);
+            } else CHECK(result == storageOk, 372);
+        }
+        CHECK(storage_open(store, PROBE_DESTINATION, binding) == storageOk &&
+              !read_fixed(volume, PATCH_PATH, actual, sizeof(actual)) &&
+              !MemCmp(actual, text, sizeof(actual)), 373);
+        palm_sha256_digest(&store->nativeHash, actual, sizeof(actual), digest);
+        CHECK(!catalog_read(store, PATCH_FILE, &baseline, &found) && found &&
+              digest_equal(version, baseline.version) && digest_equal(digest, baseline.digest), 374);
+    }
+done:
+    return error;
 }
 
 static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
@@ -83,7 +153,7 @@ static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
           storage_open(store, PROBE_DESTINATION, binding) == storageOk, 224);
     for (UInt16 test = beforeCommit; test <= normalFinish; ++test) {
         patch_version(store, next, version);
-        CHECK(stage_patch(store, next, version), 225);
+        CHECK(stage_patch(store, next, version, 0), 225);
         StorageResult result = storageChecking;
         if (test == beforeCommit) {
             CHECK(!write_new(volume, PROBE_JOURNAL(JOURNAL_TEMP), "torn", 4), 226);
@@ -167,6 +237,7 @@ static UInt16 __attribute__((noinline)) check_patch_recovery(PalmStorage *store,
         old = next;
         next = swap;
     }
+    error = check_patch_prefix(store, binding);
 done:
     return error;
 }

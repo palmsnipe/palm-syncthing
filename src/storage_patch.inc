@@ -11,7 +11,7 @@ typedef struct StoragePatch {
     StoragePatchPlan plan;
     Sha256 block, list;
     UInt8 payloadDigest[32];
-    UInt32 range, remaining, position;
+    UInt32 range, remaining, position, prefixBytes;
     enum { patchPacking, patchChecking, patchApplying, patchVerifying, patchInterrupted } phase;
 } StoragePatch;
 
@@ -192,7 +192,10 @@ static StorageResult start_readback(PalmStorage *store)
     UInt32 size;
     if (error || storage_open_local(store, store->path, &store->previous) != storageOk ||
         VFSFileSize(store->previous, &size) || size != patch->plan.size) return storageRecoveryNeeded;
-    sha256_init(&store->digest);
+    /* Normal updates can resume the whole-file hash at the first change.
+     * Recovery has no in-memory snapshot and starts at byte zero. */
+    if (patch->prefixBytes) store->digest = patch->list;
+    else sha256_init(&store->digest);
     sha256_init(&patch->list);
     patch->phase = patchVerifying;
     return storageChecking;
@@ -239,8 +242,15 @@ static StorageResult verify_patch_slice(PalmStorage *store, UInt8 *buffer, UInt1
     }
     UInt16 count = patch->remaining < capacity ? (UInt16)patch->remaining : capacity;
     if (patch_read(store, store->previous, buffer, count)) return storageRecoveryNeeded;
-    /* The first block and the whole file have the same SHA-256 prefix. */
-    if (patch->position < patch->plan.blockSize) {
+    /* Always hash every installed block, including the unchanged prefix.
+     * The full ordered list must match before we publish the file digest. */
+    if (patch->position < patch->prefixBytes) {
+        palm_sha256_update(&store->nativeHash, &patch->block, buffer, count);
+#ifdef PALMSYNCTHING_BENCHMARK
+        store->patchPrefixBytes += count;
+#endif
+    } else if (patch->position < patch->plan.blockSize) {
+        /* Without a snapshot, the first block shares the file state. */
         palm_sha256_update(&store->nativeHash, &store->digest, buffer, count);
         if (count == patch->remaining) patch->block = store->digest;
     } else {

@@ -80,7 +80,7 @@ typedef struct {
 #ifdef PALMSYNCTHING_BENCHMARK
     UInt32 readTicks, hashTicks, readCalls, checkBytes, reuseBytes, combinedBytes;
     UInt32 writeTicks, writeHashTicks, stagedBytes;
-    UInt32 undoBytes, inplaceBytes, patchReadBytes;
+    UInt32 undoBytes, inplaceBytes, patchReadBytes, patchPrefixBytes;
     UInt32 journalWriteTicks, journalCheckTicks, journalRenameTicks, journalCleanupTicks;
     UInt32 catalogLookupTicks, catalogAppendTicks;
     UInt32 patchCheckTicks, patchApplyTicks, patchVerifyTicks;

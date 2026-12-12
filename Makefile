@@ -135,8 +135,11 @@ $(BUILD_DIR)/sha256-armlet.o: src/sha256.c src/sha256.h Makefile | $(BUILD_DIR)
 		-fpic -fno-unwind-tables -fno-asynchronous-unwind-tables \
 		-Wall -Wextra -Werror -DPALMSYNCTHING_SHA256_ARMLET -c $< -o $@
 
-$(BUILD_DIR)/sha256-armlet.elf: $(BUILD_DIR)/sha256-armlet.o sha256-armlet.lkr
-	$(ARM_PREFIX)ld --orphan-handling=error -T sha256-armlet.lkr -o $@ $<
+$(BUILD_DIR)/sha256-arm.o: src/sha256_arm.S Makefile | $(BUILD_DIR)
+	$(ARM_PREFIX)gcc -march=armv4t -marm -c $< -o $@
+
+$(BUILD_DIR)/sha256-armlet.elf: $(BUILD_DIR)/sha256-armlet.o $(BUILD_DIR)/sha256-arm.o sha256-armlet.lkr
+	$(ARM_PREFIX)ld --orphan-handling=error -T sha256-armlet.lkr -o $@ $(filter %.o,$^)
 
 $(BUILD_DIR)/sha256-armlet.bin: $(BUILD_DIR)/sha256-armlet.elf
 	$(ARM_PREFIX)objcopy -O binary -j .text $< $@
@@ -194,14 +197,19 @@ test-stylus-pairing: check-e2-session
 		--syncthing "$(SYNCTHING)" --session "$(E2_SESSION)" \
 		--prc "$(STYLUS_TEST_BUILD)/PalmSyncthing.prc" --library "$$tls_prc"
 
+# Exercise the packaged ARM code directly. The selected Python needs Unicorn.
+PYTHON ?= python3
+.PHONY: test-arm-sha256
+test-arm-sha256: $(BUILD_DIR)/sha256-armlet.bin
+	$(PYTHON) tests/test_sha256_arm.py $<
+
 HOST_CC ?= cc
 host-test: $(BUILD_DIR)/test_bep $(BUILD_DIR)/test_scan_cache $(BUILD_DIR)/test_device_id $(BUILD_DIR)/test_sha256 \
-	$(BUILD_DIR)/test_sha256_unrolled $(BUILD_DIR)/test_discovery
+	$(BUILD_DIR)/test_discovery
 	$(BUILD_DIR)/test_bep
 	$(BUILD_DIR)/test_scan_cache
 	$(BUILD_DIR)/test_device_id
 	$(BUILD_DIR)/test_sha256
-	$(BUILD_DIR)/test_sha256_unrolled
 	$(BUILD_DIR)/test_discovery
 
 $(BUILD_DIR)/test_discovery: tests/test_discovery.c src/discovery.c src/discovery.h src/peer_address.c src/peer_address.h | $(BUILD_DIR)
@@ -218,10 +226,6 @@ $(BUILD_DIR)/test_device_id: tests/test_device_id.c src/device_id.c src/device_i
 
 $(BUILD_DIR)/test_sha256: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUILD_DIR)
 	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -Isrc tests/test_sha256.c src/sha256.c -o $@
-
-$(BUILD_DIR)/test_sha256_unrolled: tests/test_sha256.c src/sha256.c src/sha256.h | $(BUILD_DIR)
-	$(HOST_CC) -std=c17 -Wall -Wextra -Werror -DPALMSYNCTHING_SHA256_TEST_UNROLLED \
-		-Isrc tests/test_sha256.c src/sha256.c -o $@
 
 storage-probe:
 	$(MAKE) BUILD_DIR="$(ROOT)/build/storage-probe" APP_NAME=StorageProbe \
