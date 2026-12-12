@@ -11,7 +11,7 @@ PRC for convenience and have their own build records.
 | Purpose | Canonical input |
 | --- | --- |
 | App build | Official `palmsnipe/palm-tls` source at [palm-tls.rev](../../palm-tls.rev) |
-| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.15) verified against [palm-tls.release.json](../../palm-tls.release.json) |
+| Device installation and release testing | [Official ARM TLS 1.3 PRC](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.16) verified against [palm-tls.release.json](../../palm-tls.release.json) |
 | Tests that use deterministic random input | Explicit test build from the pinned PalmTLS source, installed in a disposable emulator session |
 
 `make test` builds and validates the normal app from a pinned source checkout.
@@ -48,16 +48,17 @@ To stage a release:
    directly for private testing. Publish the GitHub draft when it is ready for
    public download.
 
-To check the package locally without creating a tag or contacting GitHub to
-create a release:
+These commands preview the current build with its pinned PalmTLS packages.
 
 ```sh
 make test
-python3 tools/package_release.py --tag v0.3.0
+python3 tools/package_release.py
 (cd build/github-release && shasum -a 256 -c SHA256SUMS)
 ```
 
-Use the current app version in place of `v0.3.0` after a version bump.
+After updating the app version and writing the release notes, add
+`--tag vX.Y.Z` to check the version and include the upgrade instructions.
+An untagged preview omits advice about the previous release's PalmTLS version.
 Add `--include-source` when sharing the ZIP before the matching source commit
 is public. The ZIP then includes a source archive from that commit.
 
@@ -68,7 +69,7 @@ release notes to the corresponding source, including the build scripts,
 icon generator, and pinned PalmTLS header and raw pen source. The ZIP's
 `BUILD-INFO.txt` records the source commits and the CI toolchain image digest.
 Include `LICENSE`, `THIRD_PARTY.md`, and `licenses/` with the app ZIP. Link to the
-[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.15)
+[PalmTLS release's corresponding-source information](https://github.com/palmsnipe/palm-tls/releases/tag/v0.1.16)
 for the separately installed library, including wolfSSL and the Palm patches.
 If a future release mirrors the PalmTLS binary, preserve its upstream notices
 and provide its corresponding source with that distribution.

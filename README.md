@@ -642,6 +642,8 @@ The [TX folder size comparison](docs/benchmarks/tx-catalog-cache)
 covers 2,048-file scans and replacing 512 files in one directory.
 The [FAT lookup measurements](docs/benchmarks/fat-lookups) isolate the
 cost of reopening originals and repeat the 512-file replacement trial.
+The [PalmTLS release comparison](docs/benchmarks/palmtls-0.1.16) measures
+TX connection setup and E2 uploads with the published ARM TLS13 libraries.
 
 ## License
 
